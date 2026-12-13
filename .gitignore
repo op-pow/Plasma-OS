@@ -1,0 +1,9 @@
+build/
+*.o
+*.obj
+*.efi
+*.EFI
+*.img
+*.ppm
+*.png
+OVMF_VARS.fd

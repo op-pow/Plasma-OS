@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Boot PlasmaOS interactively in QEMU + OVMF.
+#   ./scripts/run-qemu.sh              -> windowed (gtk)
+#   ./scripts/run-qemu.sh -nographic   -> extra args are passed to QEMU
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+CODE=/usr/share/edk2/x64/OVMF_CODE.4m.fd
+VARS_SRC=/usr/share/edk2/x64/OVMF_VARS.4m.fd
+VARS=build/OVMF_VARS.fd
+
+if [ ! -f build/BOOTX64.EFI ]; then
+    echo "build/BOOTX64.EFI missing - running make first" >&2
+    make
+fi
+
+./scripts/mkesp.sh >/dev/null
+
+mkdir -p build
+cp -f "$VARS_SRC" "$VARS"
+
+ACCEL=""
+if [ -w /dev/kvm ]; then ACCEL="-accel kvm"; fi
+
+DISPLAY_ARGS=(-display gtk)
+if [ "$#" -gt 0 ]; then DISPLAY_ARGS=(); fi
+
+exec qemu-system-x86_64 \
+    -machine q35 $ACCEL \
+    -m 512 \
+    -drive if=pflash,format=raw,readonly=on,file="$CODE" \
+    -drive if=pflash,format=raw,file="$VARS" \
+    -drive format=raw,file=fat:rw:"$PWD/build/esp" \
+    -net none \
+    -vga std \
+    "${DISPLAY_ARGS[@]}" "$@"
