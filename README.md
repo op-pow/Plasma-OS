@@ -1,5 +1,5 @@
 # Plasma-OS
 
-a uefi os that is super lightweight and plasma like
-has: magic 8 ball app, and more defaults
-no bloating
+a uefi os that is super lightweight and plasma like.
+has: magic 8 ball app, and more defaults.
+no bloating.
