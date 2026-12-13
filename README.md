@@ -6,4 +6,4 @@ no bloating.
 
 ### also made in C
 
-#### NOTE! is made with ai
+#### NOTE! some is made with ai
