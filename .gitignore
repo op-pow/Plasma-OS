@@ -7,3 +7,4 @@ build/
 *.ppm
 *.png
 OVMF_VARS.fd
+__pycache__/
