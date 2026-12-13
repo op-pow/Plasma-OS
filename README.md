@@ -5,3 +5,5 @@ has: magic 8 ball app, and more defaults.
 no bloating.
 
 ### also made in C
+
+#### NOTE! is made with ai
