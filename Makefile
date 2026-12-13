@@ -21,7 +21,7 @@ LDFLAGS = /machine:x64 /subsystem:efi_application /entry:efi_main \
           /nodefaultlib /out:$(EFI) /debug:none
 
 HOSTFLAGS = -std=c11 -O1 -g -Wall -Wextra -DPLASMA_HOST -Iinclude
-HOST_SRCS = tests/host_test.c src/lib.c src/format.c src/tokenize.c src/path.c
+HOST_SRCS = tests/host_test.c src/lib.c src/format.c src/tokenize.c src/path.c src/eightball.c
 HOSTBIN   = $(BUILD)/host_test
 
 all: $(EFI)

@@ -57,6 +57,17 @@ UINTN plasma_split(CHAR16 *line, CHAR16 **argv, UINTN max);
 /* ---- path.c ---- */
 int plasma_normalize(const CHAR16 *in, const CHAR16 *cwd, CHAR16 *out, UINTN cap);
 
+/* ---- eightball.c (pure core, host-testable) ---- */
+#define EIGHTBALL_COUNT 20
+#define EIGHTBALL_YES 0
+#define EIGHTBALL_MAYBE 1
+#define EIGHTBALL_NO 2
+
+const char *eightball_answer(int index);
+int         eightball_kind(int index);
+UINT64      eightball_rand(UINT64 *state);
+int         eightball_pick(UINT64 *state);
+
 /* ---- console.c ---- */
 void con_flush(void);
 void con_putc(CHAR16 c);
@@ -75,6 +86,7 @@ void       fs_close(EFI_FILE_PROTOCOL *f);
 
 /* ---- shell.c ---- */
 void shell_run(void);
+int  shell_read_line(const char *prompt, CHAR16 *buf, UINTN cap);
 void shell_history_add(const CHAR16 *line);
 void shell_history_dump(void);
 const CHAR16 *shell_history_get(int index_from_newest);
@@ -122,5 +134,6 @@ int cmd_clear(UINTN argc, CHAR16 **argv);
 int cmd_history(UINTN argc, CHAR16 **argv);
 int cmd_reboot(UINTN argc, CHAR16 **argv);
 int cmd_exit(UINTN argc, CHAR16 **argv);
+int cmd_eightball(UINTN argc, CHAR16 **argv);
 
 #endif /* PLASMA_H */

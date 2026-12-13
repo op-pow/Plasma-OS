@@ -135,6 +135,61 @@ static void test_path(void)
     check_path(U16("/EFI/BOOT/"), U16("\\"), U16("\\EFI\\BOOT"), __LINE__);
 }
 
+static void test_eightball(void)
+{
+    int seen[EIGHTBALL_COUNT] = { 0 };
+    int kinds[3] = { 0 };
+    UINT64 state = 0xDEADBEEFCAFEBABEULL;
+
+    /* every answer has text and a valid category */
+    for (int i = 0; i < EIGHTBALL_COUNT; i++) {
+        const char *text = eightball_answer(i);
+        int kind = eightball_kind(i);
+        CHECK(text != NULL && text[0] != 0);
+        CHECK(kind >= EIGHTBALL_YES && kind <= EIGHTBALL_NO);
+        kinds[kind]++;
+    }
+    CHECK(kinds[EIGHTBALL_YES] > 0);
+    CHECK(kinds[EIGHTBALL_MAYBE] > 0);
+    CHECK(kinds[EIGHTBALL_NO] > 0);
+
+    /* out of range is not a crash */
+    CHECK(eightball_answer(-1) == NULL);
+    CHECK(eightball_answer(EIGHTBALL_COUNT) == NULL);
+
+    /* picks stay in range and eventually reach every answer */
+    for (int i = 0; i < 2000; i++) {
+        int pick = eightball_pick(&state);
+        CHECK(pick >= 0 && pick < EIGHTBALL_COUNT);
+        seen[pick]++;
+    }
+    for (int i = 0; i < EIGHTBALL_COUNT; i++) {
+        checks++;
+        if (seen[i] == 0) {
+            printf("FAIL %s:%d: answer %d never picked in 2000 draws\n",
+                   __FILE__, __LINE__, i);
+            failures++;
+        }
+    }
+
+    /* the same seed replays the same sequence; different seeds diverge */
+    UINT64 a = 42, b = 42, c = 43;
+    int same = 1, diverged = 0;
+    for (int i = 0; i < 50; i++) {
+        int x = eightball_pick(&a);
+        int y = eightball_pick(&b);
+        int z = eightball_pick(&c);
+        if (x != y) same = 0;
+        if (x != z) diverged = 1;
+    }
+    CHECK(same);
+    CHECK(diverged);
+
+    /* a zero seed must not lock the generator at zero */
+    UINT64 zero = 0;
+    CHECK(eightball_rand(&zero) != 0);
+}
+
 static void test_lib(void)
 {
     CHAR16 wbuf[16];
@@ -161,6 +216,7 @@ int main(void)
     test_format();
     test_split();
     test_path();
+    test_eightball();
     test_lib();
 
     printf("%d checks, %d failures\n", checks, failures);
