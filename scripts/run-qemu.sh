@@ -5,8 +5,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-CODE=/usr/share/edk2/x64/OVMF_CODE.4m.fd
-VARS_SRC=/usr/share/edk2/x64/OVMF_VARS.4m.fd
+if [ -f /usr/share/OVMF/OVMF_CODE_4M.fd ]; then
+    CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
+    VARS_SRC=/usr/share/OVMF/OVMF_VARS_4M.fd
+else
+    CODE=/usr/share/edk2/x64/OVMF_CODE.4m.fd
+    VARS_SRC=/usr/share/edk2/x64/OVMF_VARS.4m.fd
+fi
 VARS=build/OVMF_VARS.fd
 
 if [ ! -f build/BOOTX64.EFI ]; then

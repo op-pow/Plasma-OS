@@ -44,10 +44,16 @@ test: $(HOSTBIN)
 esp: $(EFI)
 	./scripts/mkesp.sh
 
+vbox: $(EFI)
+	./scripts/mkvirtualbox.sh
+
+iso: $(EFI)
+	./scripts/mkiso.sh
+
 smoke: $(EFI)
 	./scripts/smoke.sh
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all test esp smoke clean
+.PHONY: all test esp vbox iso smoke clean

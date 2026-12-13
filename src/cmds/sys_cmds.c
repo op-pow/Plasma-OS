@@ -189,6 +189,56 @@ int cmd_history(UINTN argc, CHAR16 **argv)
     return 0;
 }
 
+int cmd_magic8(UINTN argc, CHAR16 **argv)
+{
+    static const char *answers[] = {
+        "It is certain",
+        "It is decidedly so",
+        "Without a doubt",
+        "Yes - definitely",
+        "You may rely on it",
+        "As I see it, yes",
+        "Most likely",
+        "Outlook good",
+        "Yes",
+        "Signs point to yes",
+        "Reply hazy, try again",
+        "Ask again later",
+        "Better not tell you now",
+        "Cannot predict now",
+        "Concentrate and ask again",
+        "Don't count on it",
+        "My reply is no",
+        "My sources say no",
+        "Outlook not so good",
+        "Very doubtful"
+    };
+    EFI_TIME now = {0};
+    EFI_STATUS status = g.rt->GetTime(&now, NULL);
+    UINT64 seed;
+    UINT64 answer;
+
+    if (EFI_ERROR(status)) {
+        seed = (UINT64)now.Second + (UINT64)now.Year * 1000ULL;
+    } else {
+        seed = (UINT64)now.Nanosecond ^
+               ((UINT64)now.Second << 32) ^
+               ((UINT64)now.Day << 16) ^
+               (UINT64)now.Month ^ ((UINT64)now.Year << 40);
+    }
+
+    seed ^= seed >> 12;
+    seed ^= seed << 25;
+    seed ^= seed >> 27;
+    answer = seed * 2685821657736338717ULL;
+
+    kprintf("The Magic 8-Ball says: ");
+    con_set_color(EFI_LIGHTCYAN, EFI_BLACK);
+    kprintf("%s\n", answers[answer % 20ULL]);
+    con_reset_color();
+    return 0;
+}
+
 int cmd_reboot(UINTN argc, CHAR16 **argv)
 {
     kprintf("cold reset requested...\n");

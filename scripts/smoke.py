@@ -21,8 +21,12 @@ BUILD = ROOT / "build"
 ESP = BUILD / "esp"
 SOCK = BUILD / "qmp.sock"
 VARS = BUILD / "OVMF_VARS.fd"
-OVMF_CODE = pathlib.Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd")
-OVMF_VARS = pathlib.Path("/usr/share/edk2/x64/OVMF_VARS.4m.fd")
+OVMF_CODE = pathlib.Path("/usr/share/OVMF/OVMF_CODE_4M.fd")
+OVMF_VARS = pathlib.Path("/usr/share/OVMF/OVMF_VARS_4M.fd")
+if not OVMF_CODE.exists():
+    OVMF_CODE = pathlib.Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd")
+if not OVMF_VARS.exists():
+    OVMF_VARS = pathlib.Path("/usr/share/edk2/x64/OVMF_VARS.4m.fd")
 
 KEYMAP = {
     " ": "spc", "\n": "ret", ".": "dot", "/": "slash", "-": "minus",
