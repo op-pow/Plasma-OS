@@ -27,7 +27,8 @@ OVMF_VARS = pathlib.Path("/usr/share/edk2/x64/OVMF_VARS.4m.fd")
 KEYMAP = {
     " ": "spc", "\n": "ret", ".": "dot", "/": "slash", "-": "minus",
     "_": "shift-minus", "~": "shift-graveaccent", "*": "shift-8",
-    "=": "equal", ":": "shift-semicolon",
+    "=": "equal", ":": "shift-semicolon", "?": "shift-slash",
+    ",": "comma", "'": "apostrophe",
 }
 
 
@@ -168,6 +169,8 @@ def main():
             ("shot4.ppm", ["clear\n", "mkdir tmp\n", "cp readme.md tmp/copy.md\n",
                            "ls -l tmp\n", "tree\n", "history\n"]),
             ("shot5.ppm", ["clear\n", "memmap low\n"]),
+            ("shot6.ppm", ["clear\n", "8ball will this boot\n"]),
+            ("shot7.ppm", ["clear\n", "8ball\n", "is the ball alive\n", "q\n"]),
         ]
         for name, lines in batches:
             for line in lines:
@@ -188,7 +191,7 @@ def main():
             qemu.kill()
 
     print("\nscreenshots:")
-    for idx in (1, 2, 3, 4, 5):
+    for idx in (1, 2, 3, 4, 5, 6, 7):
         path = BUILD / f"shot{idx}.ppm"
         if path.exists():
             png = path.with_suffix(".png")

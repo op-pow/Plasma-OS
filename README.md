@@ -62,6 +62,7 @@ Real hardware: write `build/plasma-esp.img` to a USB stick (`dd`), or copy
 |---|---|
 | files | `ls [-l] [-a] [path]` `cd [path]` `pwd` `cat file...` `mkdir dir` `rm path` `cp src dst` `mv src dst` `touch file` `tree [path] [depth]` `stat path` |
 | volumes | `df` `mount` |
+| games | `8ball [question]` |
 | system | `help` `echo` `uname` `whoami` `date` `free` `memmap [low]` `history` `clear` `reboot` `exit` |
 
 Paths accept `/` or `\`, `~` means the volume root, `.`/`..` are resolved
@@ -70,6 +71,33 @@ and up/down history.
 
 Deliberately **not** implemented: pipes, redirection, globbing, job control,
 scripts. This is a shell, not a POSIX userland.
+
+## Magic 8 ball
+
+```
+plasma\# 8ball will this boot
+
+  q: will this boot
+
+  shaking...
+
+      .-------.
+     /         \
+    |     8     |
+     \         /
+      '-------'
+      no     "My reply is no"
+  1 asked: 0 yes 0 maybe 1 no
+```
+
+`8ball <question>` answers once. `8ball` with no arguments opens a session: ask
+as many questions as you like, `q` or a blank line leaves, and the tally of
+yes/maybe/no persists for the whole session. The 20 classic answers are split
+10 affirmative / 5 non-committal / 5 negative and colored to match.
+
+There is no RNG in firmware, so the seed comes from `RuntimeServices->GetTime`
+plus `GetNextMonotonicCount`, fed into xorshift64. The answering logic
+(`src/eightball.c`) is firmware-free and host-tested.
 
 ## Layout
 
@@ -86,6 +114,8 @@ src/fs.c              boot volume root, absolute open helper
 src/shell.c           prompt, line editor, history, builtin dispatch
 src/cmds/fs_cmds.c    file system commands
 src/cmds/sys_cmds.c   system commands
+src/cmds/eightball_cmd.c  the interactive 8ball game (entropy, prompts, art)
+src/eightball.c       answer table + xorshift64 picker (host-tested)
 src/main.c            efi_main
 tests/host_test.c     host unit tests (format / tokenize / path / string)
 scripts/              mkesp.sh, run-qemu.sh, smoke.py (+ smoke.sh)

@@ -144,6 +144,23 @@ static int read_line(CHAR16 *buf, UINTN cap, UINTN col0, UINTN row0, UINTN cols)
     }
 }
 
+/* Prompt + read one line, reusing the shell's line editor. Used by commands
+ * that want to run an interactive session (e.g. 8ball). */
+int shell_read_line(const char *prompt, CHAR16 *buf, UINTN cap)
+{
+    UINTN cols = console_cols();
+
+    con_set_color(EFI_LIGHTCYAN, EFI_BLACK);
+    kprintf("%s", prompt ? prompt : "");
+    con_reset_color();
+    con_flush();
+
+    UINTN col0 = (UINTN)g.out->Mode->CursorColumn;
+    UINTN row0 = (UINTN)g.out->Mode->CursorRow;
+
+    return read_line(buf, cap, col0, row0, cols);
+}
+
 static const plasma_cmd *find_command(const CHAR16 *name)
 {
     CHAR16 wide[32];
@@ -204,6 +221,7 @@ void shell_run(void)
 }
 
 const plasma_cmd plasma_cmds[] = {
+    { "8ball",   "8ball [question]",            "ask the magic 8 ball a question",    cmd_eightball },
     { "help",    "help",                        "list commands",                      cmd_help    },
     { "ls",      "ls [-l] [-a] [path]",         "list directory contents",            cmd_ls      },
     { "cd",      "cd [path]",                   "change directory ('~' = volume root)", cmd_cd    },
