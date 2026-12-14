@@ -167,6 +167,34 @@ int cmd_grep(UINTN argc, CHAR16 **argv);
 int cmd_hexdump(UINTN argc, CHAR16 **argv);
 int cmd_uptime(UINTN argc, CHAR16 **argv);
 int cmd_sync(UINTN argc, CHAR16 **argv);
+
+/* ---- graphics: our own desktop, straight onto the GOP framebuffer ---- */
+typedef struct {
+    UINT32 *base;        /* linear framebuffer, 32 bits per pixel */
+    UINT32  width;
+    UINT32  height;
+    UINT32  stride;      /* pixels per scanline, >= width */
+    int     bgr;         /* 1 = B,G,R,X byte order (what OVMF usually reports) */
+    int     ready;
+} gfx_surface;
+
+extern gfx_surface gfx;
+
+int    gfx_init(void);
+void   gfx_list_modes(void);
+int    gfx_set_mode(UINT32 w, UINT32 h);
+void   gfx_restore_mode(void);
+UINT32 gfx_rgb(UINT8 r, UINT8 g, UINT8 b);
+void   gfx_clear(UINT32 color);
+void   gfx_pixel(UINT32 x, UINT32 y, UINT32 color);
+void   gfx_rect(UINT32 x, UINT32 y, UINT32 w, UINT32 h, UINT32 color);
+void   gfx_frame(UINT32 x, UINT32 y, UINT32 w, UINT32 h, UINT32 color);
+void   gfx_gradient_v(UINT32 x, UINT32 y, UINT32 w, UINT32 h, UINT32 top, UINT32 bottom);
+void   gfx_glow(UINT32 cx, UINT32 cy, UINT32 radius, UINT32 color, UINT32 strength);
+void   gfx_round_rect(UINT32 x, UINT32 y, UINT32 w, UINT32 h, UINT32 r, UINT32 color);
+void   gfx_text(UINT32 col, UINT32 row, const char *text, UINTN fg, UINTN bg);
+int    gfx_desktop(void);
+int    cmd_gop(UINTN argc, CHAR16 **argv);
 int cmd_df(UINTN argc, CHAR16 **argv);
 int cmd_mount(UINTN argc, CHAR16 **argv);
 int cmd_umount(UINTN argc, CHAR16 **argv);

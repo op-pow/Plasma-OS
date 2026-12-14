@@ -73,6 +73,7 @@ also drop `BOOTX64.EFI` into `EFI/BOOT/` and pick it from the firmware boot menu
 | write | `mkdir dir` `rmdir dir` `rm path` `cp src dst` `mv src dst` `touch file` |
 | volumes | `df` `mount [fsN] [path]` `umount <path>` `lsvol` |
 | games | `8ball [question]` |
+| graphics | `gop [list\|WxH\|desktop\|text]` |
 | system | `help [command]` `echo` `uname` `whoami` `date` `uptime` `free` `memmap [low]` `sync` `history` `clear` `reboot` `exit` |
 
 Paths are Unix style: `/` is the root, `\` is accepted as a separator, `~` also
@@ -143,6 +144,49 @@ Path resolution is longest-prefix on whole segments, so `/bootleg` never
 resolves to `/boot`, and `..` clamps at `/`. Writes to a virtual directory fail
 with "read-only virtual directory" rather than a firmware status code.
 
+## Graphics
+
+`gop` talks to the Graphics Output Protocol directly: no Wayland, no X11, no
+compositor protocol, no GPU driver. Firmware hands over a linear 32-bit
+framebuffer and we write pixels into it with plain integer arithmetic.
+
+```
+plasma\# gop list
+mode  resolution   format    scanline
+0   * 1280x800     BGRA8888  1280 px
+...
+22    1920x1080    BGRA8888  1920 px
+      ^ 1080p available
+29    2560x1600    BGRA8888  2560 px
+
+plasma\# gop desktop      # draw the whole desktop at 1920x1080
+plasma\# gop 2560x1600    # or just switch mode
+plasma\# gop text         # back to the firmware text console
+```
+
+Verified under OVMF: 30 modes are offered, 1920x1080 is one of them, and a QMP
+screendump of the framebuffer comes back as a genuine 1920x1080 image.
+
+What exists now: mode enumeration and switching, pixel / rect / frame / rounded
+rect, vertical gradient, additive radial glow (fake bloom), and text stamped
+through the firmware console font.
+
+What a real desktop environment still needs, in order:
+
+- **our own bitmap font** — the console font is one fixed cell size for the whole
+  screen, which is why text looks tiny at 1080p and cannot be scaled per window
+- **a back buffer plus damage rectangles** — 1920x1080x4 is 8.3 MB per frame, so
+  full-screen redraws do not fit an interactive budget
+- **an event loop** — Simple Text Input for the keyboard, Simple Pointer for the
+  mouse where firmware exposes it, and a 60 Hz timer from BootServices->SetTimer
+- **window list, focus, hit testing, menu bar, dock**, then apps (the shell,
+  8ball, a file manager on top of the mount table)
+
+Honest constraints: there is no GPU acceleration (every pixel is a CPU store, and
+the framebuffer is typically write-combining, so expect a few hundred MB/s), no
+vsync (tearing is possible until double buffering lands), and the framebuffer
+lives in firmware-owned memory you must not remap carelessly.
+
 ## Magic 8 ball
 
 ```
@@ -186,6 +230,8 @@ src/fs.c              volume open + vfs_open through the mount table
 src/shell.c           prompt, line editor, history, builtin dispatch
 src/cmds/fs_cmds.c    file system + mount/umount/lsvol commands
 src/cmds/text_cmds.c  head, tail, wc, grep, hexdump
+src/gfx.c             GOP framebuffer: modes, primitives, the desktop
+src/cmds/gfx_cmds.c   the `gop` command
 src/cmds/sys_cmds.c   system commands
 src/cmds/eightball_cmd.c  the interactive 8ball game (entropy, prompts, art)
 src/eightball.c       answer table + xorshift64 picker (host-tested)
@@ -207,11 +253,12 @@ mount-table resolution (longest prefix, segment boundaries, unmount fallback,
 the table limit) and the printf implementation — 2137 assertions.
 
 `make smoke` boots the real binary under OVMF in QEMU with **two** disks, waits
-for the screen to settle, then types ~40 commands over QMP and captures one
+for the screen to settle, then types ~45 commands over QMP and captures one
 screenshot per group: navigation, `cat`, `df`/`free`, writes, `memmap`, both
-`8ball` modes, `lsvol`/`mount fs1`/`cat` from the second disk, `umount`, and the
+`8ball` modes, `lsvol`/`mount fs1`/`cat` from the second disk, `umount`, the
 text tools (`wc`, `head`, `grep -n`, `tail`, `help grep`, `uptime`, `sync`,
-`rmdir`).
+`rmdir`), and finally `gop list` plus `gop desktop` — the desktop grab comes back
+as a 1920x1080 image, which is how the mode switch is verified.
 
 Status: boots on OVMF, reads and writes FAT volumes, mounts and unmounts a
 second volume, all commands above verified on screen. Real media verified too:

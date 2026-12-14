@@ -250,6 +250,7 @@ const plasma_cmd plasma_cmds[] = {
     { "date",    "date",                        "show firmware realtime clock",       cmd_date    },
     { "uptime",  "uptime",                      "show platform uptime",               cmd_uptime  },
     { "sync",    "sync",                        "flush all mounted volumes",          cmd_sync    },
+    { "gop",     "gop [list|WxH|desktop|text]", "graphics modes + our own desktop",   cmd_gop     },
     { "uname",   "uname",                       "show system identification",         cmd_uname   },
     { "whoami",  "whoami",                      "show current user",                  cmd_whoami  },
     { "history", "history",                     "show command history",               cmd_history },

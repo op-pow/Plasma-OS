@@ -354,11 +354,13 @@ int cmd_rm(UINTN argc, CHAR16 **argv)
     if (EFI_ERROR(status)) return cmd_error(status, path);
 
     status = f->Delete(f);
-    vfs_close_file(f);
     if (EFI_ERROR(status)) {
+        vfs_close_file(f);
         err_msg("cannot delete (directory not empty?)", path);
         return 1;
     }
+    /* Delete() closes the handle itself - closing it again would touch a
+     * freed object and hang the shell. */
     return 0;
 }
 
@@ -386,11 +388,12 @@ int cmd_rmdir(UINTN argc, CHAR16 **argv)
     }
 
     status = f->Delete(f);
-    vfs_close_file(f);
     if (EFI_ERROR(status)) {
+        vfs_close_file(f);
         err_msg("directory not empty", path);
         return 1;
     }
+    /* Delete() already closed the handle. */
     return 0;
 }
 
@@ -457,9 +460,11 @@ int cmd_mv(UINTN argc, CHAR16 **argv)
     status = vfs_open(src, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0, &f, NULL);
     if (EFI_ERROR(status)) return cmd_error(status, src);
     status = f->Delete(f);
-    vfs_close_file(f);
-    if (EFI_ERROR(status)) return cmd_error(status, src);
-    return 0;
+    if (EFI_ERROR(status)) {
+        vfs_close_file(f);
+        return cmd_error(status, src);
+    }
+    return 0;   /* Delete() closed the source handle */
 }
 
 /* ---------------- tree ---------------- */

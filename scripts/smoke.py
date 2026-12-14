@@ -180,12 +180,16 @@ def main():
                             "grep -n plasma /boot/readme.md\n"]),
             ("shot11.ppm", ["clear\n", "tail -n 3 /boot/readme.md\n", "help grep\n",
                             "uptime\n", "sync\n", "rmdir /boot/tmp\n"]),
+            ("shot12.ppm", ["clear\n", "gop list\n"]),
+            ("shot13.ppm", ["clear\n", "gop desktop\n"]),
+            ("shot14.ppm", [" "]),
         ]
         for name, lines in batches:
             for line in lines:
                 print(f"  > {line.strip()}")
                 type_text(qmp, line)
                 time.sleep(0.8)
+            time.sleep(2.5)          # let 1080p drawing finish before the grab
             path = BUILD / name
             qmp.screendump(path)
             nonblack, size = screen_stats(path)
@@ -200,7 +204,7 @@ def main():
             qemu.kill()
 
     print("\nscreenshots:")
-    for idx in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11):
+    for idx in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14):
         path = BUILD / f"shot{idx}.ppm"
         if path.exists():
             png = path.with_suffix(".png")
