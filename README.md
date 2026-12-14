@@ -305,6 +305,12 @@ Closed since the first kernel version:
   A 12x18 software cursor in white-on-black with the background under it saved
   and restored on every move, so it can be lifted and redrawn without leaving
   ghosts.
+- **gtest** — type `gtest` in the kernel console and it floods the whole screen
+  with 1000 distinct colours, one per frame, then puts the desktop back. The
+  colours are unique by construction (i * an odd constant, masked to 24 bits is
+  a bijection), checked at runtime, and each one is read back from scanout
+  memory before the next, so `[gtest] flashed 1000 colours, 1000 unique, scanout
+  read back 1000/1000` proves the pixels really reached VRAM.
 - **PS/2 mouse** — the 8042 controller is configured for aux IRQ12, the ACKs are
   checked and the 3-byte packets (sign bits, 2x scaling, y inverted) are
   assembled into a cursor position. Bytes are polled out of port `0x64/0x60`

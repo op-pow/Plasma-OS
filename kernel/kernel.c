@@ -2207,6 +2207,70 @@ static void mouse_poll(void)
     }
 }
 
+/* ---- gtest: flash 1000 distinct colours through the real scanout ---- */
+
+static volatile int gtest_requested;
+static UINT32 gtest_seen[1000];
+
+static int gtest_same(const char *a, const char *b)
+{
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+/* Distinct by construction: multiplying by an odd constant is a bijection on
+ * the low 24 bits, so i = 0..999 can never collide. */
+static UINT32 gtest_colour(UINT32 i)
+{
+    UINT32 v = (i * 0x9E3779B1u) & 0xFFFFFFu;
+
+    return fb_rgb((UINT8)((v >> 16) & 0xFF), (UINT8)((v >> 8) & 0xFF), (UINT8)(v & 0xFF));
+}
+
+static void gtest_run(void)
+{
+    UINT32 w = bi->fb_width, h = bi->fb_height;
+    UINT64 pixels = (UINT64)w * h, bytes = pixels * 4;
+    UINT32 *save = (UINT32 *)kmalloc_pages((bytes + 4095) / 4096);
+    UINT32 unique = 0, readback = 0;
+    UINT64 t0 = ticks;
+
+    if (save) for (UINT64 i = 0; i < pixels; i++) save[i] = gfx_bb[i];
+
+    for (UINT32 i = 0; i < 1000; i++) {
+        UINT32 c = gtest_colour(i);
+        int dup = 0;
+
+        for (UINT32 j = 0; j < unique; j++) if (gtest_seen[j] == c) { dup = 1; break; }
+        if (!dup) gtest_seen[unique++] = c;
+
+        fb_rect(0, 0, w, h, c);
+        gfx_present();
+
+        /* one sample straight out of scanout memory, not out of our backbuffer */
+        if (gfx_vram[(UINT64)(h / 2) * bi->fb_stride + w / 2] == c) readback++;
+
+        if ((i & 3) == 3) {
+            UINT64 t = ticks;
+            while (ticks == t) __asm__ __volatile__("pause");
+        }
+    }
+
+    if (save) {
+        for (UINT64 i = 0; i < pixels; i++) gfx_bb[i] = save[i];
+        fb_dirty = 1;
+        gfx_present();
+    }
+
+    slog("[gtest] flashed 1000 colours, ");
+    slog_dec((UINT64)unique);
+    slog(" unique, scanout read back ");
+    slog_dec((UINT64)readback);
+    slog("/1000 in ");
+    slog_dec(ticks - t0);
+    slog(" ticks\n");
+}
+
 /* ---------------- user mode: our own GDT, TSS, ring 3 and int 0x80 ---------------- */
 
 static UINT64 gdt[8] __attribute__((aligned(16)));
@@ -2658,6 +2722,7 @@ void keyboard_irq(void)
             slog("[typed] ");
             slog(typed);
             slog("\n");
+            if (gtest_same(typed, "gtest")) gtest_requested = 1;
             typed_len = 0;
         }
     } else if (typed_len < (int)sizeof typed - 1) {
@@ -2800,6 +2865,10 @@ void kmain(BOOT_INFO *info)
             __asm__ __volatile__("hlt");
 
             mouse_poll();
+            if (gtest_requested) {
+                gtest_requested = 0;
+                gtest_run();
+            }
             if (mouse_moved) {
                 mouse_moved = 0;
                 cursor_draw();
