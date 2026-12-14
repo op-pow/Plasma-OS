@@ -252,12 +252,32 @@ static void put_char(char c)
     cur_x += 6 * text_scale;
 }
 
+static int nthreads;
+static void console_clamp(void);
+
+/* The thread bars sit at the bottom of the screen; the console stops above
+ * them so text never runs underneath. Same numbers render_threads uses. */
+static UINT32 console_bottom(void)
+{
+    UINT32 rows = nthreads > 1 ? (UINT32)nthreads : 1;
+    UINT32 top = CONSOLE_Y + 100;
+    UINT32 avail = bi->fb_height > top + 70 ? bi->fb_height - 70 - top : 1;
+    UINT32 step = avail / rows;
+    UINT32 y0;
+
+    if (step > 60) step = 60;
+    if (step < 40) step = 40;
+    y0 = bi->fb_height > 70 + rows * step ? bi->fb_height - 70 - rows * step : top;
+    return y0 - 10;
+}
+
 static void print(const char *s)
 {
     while (*s) {
         if (*s == '\n') {
             cur_x = MARGIN;
             cur_y += 7 * text_scale + 10;
+            console_clamp();
         } else {
             put_char(*s);
         }
@@ -348,7 +368,6 @@ static IDT_GATE idt[256] __attribute__((aligned(16)));
 void kfault(UINT64 vector);
 void kmain(BOOT_INFO *info);
 void timer_irq(void);
-void keyboard_irq(void);
 void lapic_timer_irq(void);
 
 extern void isr_div0(void);
@@ -622,6 +641,51 @@ static void lapic_timer_start_periodic(UINT32 initial)
 }
 
 
+/* One reading of PIT channel 0: latch, then low, then high. */
+static UINT32 pit_latch(void)
+{
+    UINT32 v;
+
+    outb(0x43, 0x00);
+    v = inb(0x40);
+    v |= (UINT32)inb(0x40) << 8;
+    return v;
+}
+
+/* Calibrate the local APIC timer against the PIT's *counter*, not its
+ * interrupts.
+ *
+ * Counting PIT interrupts was wrong: IRQ0 can be delivered again before the
+ * counter has reloaded (the PIC is still in it from not being EOI'd), so the
+ * "100 ticks = 1 s" window came out ~2.6x short and the periodic timer then
+ * ran 2.6x fast - and before that, with a 10 tick window, ~23x fast. The PIT
+ * counter itself is a real 1.193182 MHz clock: divisor 11931 reloads every
+ * 10 ms, and counting reloads needs no interrupts at all. 50 reloads are
+ * exactly 0.5 s, so double the count to get the APIC counter rate per second. */
+static void lapic_timer_calibrate(void)
+{
+    UINT32 prev = pit_latch(), cur, wraps = 0, start, end;
+
+    lapic_timer_start_calibration();        /* one-shot max, read as a counter */
+    start = lapic_read(0x390);
+
+    while (wraps < 50) {
+        cur = pit_latch();
+        if (cur > prev + 6000) wraps++;     /* the counter reloaded */
+        prev = cur;
+    }
+    end = lapic_read(0x390);
+
+    lapic_hz = (UINT32)((UINT64)(start - end) * 2);      /* counts per second */
+
+    lapic_timer_start_periodic(lapic_hz / 100);
+    pic_mask_all();                                      /* PIC is done */
+
+    slog("[kernel] lapic: ");
+    slog_dec(lapic_hz);
+    slog(" hz, timer now 100 hz via apic\n");
+}
+
 /* ---------------- ACPI: enumerate the CPUs (MADT) ---------------- */
 
 static UINT8  cpu_apic_ids[32];
@@ -845,9 +909,6 @@ static volatile UINT64 irq1_count;
 static int timer_logged;
 static int shift_down, ctrl_down;
 
-static int calibrating = 1;
-static int calib_pit_ticks;
-static UINT32 calib_start_count;
 
 static UINT64 heap_next, heap_end, heap_pages_total, heap_pages_used;
 
@@ -883,17 +944,36 @@ static void status_redraw(void)
     text_scale = save_s;
 }
 
-/* ---------------- console area ---------------- */
-
 static void console_clear(void)
 {
-    fb_rect(0, CONSOLE_Y - 16, bi->fb_width, bi->fb_height - CONSOLE_Y + 16,
+    fb_rect(0, CONSOLE_Y - 16, bi->fb_width, console_bottom() - (CONSOLE_Y - 16),
             fb_rgb(10, 10, 20));
     cur_x = MARGIN;
     cur_y = CONSOLE_Y;
 }
 
 static int scroll_logged;
+
+/* Keep the cursor inside the console band: the band ends where the thread
+ * bars start, which depends on the resolution. */
+static void console_clamp(void)
+{
+    UINT32 line = 7 * text_scale + 12;
+    UINT32 bottom = console_bottom();
+
+    if (bottom <= CONSOLE_Y + line) {
+        cur_y = CONSOLE_Y;
+        return;
+    }
+    while (cur_y + 7 * text_scale > bottom && cur_y > CONSOLE_Y) {
+        fb_scroll(0, CONSOLE_Y - 16, bi->fb_width, bottom - (CONSOLE_Y - 16), line);
+        cur_y -= line;
+        if (!scroll_logged) {
+            scroll_logged = 1;
+            slog("[console] scrolled instead of clearing\n");
+        }
+    }
+}
 
 static void console_putc(char c)
 {
@@ -902,16 +982,7 @@ static void console_putc(char c)
 
         cur_x = MARGIN;
         cur_y += line;
-        if (cur_y + 7 * text_scale > bi->fb_height - 140) {
-            /* scroll the console band instead of clearing it */
-            fb_scroll(0, CONSOLE_Y - 16, bi->fb_width,
-                      bi->fb_height - 140 - (CONSOLE_Y - 16), line);
-            cur_y -= line;
-            if (!scroll_logged) {
-                scroll_logged = 1;
-                slog("[console] scrolled instead of clearing\n");
-            }
-        }
+        console_clamp();
         return;
     }
     if (c == 8) {
@@ -921,6 +992,7 @@ static void console_putc(char c)
         }
         return;
     }
+    console_clamp();
     put_char(c);
 }
 
@@ -1840,7 +1912,7 @@ static void vfs_demo(void)
 static UINT64 gfx_lfb;          /* linear framebuffer BAR, 0 if we could not find one */
 static UINT32 *gfx_vram;
 static UINT32 *gfx_bb;
-static int mouse_x = 960, mouse_y = 540;
+static int mouse_x, mouse_y;
 static volatile int mouse_moved;
 static volatile UINT64 mouse_packets;
 static volatile int mouse_logged;
@@ -1934,6 +2006,40 @@ static int gfx_modeset(UINT32 w, UINT32 h)
     return 1;
 }
 
+/* Dynamic mode: the monitor decides, not a constant.
+ *
+ * The firmware already put the card into the attached monitor's preferred
+ * mode (OVMF reads the monitor's EDID, and BOOT_INFO carries the GOP size), so
+ * that is the first thing we try. The bochs dispi has no EDID register of its
+ * own, so this is the only resolution hint the kernel has; below it is a list
+ * of sane fallbacks, largest first, and each candidate is only tried if the
+ * adapter's video memory can hold a 32bpp frame for it. Whatever takes is
+ * verified by the read-back inside gfx_modeset. */
+static const UINT16 gfx_try[][2] = {
+    { 2560, 1440 }, { 1920, 1080 }, { 1600, 900 }, { 1366, 768 },
+    { 1280, 720 }, { 1024, 768 }, { 800, 600 },
+};
+
+static void gfx_modeset_dynamic(void)
+{
+    UINT32 vram = (UINT32)vbe_read(0x0A) * 65536u;    /* read-only index, 64K units */
+
+    if (bi->fb_width >= 640 && bi->fb_height >= 480 &&
+        (UINT64)bi->fb_width * bi->fb_height * 4 <= vram) {
+        if (gfx_modeset((UINT16)bi->fb_width, (UINT16)bi->fb_height)) return;
+    }
+
+    for (UINT32 i = 0; i < sizeof gfx_try / sizeof gfx_try[0]; i++) {
+        UINT16 w = gfx_try[i][0], h = gfx_try[i][1];
+
+        if ((UINT64)w * h * 4 > vram) continue;
+        if (w == (UINT16)bi->fb_width && h == (UINT16)bi->fb_height) continue;
+        if (gfx_modeset(w, h)) return;
+    }
+
+    slog("[gfx] no mode took, staying on the firmware framebuffer\n");
+}
+
 /* all drawing goes to a RAM backbuffer so a frame is never half-painted */
 static void gfx_init(void)
 {
@@ -1969,6 +2075,25 @@ static void gfx_present(void)
     }
 }
 
+/* Copy one rectangle from the backbuffer to scanout. A cursor move dirties two
+ * 12x18 squares; copying the whole 4-8 MB frame at 100 Hz is what made the
+ * pointer crawl. */
+static void gfx_present_rect(UINT32 x, UINT32 y, UINT32 w, UINT32 h)
+{
+    if (!gfx_bb || !gfx_vram) return;
+    if (x > bi->fb_width) return;
+    if (y > bi->fb_height) return;
+    if (x + w > bi->fb_width) w = bi->fb_width - x;
+    if (y + h > bi->fb_height) h = bi->fb_height - y;
+
+    for (UINT32 row = 0; row < h; row++) {
+        UINT32 *src = gfx_bb + (UINT64)(y + row) * bi->fb_width + x;
+        UINT32 *dst = gfx_vram + (UINT64)(y + row) * bi->fb_stride + x;
+
+        for (UINT32 col = 0; col < w; col++) dst[col] = src[col];
+    }
+}
+
 /* ---- desktop ---- */
 
 static void desktop_draw(void)
@@ -1998,7 +2123,7 @@ static void desktop_draw(void)
     text_scale = 2;
     text_color = fb_rgb(200, 220, 255);
     print("TERMINAL - RING 0 - NO FIRMWARE SERVICES");
-    cur_x = wx + ww - 150;
+    cur_x = wx + ww - 14 - 13 * 12;      /* 13 chars at scale 2, inside the frame */
     text_color = fb_rgb(0, 190, 255);
     print("PLASMA OS 1.0");
 
@@ -2112,7 +2237,6 @@ static void cursor_draw(void)
     cur_px = mx;
     cur_py = my;
     cur_drawn = 1;
-    fb_dirty = 1;
 }
 
 /* ---- PS/2 mouse (IRQ12) ---- */
@@ -2154,6 +2278,9 @@ static void mouse_init(void)
 {
     UINT8 cfg;
 
+    mouse_x = (int)bi->fb_width / 2;
+    mouse_y = (int)bi->fb_height / 2;
+
     outb(0x64, 0xA8);                            /* enable the aux port */
     mouse_wait_write(); outb(0x64, 0x20);        /* read config */
     cfg = mouse_read();
@@ -2184,8 +2311,8 @@ static void mouse_feed(UINT8 b)
         int dy = (int)mouse_byte[2] - ((f & 0x20) ? 256 : 0);
 
         mouse_idx = 0;
-        mouse_x += dx * 2;
-        mouse_y -= dy * 2;                           /* ps/2 y grows upwards */
+        mouse_x += dx;                               /* 0xF6 left it at 1:1 */
+        mouse_y -= dy;                               /* ps/2 y grows upwards */
         if (mouse_x < 0) mouse_x = 0;
         if (mouse_y < 0) mouse_y = 0;
         if (mouse_x > (int)bi->fb_width - CUR_W) mouse_x = (int)bi->fb_width - CUR_W;
@@ -2402,10 +2529,14 @@ void syscall_handler(UINT64 *f)
     } else if (nr == 2) {
         slog("[user] sys_exit\n");
         user_exited = 1;
-        fb_rect(0, 540, bi->fb_width, 60, fb_rgb(10, 10, 20));
+        {
+            UINT32 y = console_bottom() > 110 ? console_bottom() - 80 : CONSOLE_Y;
+
+            fb_rect(0, y, bi->fb_width, 60, fb_rgb(10, 10, 20));
+            cur_y = y + 10;
+        }
         text_color = fb_rgb(255, 190, 120);
         cur_x = MARGIN;
-        cur_y = 550;
         text_scale = 3;
         print("USER TASK EXITED FROM RING 3\n");
         /* park this thread; interrupts stay enabled so the scheduler keeps
@@ -2433,7 +2564,6 @@ typedef struct {
 } THREAD;
 
 static THREAD threads[MAX_THREADS];
-static int nthreads;
 static int current;
 static volatile UINT64 switches;
 
@@ -2560,13 +2690,22 @@ static void worker_c(void) { slog("[worker] c\n"); for (;;) threads[3].counter++
 static void render_threads(void)
 {
     UINT32 save_x = cur_x, save_y = cur_y, save_c = text_color, save_s = text_scale;
+    UINT32 rows = (UINT32)nthreads;             /* one row per thread + switches */
+    UINT32 top = CONSOLE_Y + 100;
+    UINT32 avail = bi->fb_height > top + 70 ? bi->fb_height - 70 - top : 1;
+    UINT32 step = avail / rows;                 /* 60 px on 1080p, tighter below */
+    UINT32 y0;
+
+    if (step > 60) step = 60;
+    if (step < 40) step = 40;
+    y0 = bi->fb_height > 70 + rows * step ? bi->fb_height - 70 - rows * step : top;
 
     for (int i = 1; i < nthreads; i++) {
-        UINT32 y = 640 + (UINT32)(i - 1) * 60;
+        UINT32 y = y0 + (UINT32)(i - 1) * step;
         UINT64 c = threads[i].counter;
         UINT32 bar = (UINT32)((c / 4096) % 600);
 
-        fb_rect(MARGIN, y - 8, bi->fb_width - 2 * MARGIN, 50, fb_rgb(10, 10, 20));
+        fb_rect(MARGIN, y - 8, bi->fb_width - 2 * MARGIN, step - 8, fb_rgb(10, 10, 20));
         text_color = fb_rgb(150, 200, 255);
         cur_x = MARGIN;
         cur_y = y;
@@ -2580,7 +2719,7 @@ static void render_threads(void)
 
     text_color = fb_rgb(150, 200, 255);
     cur_x = MARGIN;
-    cur_y = 640 + (UINT32)(nthreads - 1) * 60;
+    cur_y = y0 + (UINT32)(nthreads - 1) * step;
     text_scale = 2;
     print("CONTEXT SWITCHES ");
     print_dec_pad(switches, 7);
@@ -2613,27 +2752,8 @@ void kfault(UINT64 vector)
 
 void timer_irq(void)
 {
-    outb(0x20, 0x20);                       /* EOI */
-
-    /* For the first 100 ms the PIT drives us while the local APIC timer runs
-     * free as a counter: that is how we learn its bus frequency. */
-    if (calibrating) {
-        calib_pit_ticks++;
-        if (calib_pit_ticks >= 10) {
-            UINT32 now = lapic_read(0x390);
-
-            lapic_hz = (calib_start_count - now) * 10;   /* 0.1 s of ticks */
-
-            lapic_timer_start_periodic(lapic_hz / 100);
-            pic_mask_all();                              /* PIC is done */
-            calibrating = 0;
-
-            slog("[kernel] lapic: ");
-            slog_dec(lapic_hz);
-            slog(" hz, timer now 100 hz via apic\n");
-        }
-        return;
-    }
+    outb(0x20, 0x20);                       /* EOI: the PIC has nothing left
+                                             * to do once the APIC timer is up */
 }
 
 void lapic_timer_irq(void)
@@ -2742,10 +2862,14 @@ void kmain(BOOT_INFO *info)
     bi = info;
 
     serial_init();
-    slog("[kernel] entry reached\n");
+    slog("[kernel] entry reached, monitor mode ");
+    slog_dec(info->fb_width);
+    slog("x");
+    slog_dec(info->fb_height);
+    slog("\n");
 
-    /* take the display over from the firmware: our mode, our framebuffer */
-    gfx_modeset(1920, 1080);
+    /* take the display over: the monitor's own mode if we can set it */
+    gfx_modeset_dynamic();
     fb_clear(fb_rgb(10, 10, 20));
 
     /* page tables */
@@ -2796,10 +2920,7 @@ void kmain(BOOT_INFO *info)
 
     /* bring the other cores up on our page tables */
     smp_start_aps();
-    calib_start_count = 0;                  /* set after the counter starts */
-    lapic_timer_start_calibration();
-    calib_start_count = 0xFFFFFFFF;
-    slog("[kernel] apic up, calibrating the timer\n");
+    lapic_timer_calibrate();
 
     /* state block */
     text_color = fb_rgb(140, 240, 160);
@@ -2870,8 +2991,12 @@ void kmain(BOOT_INFO *info)
                 gtest_run();
             }
             if (mouse_moved) {
+                int ox = cur_px, oy = cur_py, had = cur_drawn;
+
                 mouse_moved = 0;
                 cursor_draw();
+                if (had) gfx_present_rect((UINT32)ox, (UINT32)oy, CUR_W, CUR_H);
+                gfx_present_rect((UINT32)cur_px, (UINT32)cur_py, CUR_W, CUR_H);
                 if (!mouse_logged) {
                     mouse_logged = 1;
                     slog("[mouse] moved after ");

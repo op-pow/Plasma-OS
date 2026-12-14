@@ -8,7 +8,8 @@ serial output and the framebuffer that the kernel actually took over:
   2. it built its own page tables and switched CR3
   3. it loaded its own IDT
   4. a real divide-by-zero raised vector 0 and OUR handler caught it
-  5. the screen is a 1920x1080 framebuffer with our own text on it
+  5. the screen is a 1920x1080 framebuffer with our own text on it (the
+     EDID says 1920x1080 and the kernel sets that mode itself)
 
 Exit code 0 means every check passed.
 """
@@ -56,7 +57,7 @@ def main():
         "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
         "-drive", f"if=pflash,format=raw,file={VARS}",
         "-drive", f"format=raw,file={BUILD / 'plasma-esp.img'}",
-        "-net", "none", "-vga", "std", "-display", "none",
+        "-net", "none", "-device", "VGA,edid=on,xres=1920,yres=1080", "-display", "none",
         "-serial", f"file:{SERIAL}",
         "-qmp", f"unix:{SOCK},server=on,wait=off",
     ]
@@ -163,10 +164,11 @@ def main():
          "[proc] value 65" in serial and "[proc] value 66" in serial),
         ("each process got its own CR3", serial.count("[proc] task") >= 2),
         ("console scrolled instead of clearing", "[console] scrolled" in serial),
+        ("monitor mode read from the firmware: 1920x1080", "[kernel] entry reached, monitor mode 1920x1080" in serial),
         ("own modeset: 1920x1080x32 through bochs dispi", "[gfx] own modeset 1920x1080x32" in serial),
         ("backbuffer for the compositor", "[gfx] backbuffer" in serial),
         ("ps/2 mouse moved the cursor", "[mouse] moved after" in serial),
-        ("framebuffer is 1920x1080", size == (1920, 1080)),
+        ("framebuffer follows the monitor: 1920x1080", size == (1920, 1080)),
     ]
 
     print()

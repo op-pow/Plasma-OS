@@ -298,8 +298,19 @@ Closed since the first kernel version:
   left behind. It programs the mode itself through the Bochs/VBE dispi registers
   (ports `0x1CE/0x1CF`), reads `xres/yres/bpp` back to prove the mode took, and
   takes the adapter's linear framebuffer from its PCI BAR. Drawing goes to a RAM
-  backbuffer (8 MB) and is presented to VRAM as dirty rows, so a frame is never
-  half painted.
+  backbuffer and is presented to VRAM, so a frame is never half painted.
+- **Resolution follows the monitor** — nothing is hardcoded: the loader passes
+  the firmware's (EDID-preferred) GOP size in BOOT_INFO and the kernel sets that
+  mode, falling back through 2560x1440 / 1920x1080 / 1600x900 / 1366x768 /
+  1280x720 / 1024x768 / 800x600 only if the adapter refuses it or video memory
+  cannot hold a frame. Layout is relative: the window, console band, thread bars
+  and panel recompute from the real width/height. Verified at 1280x800 (QEMU
+  default EDID) and 1600x900 (`VGA,edid=on,xres=1600,yres=900`).
+- **A clock that keeps time** — the LAPIC timer is calibrated against the PIT's
+  *counter* (1.193182 MHz, divisor 11931 reloads every 10 ms), not its
+  interrupts: counting IRQ0 ticks came out 2.6x short (and 23x with a 10-tick
+  window) and the uptime ran fast. 50 PIT reloads = 0.5 s, polled with no
+  interrupts involved; the measured 100 Hz is what the panel's UPTIME shows.
 - **Desktop** — gradient wallpaper, a terminal window with a title bar and
   accent line, and a bottom panel with `PLASMA OS   CPUS 4   TICKS n   MOUSE x,y`.
   A 12x18 software cursor in white-on-black with the background under it saved
@@ -312,8 +323,10 @@ Closed since the first kernel version:
   memory before the next, so `[gtest] flashed 1000 colours, 1000 unique, scanout
   read back 1000/1000` proves the pixels really reached VRAM.
 - **PS/2 mouse** — the 8042 controller is configured for aux IRQ12, the ACKs are
-  checked and the 3-byte packets (sign bits, 2x scaling, y inverted) are
-  assembled into a cursor position. Bytes are polled out of port `0x64/0x60`
+  checked and the 3-byte packets (sign bits, 1:1 motion, y inverted) are
+  assembled into a cursor position that starts in the middle of the real screen.
+  A move repaints only the two 12x18 cursor squares in scanout, not the whole
+  frame, which is what keeps the pointer smooth. Bytes are polled out of port `0x64/0x60`
   from the main loop rather than delivered by IRQ12: the output buffer is shared
   with the keyboard, and a pending mouse byte blocks the keyboard queue, so the
   poll both drains the mouse and unblocks the keyboard.

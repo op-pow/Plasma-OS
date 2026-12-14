@@ -53,12 +53,10 @@ int cmd_boot(UINTN argc, CHAR16 **argv)
         con_reset_color();
         return 1;
     }
-    if (!gfx_set_mode(1920, 1080)) {
-        con_set_color(EFI_LIGHTRED, EFI_BLACK);
-        kprintf("could not set 1920x1080\n");
-        con_reset_color();
-        return 1;
-    }
+    /* No mode is forced here: the firmware already put the card in the
+     * attached monitor's preferred mode, and the kernel reads the size out of
+     * BOOT_INFO and sets that mode itself. Forcing a constant here is what
+     * made the resolution a constant in the first place. */
 
     kprintf("\ntaking the machine over:\n");
     kprintf("  kernel      %lu bytes (%lu with .bss)\n",
