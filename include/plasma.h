@@ -193,6 +193,7 @@ void   gfx_gradient_v(UINT32 x, UINT32 y, UINT32 w, UINT32 h, UINT32 top, UINT32
 void   gfx_glow(UINT32 cx, UINT32 cy, UINT32 radius, UINT32 color, UINT32 strength);
 void   gfx_round_rect(UINT32 x, UINT32 y, UINT32 w, UINT32 h, UINT32 r, UINT32 color);
 void   gfx_text(UINT32 col, UINT32 row, const char *text, UINTN fg, UINTN bg);
+void   gfx_bench(void);
 int    gfx_desktop(void);
 int    cmd_gop(UINTN argc, CHAR16 **argv);
 int cmd_df(UINTN argc, CHAR16 **argv);

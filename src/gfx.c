@@ -349,8 +349,81 @@ void gfx_text(UINT32 col, UINT32 row, const char *text, UINTN fg, UINTN bg)
     g.out->OutputString(g.out, buf);
 }
 
-/* ---------------- the desktop ---------------- */
+/* 64-bit store variant: two pixels per write, the usual way to speed up a
+ * write-combining framebuffer without any GPU involvement. */
+static void fill64(UINT32 color)
+{
+    UINT64 pair = ((UINT64)color << 32) | color;
 
+    for (UINT32 y = 0; y < gfx.height; y++) {
+        UINT64 *row = (UINT64 *)(gfx.base + (UINTN)y * gfx.stride);
+        for (UINT32 x = 0; x < gfx.width / 2; x++) row[x] = pair;
+    }
+}
+
+/* Firmware's monotonic counter is far too coarse for this (it reported 1 us for
+ * eight 1080p fills), so time with the CPU cycle counter and calibrate it
+ * against BootServices->Stall. */
+static UINT64 rdtsc_now(void)
+{
+    UINT32 lo, hi;
+
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((UINT64)hi << 32) | (UINT64)lo;
+}
+
+void gfx_bench(void)
+{
+    const int frames = 8;
+    UINT64 bytes = (UINT64)gfx.stride * gfx.height * 4ULL;
+    UINT64 c0, c1, hz, s0, s1, cyc, mbps, fps;
+
+    if (!gfx.ready) return;
+
+    kprintf("framebuffer: %llux%llu, %llu MB, stride %llu px\n",
+            (UINT64)gfx.width, (UINT64)gfx.height,
+            bytes / (1024ULL * 1024ULL), (UINT64)gfx.stride);
+    kprintf("format: %s, base %p\n", gfx.bgr ? "BGRA8888" : "RGBA8888", (void *)gfx.base);
+
+    /* 200 ms of Stall, scaled to cycles per second */
+    c0 = rdtsc_now();
+    g.bs->Stall(200000);
+    c1 = rdtsc_now();
+    hz = (c1 > c0) ? (c1 - c0) * 5ULL : 0;
+    if (!hz) {
+        kprintf("cannot calibrate the cycle counter\n");
+        return;
+    }
+    kprintf("cpu: %llu MHz\n", hz / 1000000ULL);
+
+    gfx_clear(gfx_rgb(8, 8, 16));               /* warm the mapping */
+
+    s0 = rdtsc_now();
+    for (int i = 0; i < frames; i++) gfx_clear(gfx_rgb((UINT8)(20 + i * 8), 10, 40));
+    s1 = rdtsc_now();
+
+    cyc = (s1 > s0) ? s1 - s0 : 1;
+    mbps = (bytes * (UINT64)frames * hz) / (cyc * 1048576ULL);
+    fps = ((UINT64)frames * hz) / cyc;
+    kprintf("32-bit pixel stores: %llu MB/s, %llu fps  (%llu ns per frame)\n",
+            mbps, fps, (cyc * 1000000000ULL) / ((UINT64)frames * hz));
+
+    s0 = rdtsc_now();
+    for (int i = 0; i < frames; i++) fill64(gfx_rgb((UINT8)(20 + i * 8), 10, 40));
+    s1 = rdtsc_now();
+
+    cyc = (s1 > s0) ? s1 - s0 : 1;
+    mbps = (bytes * (UINT64)frames * hz) / (cyc * 1048576ULL);
+    fps = ((UINT64)frames * hz) / cyc;
+    kprintf("64-bit stores:       %llu MB/s, %llu fps  (%llu ns per frame)\n",
+            mbps, fps, (cyc * 1000000000ULL) / ((UINT64)frames * hz));
+
+    kprintf("60 fps full redraw would need %llu MB/s\n", (bytes * 60ULL) / (1024ULL * 1024ULL));
+    kprintf("note: under QEMU this buffer is ordinary cached RAM, so treat\n");
+    kprintf("      these numbers as an upper bound, not what a real VRAM BAR does\n");
+}
+
+/* ---------------- the desktop ---------------- */
 int gfx_desktop(void)
 {
     UINT32 W, H;

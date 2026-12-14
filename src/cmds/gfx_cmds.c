@@ -57,6 +57,17 @@ int cmd_gop(UINTN argc, CHAR16 **argv)
         return 0;
     }
 
+    if (argc > 1 && wstrcmp(argv[1], U16("bench")) == 0) {
+        if (!gfx_set_mode(1920, 1080)) {
+            con_set_color(EFI_LIGHTRED, EFI_BLACK);
+            kprintf("could not set a 1920x1080 (or larger) mode\n");
+            con_reset_color();
+            return 1;
+        }
+        gfx_bench();
+        return 0;
+    }
+
     if (argc > 1) {
         const CHAR16 *p = argv[1];
 
