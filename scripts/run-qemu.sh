@@ -31,6 +31,7 @@ exec qemu-system-x86_64 \
     -drive if=pflash,format=raw,readonly=on,file="$CODE" \
     -drive if=pflash,format=raw,file="$VARS" \
     -drive format=raw,file=fat:rw:"$PWD/build/esp" \
+    -drive format=raw,file="$PWD/build/data.img",if=ide,index=1 \
     -net none \
     -vga std \
     "${DISPLAY_ARGS[@]}" "$@"

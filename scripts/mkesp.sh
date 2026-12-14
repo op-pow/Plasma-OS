@@ -22,3 +22,17 @@ if [ -f README.md ]; then mcopy -i "$IMG" README.md ::/README.MD; fi
 echo "esp dir: build/esp"
 echo "image:   $IMG ($(stat -c%s "$IMG") bytes)"
 mdir -i "$IMG" ::/
+
+# Second, unrelated volume so the mount/umount path has something to attach.
+# 64 MiB: FAT32 needs >= 65525 clusters, so the smaller 8 MiB attempt is not a
+# valid FAT32 volume and firmware silently refuses to mount it.
+DATA=build/data.img
+rm -f "$DATA"
+printf 'hello from the data disk\n' > build/NOTES.TXT
+mformat -i "$DATA" -F -C -T 131072 -h 64 -s 32 -v DATA ::
+mmd -i "$DATA" ::/docs
+mcopy -i "$DATA" build/NOTES.TXT ::/NOTES.TXT
+mcopy -i "$DATA" build/NOTES.TXT ::/docs/NOTES.TXT
+rm -f build/NOTES.TXT
+echo "data:    $DATA ($(stat -c%s "$DATA") bytes)"
+mdir -i "$DATA" ::/

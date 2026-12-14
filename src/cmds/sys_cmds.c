@@ -4,6 +4,25 @@
 
 int cmd_help(UINTN argc, CHAR16 **argv)
 {
+    if (argc > 1) {
+        const plasma_cmd *cmd = shell_find_command(argv[1]);
+
+        if (!cmd) {
+            con_set_color(EFI_LIGHTRED, EFI_BLACK);
+            kprintf("no such command: ");
+            con_putw(argv[1]);
+            kprintf("\n");
+            con_reset_color();
+            return 1;
+        }
+        con_set_color(EFI_LIGHTGREEN, EFI_BLACK);
+        kprintf("%s", cmd->name);
+        con_reset_color();
+        kprintf(" - %s\n", cmd->help);
+        kprintf("usage: %s\n", cmd->usage);
+        return 0;
+    }
+
     kprintf("PlasmaOS " PLASMA_VERSION " builtin commands\n\n");
     for (UINTN i = 0; i < plasma_cmd_count; i++) {
         con_set_color(EFI_LIGHTGREEN, EFI_BLACK);
@@ -174,6 +193,38 @@ int cmd_memmap(UINTN argc, CHAR16 **argv)
     }
 
     g.bs->FreePool(map);
+    return 0;
+}
+
+int cmd_uptime(UINTN argc, CHAR16 **argv)
+{
+    UINT64 ticks = 0;
+    UINT64 seconds, days, rest;
+
+    if (EFI_ERROR(g.bs->GetNextMonotonicCount(&ticks))) return 1;
+
+    seconds = ticks / 10000000ULL;      /* 100 ns units */
+    days = seconds / 86400ULL;
+    rest = seconds % 86400ULL;
+
+    kprintf("up %llu day(s), %02llu:%02llu:%02llu (since firmware handoff)\n",
+            days, rest / 3600ULL, (rest % 3600ULL) / 60ULL, rest % 60ULL);
+    return 0;
+}
+
+int cmd_sync(UINTN argc, CHAR16 **argv)
+{
+    int flushed = 0;
+
+    for (int i = 0; i < vfs_count(); i++) {
+        const vfs_mount *m = vfs_at(i);
+
+        if (!m || m->kind != VFS_VOLUME || !m->volume) continue;
+        ((EFI_FILE_PROTOCOL *)m->volume)->Flush((EFI_FILE_PROTOCOL *)m->volume);
+        flushed++;
+    }
+
+    kprintf("flushed %d volume(s)\n", flushed);
     return 0;
 }
 

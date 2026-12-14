@@ -128,11 +128,13 @@ def main():
         "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
         "-drive", f"if=pflash,format=raw,file={VARS}",
         "-drive", f"format=raw,file=fat:rw:{ESP}",
+        "-drive", f"format=raw,file={BUILD / 'data.img'},if=ide,index=1",
         "-net", "none", "-vga", "std", "-display", "none",
         "-qmp", f"unix:{SOCK},server=on,wait=off",
     ]
     print("launching:", " ".join(cmd))
-    qemu = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    qemu_log = open(BUILD / "qemu.log", "w")
+    qemu = subprocess.Popen(cmd, stdout=qemu_log, stderr=subprocess.STDOUT)
 
     try:
         qmp = QMP(SOCK)
@@ -163,14 +165,21 @@ def main():
 
         shots = []
         batches = [
-            ("shot1.ppm", ["pwd\n", "ls\n", "ls -l\n", "uname\n"]),
-            ("shot2.ppm", ["clear\n", "cat readme.md\n"]),
+            ("shot1.ppm", ["pwd\n", "ls\n", "ls -l /boot\n", "uname\n"]),
+            ("shot2.ppm", ["clear\n", "cat /boot/readme.md\n"]),
             ("shot3.ppm", ["clear\n", "df\n", "free\n"]),
-            ("shot4.ppm", ["clear\n", "mkdir tmp\n", "cp readme.md tmp/copy.md\n",
-                           "ls -l tmp\n", "tree\n", "history\n"]),
+            ("shot4.ppm", ["clear\n", "mkdir /boot/tmp\n", "cp /boot/readme.md /boot/tmp/copy.md\n",
+                           "ls -l /boot/tmp\n", "tree /boot\n", "history\n"]),
             ("shot5.ppm", ["clear\n", "memmap low\n"]),
             ("shot6.ppm", ["clear\n", "8ball will this boot\n"]),
             ("shot7.ppm", ["clear\n", "8ball\n", "is the ball alive\n", "q\n"]),
+            ("shot8.ppm", ["clear\n", "lsvol\n", "mount fs1\n", "ls /mnt\n",
+                           "ls /mnt/DATA\n", "cat /mnt/DATA/notes.txt\n"]),
+            ("shot9.ppm", ["clear\n", "df\n", "mount\n", "umount /mnt/DATA\n", "ls /mnt\n"]),
+            ("shot10.ppm", ["clear\n", "wc /boot/readme.md\n", "head -n 4 /boot/readme.md\n",
+                            "grep -n plasma /boot/readme.md\n"]),
+            ("shot11.ppm", ["clear\n", "tail -n 3 /boot/readme.md\n", "help grep\n",
+                            "uptime\n", "sync\n", "rmdir /boot/tmp\n"]),
         ]
         for name, lines in batches:
             for line in lines:
@@ -191,7 +200,7 @@ def main():
             qemu.kill()
 
     print("\nscreenshots:")
-    for idx in (1, 2, 3, 4, 5, 6, 7):
+    for idx in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11):
         path = BUILD / f"shot{idx}.ppm"
         if path.exists():
             png = path.with_suffix(".png")
