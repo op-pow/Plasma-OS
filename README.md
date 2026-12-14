@@ -270,11 +270,17 @@ Closed since the first kernel version:
   The test checksums README.MD through the VFS and compares it to the host file.
 - **Console scrollback** — the console band is memmoved up a line instead of
   being wiped, exercised by typing 60 newlines in the test.
+- **Per-process address spaces** — `proc_cr3` builds a private PML4 that shares
+  every kernel mapping but replaces the 1 GiB chunk holding `0x40000000` with a
+  fresh PD + 4 KiB page table, so the same virtual address points at different
+  physical frames in different processes. Two ring 3 tasks both write and read
+  `0x40000000`, see their own value (65 and 66), and run under different CR3
+  values that the scheduler swaps on context switch.
 
-Still missing: NVMe, per-process address spaces (one CR3 for everything today),
-a consolidated syscall ABI (two calls, no argument marshalling), SMP bring-up
-(the IOAPIC can target other APs but nothing sends INIT-SIPI), and a proper
-scheduler policy beyond round robin.
+Still missing: NVMe, a consolidated syscall ABI (three calls, no argument
+marshalling), SMP bring-up (the IOAPIC can target other APs but nothing sends
+INIT-SIPI, so every AP stays parked), and a scheduler policy beyond plain round
+robin.
 
 ## Magic 8 ball
 

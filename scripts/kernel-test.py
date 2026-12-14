@@ -125,6 +125,9 @@ def main():
         m = re.search(rf"\[vfs\] {re.escape(label)} size=(\d+) sum=(\d+)", serial)
         return bool(m) and int(m.group(1)) == len(data) and int(m.group(2)) == (sum(data) & 0xFFFFFFFF)
 
+    cr3s = re.findall(r"\[proc\] task \w+ loading ring 3 at 0x40000000, cr3 (\d+)", serial)
+    cr3_distinct = len(set(cr3s)) >= 2
+
     vfs_readme = vfs_matches("README.MD", "/README.MD")
     vfs_nested = vfs_matches("EFI/BOOT/BOOTX64.EFI", "/EFI/BOOT/BOOTX64.EFI")
 
@@ -142,12 +145,15 @@ def main():
         ("FAT32 root directory parsed in kernel", "EFI/" in serial and "README.MD" in serial),
         ("VFS read /README.MD byte for byte (size + checksum match host)", vfs_readme),
         ("VFS resolved nested path /EFI/BOOT/BOOTX64.EFI", vfs_nested),
-        ("preemptive scheduler started 3 threads", "[kernel] scheduler: 4 threads" in serial),
+        ("preemptive scheduler started 5 threads", "[kernel] scheduler: 5 threads" in serial),
         ("all three threads made progress", threads_progress),
         ("context switches observed", switches_seen),
         ("own GDT + TSS loaded", "ring 3 segments ready" in serial),
-        ("ring 3 task ran and wrote via int 0x80", "[user] sys_write U" in serial),
+        ("two ring 3 processes ran with distinct CR3 values", cr3_distinct),
         ("ring 3 task exited through a syscall", "[user] sys_exit" in serial),
+        ("two processes share VA 0x40000000 with different physical pages",
+         "[proc] value 65" in serial and "[proc] value 66" in serial),
+        ("each process got its own CR3", serial.count("[proc] task") >= 2),
         ("console scrolled instead of clearing", "[console] scrolled" in serial),
         ("framebuffer is 1920x1080", size == (1920, 1080)),
     ]

@@ -1415,21 +1415,33 @@ static void gdt_init(UINT64 kernel_stack_top)
     gdt_reload();
 }
 
-/* Give the 2 MiB pages holding [addr, addr+len) user permissions, at every
- * level of the page tables: U/S must be set in PML4E, PDPTE and PDE. */
-static void user_map(UINT64 addr, UINT64 len)
+/* Build a private address space: every kernel mapping is shared by copying the
+ * PDPT, but the 1 GiB chunk that holds USER_VA gets a fresh PD + PT so the same
+ * virtual address can point at different physical frames in different
+ * processes. Returns a physical CR3 value. */
+#define USER_VA 0x40000000ULL
+
+static UINT64 proc_cr3(UINT64 phys_frame)
 {
-    pml4[0] |= 0x7;
-    for (int i = 0; i < 512; i++) if (pdpt[i] & 1) pdpt[i] |= 0x7;
+    UINT64 *pml4n = (UINT64 *)kmalloc_pages(1);
+    UINT64 *pdptn = (UINT64 *)kmalloc_pages(1);
+    UINT64 *pdn = (UINT64 *)kmalloc_pages(1);
+    UINT64 *ptn = (UINT64 *)kmalloc_pages(1);
+    UINT64 pdx = (USER_VA >> 30) & 511;
+    UINT64 pddx = (USER_VA >> 21) & 511;
 
-    for (UINT64 a = addr & ~0x1FFFFFULL; a < addr + len; a += 0x200000ULL) {
-        UINT64 idx = (a >> 30) & 511;
-        UINT64 *table = (UINT64 *)(UINTN)(pdpt[idx] & ~0xFFFULL);
+    if (!pml4n || !pdptn || !pdn || !ptn) return 0;
 
-        table[(a >> 21) & 511] |= 0x4;
-    }
+    for (int i = 0; i < 512; i++) pdptn[i] = pdpt[i];      /* share kernel identity map */
+    pml4n[0] = (UINT64)(UINTN)pdptn | 0x7;
 
-    __asm__ __volatile__("mov %%cr3, %%rax; mov %%rax, %%cr3" : : : "rax", "memory");
+    pdptn[pdx] = (UINT64)(UINTN)pdn | 0x7;
+    pdn[pddx] = (UINT64)(UINTN)ptn | 0x7;                  /* PS=0: a real 4 KiB page table */
+
+    ptn[(USER_VA >> 12) & 511] = phys_frame | 0x7;                 /* code */
+    ptn[((USER_VA + 0x1000) >> 12) & 511] = (phys_frame + 0x1000) | 0x7;  /* stack */
+
+    return (UINT64)(UINTN)pml4n;
 }
 
 static void enter_user(UINT64 rip, UINT64 rsp)
@@ -1472,49 +1484,24 @@ void syscall_handler(UINT64 *f)
          * rotating and the rest of the system survives a well behaved exit */
         __asm__ __volatile__("sti");
         for (;;) __asm__ __volatile__("hlt");
+    } else if (nr == 3) {
+        slog("[proc] value ");
+        slog_dec(f[8] & 0xFF);
+        slog(" read back from 0x40000000\n");
     } else {
         slog("[user] unknown syscall\n");
     }
 }
 
-static void user_thread(void)
-{
-    /* hand-written ring 3 program: write 'U', then exit */
-    static const UINT8 program[] = {
-        0xB8, 0x01, 0x00, 0x00, 0x00,   /* mov eax, 1   (sys_write) */
-        0xBF, 0x55, 0x00, 0x00, 0x00,   /* mov edi, 'U' */
-        0xCD, 0x80,                     /* int 0x80 */
-        0xB8, 0x02, 0x00, 0x00, 0x00,   /* mov eax, 2   (sys_exit) */
-        0xCD, 0x80,                     /* int 0x80 */
-        0xF4,                           /* hlt (never reached) */
-    };
-    UINT8 *code = kmalloc_pages(2);
-    UINT8 *ustack = kmalloc_pages(2);
-
-    if (!code || !ustack) return;
-
-    for (UINT64 i = 0; i < sizeof program; i++) code[i] = program[i];
-    user_map((UINT64)(UINTN)code, 2 * 4096);
-    user_map((UINT64)(UINTN)ustack, 2 * 4096);
-
-    slog("[user] entering ring 3 at ");
-    slog_dec((UINT64)(UINTN)code);
-    slog("\n");
-
-    enter_user((UINT64)(UINTN)code, ((UINT64)(UINTN)ustack + 2 * 4096 - 16) & ~0xFULL);
-
-    for (;;) __asm__ __volatile__("hlt");
-}
-
-/* ---------------- preemptive round-robin scheduler ---------------- */
-
-#define MAX_THREADS 5
+#define MAX_THREADS 7
 
 typedef struct {
     UINT64 rsp;                 /* saved stack pointer while descheduled */
     UINT64 stack_top;
+    UINT64 cr3;                 /* 0 = share the kernel address space */
     volatile UINT64 counter;
     int used;
+    int user;                   /* needs TSS.rsp0 updated when scheduled */
 } THREAD;
 
 static THREAD threads[MAX_THREADS];
@@ -1522,12 +1509,66 @@ static int nthreads;
 static int current;
 static volatile UINT64 switches;
 
+static void user_task(UINT8 value, const char *name)
+{
+    /* ring 3 program: write a byte to the SAME virtual address in every
+     * process, read it back, report it, exit */
+    UINT8 program[] = {
+        0xC6, 0x04, 0x25, 0x00, 0x00, 0x00, 0x40, 0x00,   /* mov byte [0x40000000], imm8 */
+        0x8B, 0x3C, 0x25, 0x00, 0x00, 0x00, 0x40,         /* mov edi, [0x40000000] */
+        0xB8, 0x03, 0x00, 0x00, 0x00,                     /* mov eax, 3 (report) */
+        0xCD, 0x80,                                       /* int 0x80 */
+        0xB8, 0x02, 0x00, 0x00, 0x00,                     /* mov eax, 2 (exit) */
+        0xCD, 0x80,                                       /* int 0x80 */
+        0xF4,
+    };
+    UINT8 *frames = (UINT8 *)kmalloc_pages(1);   /* code page + stack page */
+    UINT64 cr3;
+
+    if (!frames) return;
+
+    program[7] = value;
+    for (UINT64 i = 0; i < sizeof program; i++) frames[i] = program[i];
+
+    cr3 = proc_cr3((UINT64)(UINTN)frames);
+    if (!cr3) return;
+
+    threads[current].cr3 = cr3;                  /* this thread owns the space */
+    threads[current].user = 1;
+    /* the switch into this thread happened before it was marked as a user
+     * thread, so TSS.rsp0 still points at the previous stack: fix it here or
+     * the first interrupt taken from ring 3 lands on the wrong stack */
+    *(UINT64 *)(tss + 4) = threads[current].stack_top;
+
+    /* switch to the process's own page tables *before* dropping to ring 3;
+     * waiting for the next context switch means ring 3 runs in the kernel's
+     * address space and faults on its first store */
+    __asm__ __volatile__("mov %0, %%cr3" : : "r"(cr3) : "memory");
+
+    slog("[proc] ");
+    slog(name);
+    slog(" loading ring 3 at 0x40000000, cr3 ");
+    slog_dec(cr3);
+    slog("\n");
+
+    enter_user(USER_VA, USER_VA + 0x1000 + 0x1000 - 16);
+    for (;;) __asm__ __volatile__("hlt");
+}
+
+static void user_task_a(void) { user_task(65, "task A"); }
+static void user_task_b(void) { user_task(66, "task B"); }
+
+/* ---------------- preemptive round-robin scheduler ---------------- */
+
+
+
 UINT64 sched_tick(UINT64 rsp);   /* entered from lapic_stub */
 
 static void worker_a(void);
 static void worker_b(void);
 static void worker_c(void);
-static void user_thread(void);
+static void user_task_a(void);
+static void user_task_b(void);
 
 static void thread_create(THREAD *t, void (*entry)(void))
 {
@@ -1570,6 +1611,12 @@ UINT64 sched_tick(UINT64 rsp)
     lapic_timer_irq();                     /* bookkeeping: ticks, status line */
 
     next = (current + 1) % nthreads;
+
+    if (threads[next].cr3 && threads[next].cr3 != threads[current].cr3) {
+        __asm__ __volatile__("mov %0, %%cr3" : : "r"(threads[next].cr3) : "memory");
+    }
+    if (threads[next].user) *(UINT64 *)(tss + 4) = threads[next].stack_top;
+
     current = next;
     switches++;
     return threads[next].rsp;
@@ -1618,8 +1665,7 @@ static void render_threads(void)
 void kfault(UINT64 vector)
 {
     slog("[kernel] exception vector ");
-    serial_putc((char)('0' + (int)(vector / 10)));
-    serial_putc((char)('0' + (int)(vector % 10)));
+    slog_dec(vector);
     slog(" caught by our handler\n");
 
     fb_rect(0, bi->fb_height - 120, bi->fb_width, 120, fb_rgb(40, 0, 0));
@@ -1868,12 +1914,9 @@ void kmain(BOOT_INFO *info)
     thread_create(&threads[1], worker_a); if (threads[1].used) nthreads = 2;
     thread_create(&threads[2], worker_b); if (threads[2].used) nthreads = 3;
     thread_create(&threads[3], worker_c); if (threads[3].used) nthreads = 4;
-    thread_create(&threads[4], user_thread);
-    if (threads[4].used) {
-        nthreads = 5;
-        /* ring 3 can only be entered with a kernel stack to switch to */
-        *(UINT64 *)(tss + 4) = threads[4].stack_top;
-    }
+    thread_create(&threads[4], user_task_a); if (threads[4].used) nthreads = 5;
+    thread_create(&threads[5], user_task_b); if (threads[5].used) nthreads = 6;
+    threads[0].cr3 = (UINT64)(UINTN)pml4;        /* the kernel's own space */
 
     slog("[kernel] scheduler: ");
     slog_dec((UINT64)(nthreads - 1));
