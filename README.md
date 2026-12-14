@@ -62,6 +62,22 @@ The image is a PE32+ EFI application linked with
 ./scripts/smoke.sh             # headless, scripted, writes build/shot*.png
 ```
 
+### Windows
+
+Native PowerShell launcher (no WSL needed at runtime):
+
+```powershell
+.\scripts\run-qemu.ps1              # gtk window
+.\scripts\run-qemu.ps1 -Nographic   # serial in the console
+.\scripts\run-qemu.ps1 -DryRun      # print the QEMU command line, then exit
+```
+
+Missing QEMU is auto-installed with winget (`SoftwareFreedomConservancy.QEMU`).
+OVMF firmware is searched in the QEMU / MSYS2 install dirs; pass
+`PLASMA_OVMF_CODE` / `PLASMA_OVMF_VARS`, or drop `OVMF_CODE.4m.fd` +
+`OVMF_VARS.4m.fd` into `build\ovmf\`. If `build\plasma-esp.img` is missing the
+script asks WSL to run `make esp`.
+
 ### VirtualBox
 
 ```sh
