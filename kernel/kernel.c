@@ -261,19 +261,42 @@ static int nthreads;
 
 /* The desktop is a wallpaper, one terminal window and a taskbar. The console
  * text area is the inside of that window, so every console measurement comes
- * from the window rectangle, not from constants. */
+ * from the window rectangle, not from constants. The window can be dragged by
+ * its title bar; win_x/win_y hold where it is now. */
+static int win_x, win_y, win_placed;
+static int win_drag, drag_btn_prev, drag_off_x, drag_off_y;
+static int mouse_btn;               /* left button, from ps/2 or virtio tablet */
+
 static void term_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
 {
     UINT32 sw = bi->fb_width, sh = bi->fb_height;
     UINT32 mx = sw / 12, top = sh / 12, bot = PANEL_H + sh / 12;
+    UINT32 tw, th;
+    int max_x, max_y;
 
     if (mx < 12) mx = 12;
     if (top < 12) top = 12;
     if (sh <= top + bot + 140) { top = 10; bot = PANEL_H + 10; }
-    *x = mx;
-    *y = top;
-    *w = sw > 2 * mx ? sw - 2 * mx : sw;
-    *h = sh > top + bot ? sh - top - bot : 100;
+    tw = sw > 2 * mx ? sw - 2 * mx : sw;
+    th = sh > top + bot ? sh - top - bot : 100;
+    if (!win_placed) {
+        win_x = (int)mx;
+        win_y = (int)top;
+        win_placed = 1;
+    }
+    /* keep the whole window on screen and above the taskbar */
+    max_x = (int)sw - (int)tw;
+    if (max_x < 0) max_x = 0;
+    max_y = (int)sh - PANEL_H - (int)th;
+    if (max_y < 0) max_y = 0;
+    if (win_x > max_x) win_x = max_x;
+    if (win_y > max_y) win_y = max_y;
+    if (win_x < 0) win_x = 0;
+    if (win_y < 0) win_y = 0;
+    *x = (UINT32)win_x;
+    *y = (UINT32)win_y;
+    *w = tw;
+    *h = th;
 }
 
 static UINT32 console_left(void)
@@ -2474,6 +2497,64 @@ static void cursor_draw(void)
     cur_drawn = 1;
 }
 
+/* ---- dragging the terminal window by its title bar ---- */
+static void window_drag_update(void)
+{
+    int pressed = mouse_btn && !drag_btn_prev;
+    int was_drag = win_drag;
+    int moved = 0;
+
+    drag_btn_prev = mouse_btn;
+    if (pressed) {
+        UINT32 tx, ty, tw, th;
+
+        term_rect(&tx, &ty, &tw, &th);
+        if (mouse_x >= (int)tx && mouse_x < (int)(tx + tw) &&
+            mouse_y >= (int)ty && mouse_y < (int)(ty + 34)) {
+            win_drag = 1;
+            drag_off_x = mouse_x - (int)tx;
+            drag_off_y = mouse_y - (int)ty;
+        }
+    }
+    if (!mouse_btn) win_drag = 0;
+    if (was_drag && !win_drag) {
+        slog("[wm] window dropped at ");
+        slog_dec((UINT64)win_x);
+        slog(",");
+        slog_dec((UINT64)win_y);
+        slog("\n");
+    }
+    if (!win_drag) return;
+
+    {
+        UINT32 tx, ty, tw, th;
+        int nx, ny, max_y;
+
+        term_rect(&tx, &ty, &tw, &th);
+        nx = mouse_x - drag_off_x;
+        ny = mouse_y - drag_off_y;
+        max_y = (int)bi->fb_height - PANEL_H - (int)th;
+        if (max_y < 0) max_y = 0;
+        if (nx > (int)bi->fb_width - (int)tw) nx = (int)bi->fb_width - (int)tw;
+        if (nx < 0) nx = 0;
+        if (ny > max_y) ny = max_y;
+        if (ny < 0) ny = 0;
+        if (nx != win_x || ny != win_y) {
+            win_x = nx;
+            win_y = ny;
+            moved = 1;
+        }
+    }
+    if (moved) {
+        cursor_restore();
+        desktop_draw();
+        console_redraw();
+        panel_text();
+        cursor_draw();
+        gfx_present();
+    }
+}
+
 /* ---- PS/2 mouse (IRQ12) ---- */
 
 static UINT8 mouse_byte[4];
@@ -2603,6 +2684,7 @@ static void mouse_feed(UINT8 b)
         if (mouse_y > (int)bi->fb_height - 1) mouse_y = (int)bi->fb_height - 1;
         mouse_packets++;
         mouse_moved = 1;
+        mouse_btn = mouse_byte[0] & 1;
         /* with a virtio-tablet both devices see wheel buttons: the tablet
          * reports REL_WHEEL, so the ps/2 copy is dropped to avoid 2x scroll */
         if (wheel && !vt_ready) console_scroll(wheel);   /* 1 wheel notch = 1 line */
@@ -2702,6 +2784,8 @@ static void virtio_input_event(UINT16 type, UINT16 code, UINT32 value)
         }
     } else if (type == 2) {                      /* EV_REL */
         if (code == 8 && value) console_scroll((int)value);   /* REL_WHEEL */
+    } else if (type == 1) {                      /* EV_KEY */
+        if (code == 0x110) mouse_btn = value ? 1 : 0;   /* BTN_LEFT */
     }
 }
 
@@ -3276,6 +3360,7 @@ static void worker_c(void) { slog("[worker] c\n"); for (;;) threads[3].counter++
  * size and repaints every layer at the new geometry. */
 static void gfx_relayout(void)
 {
+    win_placed = 0;
     desktop_draw();
     console_redraw();
     panel_text();
@@ -3608,6 +3693,7 @@ void kmain(BOOT_INFO *info)
                 slog("\n");
             }
             gfx_check_display();
+            window_drag_update();
             if (console_dirty) {
                 console_dirty = 0;
                 cursor_restore();

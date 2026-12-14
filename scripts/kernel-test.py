@@ -106,6 +106,22 @@ def main():
             {"type": "abs", "data": {"axis": "y", "value": 4096}}]})
         time.sleep(0.8)
 
+        print("dragging the terminal window by its title bar")
+        qmp.cmd("input-send-event", {"events": [
+            {"type": "abs", "data": {"axis": "x", "value": 13662}},
+            {"type": "abs", "data": {"axis": "y", "value": 3249}}]})
+        time.sleep(0.3)
+        qmp.cmd("input-send-event", {"events": [
+            {"type": "btn", "data": {"down": True, "button": "left"}}]})
+        time.sleep(0.3)
+        qmp.cmd("input-send-event", {"events": [
+            {"type": "abs", "data": {"axis": "x", "value": 15367}},
+            {"type": "abs", "data": {"axis": "y", "value": 6073}}]})
+        time.sleep(0.4)
+        qmp.cmd("input-send-event", {"events": [
+            {"type": "btn", "data": {"down": False, "button": "left"}}]})
+        time.sleep(0.5)
+
         print("typing 60 newlines to force the console to scroll")
         type_text(qmp, "\n" * 60, delay=0.02)
         time.sleep(2.0)
@@ -213,6 +229,7 @@ def main():
         ("intellimouse wheel detected (4-byte packets)", "intellimouse wheel, 4-byte packets" in serial),
         ("virtio-tablet absolute pointer found", "[tablet] virtio-input absolute pointer" in serial),
         ("tablet abs event moved the cursor", "[tablet] moved to" in serial),
+        ("terminal window dragged by its title bar", "[wm] window dropped at" in serial),
         ("mouse wheel scrolled the console back", wheel_scrolled),
         ("wheel clamps at the live bottom (view 0)", wheel_bottom_ok),
         ("post-boot display change detected", "[gfx] display changed to 1280x800" in serial),

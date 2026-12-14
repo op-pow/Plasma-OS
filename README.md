@@ -398,6 +398,14 @@ Closed since the first kernel version:
   background under it saved and restored on every move, so it can be lifted and
   redrawn without leaving ghosts; it clips at the screen edges so an absolute
   pointer can reach the last pixel.
+- **Window dragging** - press the left button on the terminal title bar and
+  move the pointer: the window follows the cursor 1:1 and the console text
+  travels with it (geometry is derived from the window rect, so scrollback and
+  typing stay anchored inside the frame). The window is clamped to the screen
+  and can never slide under the taskbar; releasing the button drops it, and a
+  click in the terminal body does not move anything. Button state comes from
+  PS/2 packet byte 0 bit 0 and from the virtio-tablet `EV_KEY` `BTN_LEFT`
+  (0x110) key. A display change re-places the window at the default spot.
 - **Shutdown keybind** — `CTRL+SHIFT+ALT+WIN+J` powers the machine off for real
   (ACPI S5: PM1a_CNT_BLK from the FADT with SLP_TYP 0 and SLP_EN set), no
   reboot. The FADT field is at offset 0x40/0x44, not 0x34/0x38 — the 64-bit
