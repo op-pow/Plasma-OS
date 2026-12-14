@@ -84,7 +84,11 @@ def main():
         type_text(qmp, "clear\n", delay=0.1)
         time.sleep(1.2)
         type_text(qmp, "boot\n", delay=0.1)
-        time.sleep(12.0)
+        time.sleep(6.0)
+
+        print("typing into the kernel (PS/2 IRQ1)")
+        type_text(qmp, "hello kernel\n", delay=0.12)
+        time.sleep(3.0)
 
         ppm = BUILD / "kernel1.ppm"
         qmp.screendump(ppm)
@@ -105,9 +109,11 @@ def main():
 
     checks = [
         ("kernel entry reached", "[kernel] entry reached" in serial),
-        ("page tables + CR3 switched", "ok, cr3 switched" in serial),
-        ("own IDT loaded", "[kernel] idt loaded" in serial),
-        ("divide-by-zero caught by our handler", "exception vector 0" in serial),
+        ("page tables + CR3 switched", "[kernel] cr3 switched" in serial),
+        ("PIC + PIT programmed", "[kernel] pic and pit programmed" in serial),
+        ("timer interrupt firing at 100 Hz", "[kernel] timer running (100 hz)" in serial),
+        ("bump allocator returned zeroed pages", "allocated 4 pages, zeroed=1" in serial),
+        ("keyboard IRQ delivered keystrokes", "[typed] hello kernel" in serial),
         ("framebuffer is 1920x1080", size == (1920, 1080)),
     ]
 

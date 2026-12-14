@@ -212,40 +212,56 @@ What the kernel does on its own:
 ```
 PLASMA KERNEL
 RING 0 - NO FIRMWARE SERVICES
-PAGING   own tables, 4 GiB identity mapped, CR3 = 0x1dc86000
-IDT      256 vectors loaded, CPL = 0, CS = 0x0038
-FRAMEBUFFER 1920X1080 AT 0x80000000
-MEMORY MAP 4992 BYTES, 48 PER DESCRIPTOR
-RSDP 0x1fe6b014
-EXECUTING DIV BY ZERO
-EXCEPTION CAUGHT IN RING 0, VECTOR 0
-THE IDT IS OURS - HALTING
+
+PAGING 4 GIB IDENTITY MAPPED   CR3 0x000000001DC95000   CPL 0
+HEAP AT 0x0000000001900000   RSDP 0x000000001FE6B014
+ALLOC 4 PAGES AT 0x0000000001900000 - ZEROED
+
+TICKS 001050  UPTIME 10.50S  HEAP 119 MB  USED 4P  IRQ0 001050  IRQ1 0026
+
+INTERRUPTS ON - TYPE SOMETHING
+ESC HALT   CTRL+R REBOOT   CTRL+D FAULT DEMO
+HELLO KERNEL
 ```
 
 - its own stack, taken from the boot info
 - its own page tables: 2 MiB pages, identity mapping, CR3 switched at runtime
-- its own IDT: 256 gates, and a real `div` by zero is caught by vector 0
+- its own IDT: 256 gates; vector 0/13 report and halt
+- its own interrupt path: 8259 PIC remapped to vectors 0x20/0x28 with only
+  IRQ0 and IRQ1 unmasked, IRQ stubs that save all 15 general registers, and a
+  100 Hz 8254 PIT tick — the TICKS/UPTIME counters above are real interrupts
+- its own PS/2 keyboard driver: scancode set 1, shift and ctrl tracking, a
+  console that echoes what you type (that `HELLO KERNEL` was typed over IRQ1)
+- its own bump allocator: it parses the firmware memory map, takes the largest
+  `EfiConventionalMemory` region, aligns it and hands out zeroed pages
 - its own 5x7 bitmap font drawn straight into the framebuffer (no console)
-- serial (COM1) as the only debug channel, since `printf` needs firmware
+- serial (COM1) as the debug channel, since `printf` needs firmware
 
-`make kernel-test` verifies all of it from the outside: it boots, runs `boot`,
-then asserts on the serial log and the framebuffer size — 5 passes or it exits
-non-zero.
+Controls: `ESC` halts, `Ctrl+R` reboots through the keyboard controller,
+`Ctrl+D` runs a real `div` by zero so you can watch our handler catch vector 0.
 
-Two things that bit this build, both now enforced:
+`make kernel-test` verifies all of it from outside — boots, runs `boot`, types
+into the kernel over QMP, then asserts on the serial log and the framebuffer:
+7 checks, non-zero exit if any fails.
+
+Things that bit this build, each now enforced:
 
 - the kernel is **position independent** (`-fpie`, base 0). `mkkernel.sh` fails
   the build if the ELF still has `R_X86_64_*` relocations, because an absolute
   image loaded at the wrong address faults on its first string.
-- `1 / zero` written in C is folded away at `-O2`, so the IDT test issues `div`
-  in inline assembly instead. Otherwise the "prove the IDT works" line is a lie.
+- `-fpie -fno-pic` silently means `-fno-pic`: strings were still absolute and
+  read as NUL from physical 0x1d70.
+- `1 / zero` written in C is folded away at `-O2`, so the fault demo issues
+  `div` in inline assembly. Otherwise "prove the IDT works" is a lie.
+- IRQ stubs must preserve all registers *and* keep the stack 16-byte aligned
+  before the C call; getting that wrong corrupts whatever was interrupted.
 
-What is still missing before this can be called an OS: no interrupt
-controllers (APIC/PIC) and no timer, so no preemption; no keyboard driver, so
-the machine is dead after the fault and the power button is the only exit; no
-allocator built from the memory map; no SMP; no disk driver. The next slice is
-APIC + timer + keyboard, then a heap, then the window manager from the graphics
-work above runs in ring 0.
+Still missing, in the order that matters: local APIC + IOAPIC (so interrupts
+scale past the legacy PIC and SMP becomes possible), a preemptive scheduler,
+a real VFS in the kernel (right now only the UEFI app has the file system), a
+disk driver (AHCI/NVMe) because `ExitBootServices` took the firmware's USB and
+FAT away, user mode (ring 3, syscalls, per-process page tables), and scrollback
+for the console.
 
 ## Magic 8 ball
 
