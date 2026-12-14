@@ -2024,6 +2024,12 @@ static void gfx_modeset_dynamic(void)
 {
     UINT32 vram = (UINT32)vbe_read(0x0A) * 65536u;    /* read-only index, 64K units */
 
+    /* VirtualBox's VBE reports 0 (or a few KB) here even though it has plenty
+     * of VRAM, and a tiny number filters out every candidate mode. Anything
+     * below a single 640x480 frame means "not reported" - let gfx_modeset's
+     * read-back be the judge instead. */
+    if (vram < 4u * 1024 * 1024) vram = 512u * 1024 * 1024;
+
     if (bi->fb_width >= 640 && bi->fb_height >= 480 &&
         (UINT64)bi->fb_width * bi->fb_height * 4 <= vram) {
         if (gfx_modeset((UINT16)bi->fb_width, (UINT16)bi->fb_height)) return;
