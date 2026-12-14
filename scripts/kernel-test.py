@@ -91,7 +91,23 @@ def main():
 
         print("typing into the kernel (PS/2 IRQ1)")
         type_text(qmp, "hello kernel\n", delay=0.12)
-        time.sleep(1.5)
+        time.sleep(1.0)
+        type_text(qmp, "uname\n", delay=0.08)
+        time.sleep(0.8)
+
+        def click_px(px, py):
+            ax = round(px * 32767 / 1919)
+            ay = round(py * 32767 / 1079)
+            qmp.cmd("input-send-event", {"events": [
+                {"type": "abs", "data": {"axis": "x", "value": ax}},
+                {"type": "abs", "data": {"axis": "y", "value": ay}}]})
+            time.sleep(0.25)
+            qmp.cmd("input-send-event", {"events": [
+                {"type": "btn", "data": {"down": True, "button": "left"}}]})
+            time.sleep(0.15)
+            qmp.cmd("input-send-event", {"events": [
+                {"type": "btn", "data": {"down": False, "button": "left"}}]})
+            time.sleep(0.45)
         print("nudging the ps/2 mouse through QMP")
         for _ in range(6):
             qmp.cmd("input-send-event", {"events": [
@@ -121,6 +137,15 @@ def main():
         qmp.cmd("input-send-event", {"events": [
             {"type": "btn", "data": {"down": False, "button": "left"}}]})
         time.sleep(0.5)
+
+        # window is now at (259,180): minimize, taskbar restore, taskbar no-op,
+        # close, taskbar reopen
+        print("window buttons + taskbar terminal app")
+        click_px(1789, 197)          # minimize
+        click_px(266, 1052)          # taskbar -> restore
+        click_px(266, 1052)          # taskbar -> ignored (normal)
+        click_px(1837, 197)          # close
+        click_px(266, 1052)          # taskbar -> open
 
         print("typing 60 newlines to force the console to scroll")
         type_text(qmp, "\n" * 60, delay=0.02)
@@ -230,6 +255,12 @@ def main():
         ("virtio-tablet absolute pointer found", "[tablet] virtio-input absolute pointer" in serial),
         ("tablet abs event moved the cursor", "[tablet] moved to" in serial),
         ("terminal window dragged by its title bar", "[wm] window dropped at" in serial),
+        ("shell runs commands (uname)", "[shell] uname" in serial),
+        ("minimize button hides the window", "[wm] minimize" in serial),
+        ("taskbar restores minimized window", "[wm] taskbar -> restore" in serial),
+        ("taskbar click ignored while normal", "[wm] taskbar -> ignored" in serial),
+        ("close button closes the window", "[wm] close" in serial),
+        ("taskbar reopens closed window", "[wm] taskbar -> open" in serial),
         ("mouse wheel scrolled the console back", wheel_scrolled),
         ("wheel clamps at the live bottom (view 0)", wheel_bottom_ok),
         ("post-boot display change detected", "[gfx] display changed to 1280x800" in serial),

@@ -241,17 +241,20 @@ After that call no firmware service exists.
 What runs in ring 0 now, all written here:
 
 ```
-+-- TERMINAL ------------------------------------ PLASMA OS 1.0 --+
-| USER TASK EXITED FROM RING 3                                   |
-| USER TASK EXITED FROM RING 3                                   |
-| hello desktop                                                  |
-+----------------------------------------------------------------+
-PLASMA OS                                                 22:51:03
++-- TERMINAL --------------------------------- [ - ] [ [] ] [ X ] --+
+| PlasmaOS 1.0 - type 'help' for commands                         |
+| plasma> uname                                                    |
+| PlasmaOS 1.0 x86_64                                              |
+| plasma> ls                                                       |
+| efi/    readme.md  27417 bytes                                   |
+| plasma>                                                          |
++------------------------------------------------------------------+
+PLASMA OS [>_ TERMINAL]                                   23:05:25
 ```
 
 The desktop is deliberately plain: a gradient wallpaper, one terminal window
-(the console with scrollback, title bar `TERMINAL` / `PLASMA OS 1.0`, accent
-line and frame) and a taskbar showing `PLASMA OS` on the left and a live
+(title bar `TERMINAL` with minimize / maximize / close buttons, accent line
+and frame) and a taskbar with `PLASMA OS`, a `TERMINAL` app button and a live
 `HH:MM:SS` clock on the right, read from the CMOS realtime clock (BCD/24h/12h
 handled, falls back to uptime if the RTC returns nonsense). The old debug HUD
 (masthead, PAGING/HEAP/CR3 block, TICKS/UPTIME box, per-thread bars and
@@ -398,20 +401,33 @@ Closed since the first kernel version:
   background under it saved and restored on every move, so it can be lifted and
   redrawn without leaving ghosts; it clips at the screen edges so an absolute
   pointer can reach the last pixel.
+- **Window controls + taskbar app** - the terminal title bar carries three
+  boxes: minimize (hides the window), maximize (toggles full screen above the
+  taskbar) and close (hides the window and marks it closed). The taskbar
+  `TERMINAL` app button opens the window when it is closed, restores it when
+  minimized, and does nothing while it is normal or maximized; it is drawn
+  lit while the window is visible and dimmed when hidden/minimized. Buttons
+  read the left mouse button from PS/2 packet byte 0 bit 0 and the
+  virtio-tablet `EV_KEY` `BTN_LEFT` (0x110).
 - **Window dragging** - press the left button on the terminal title bar and
   move the pointer: the window follows the cursor 1:1 and the console text
   travels with it (geometry is derived from the window rect, so scrollback and
   typing stay anchored inside the frame). The window is clamped to the screen
   and can never slide under the taskbar; releasing the button drops it, and a
-  click in the terminal body does not move anything. Button state comes from
-  PS/2 packet byte 0 bit 0 and from the virtio-tablet `EV_KEY` `BTN_LEFT`
-  (0x110) key. A display change re-places the window at the default spot.
-- **Shutdown keybind** — `CTRL+SHIFT+ALT+WIN+J` powers the machine off for real
-  (ACPI S5: PM1a_CNT_BLK from the FADT with SLP_TYP 0 and SLP_EN set), no
-  reboot. The FADT field is at offset 0x40/0x44, not 0x34/0x38 — the 64-bit
-  FirmwareCtrl/Dsdt fields push the PM blocks 0x0C further than ACPI 1.0.
-  If no FADT answers it stops the CPU with `cli; hlt` and says so on serial.
-  The keybinds are documented in the serial log and the kernel source.
+  click in the terminal body does not move anything. Maximized windows do not
+  drag. A display change re-places the window at the default spot.
+- **Terminal shell** - the window is a real terminal emulator for the kernel's
+  own shell, prompt `plasma> `, with line editing (backspace), a 16-entry
+  history and built-ins: `help`, `clear`, `echo`, `uname`, `whoami`, `date`
+  (full RTC date + time), `uptime`, `free` (heap), `pwd`, `ls [path]`,
+  `cd [path]`, `cat <file>`, `history`, `8ball`, `gtest`, `mode WxH`,
+  `poweroff`, `reboot`. Characters are echoed from the keyboard IRQ into the
+  console ring; Enter copies the line to the main loop which executes it
+  outside the IRQ and prints the next prompt. `ls`/`cd`/`cat` walk the same
+  FAT32 / ISO9660 readers the kernel already used at boot (8.3 names on FAT,
+  `;1` stripped on ISO, directory paths resolved component by component), and
+  `cat` streams through the console scrollback. Shift now produces uppercase
+  letters and symbols properly (previously shifted letters came out empty).
 - **gtest** — type `gtest` in the kernel console and it floods the whole screen
   with 1000 distinct colours, one per frame, then puts the desktop back. The
   colours are unique by construction (i * an odd constant, masked to 24 bits is

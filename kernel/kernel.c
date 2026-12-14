@@ -264,8 +264,16 @@ static int nthreads;
  * from the window rectangle, not from constants. The window can be dragged by
  * its title bar; win_x/win_y hold where it is now. */
 static int win_x, win_y, win_placed;
+static int win_open = 1;            /* 0 = closed (reopen from the taskbar) */
+static int win_min;                 /* 1 = minimized */
+static int win_max;                 /* 1 = maximized */
 static int win_drag, drag_btn_prev, drag_off_x, drag_off_y;
 static int mouse_btn;               /* left button, from ps/2 or virtio tablet */
+
+static int win_visible(void)
+{
+    return win_open && !win_min;
+}
 
 static void term_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
 {
@@ -284,6 +292,13 @@ static void term_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
         win_y = (int)top;
         win_placed = 1;
     }
+    if (win_max) {
+        *x = 0;
+        *y = 0;
+        *w = sw;
+        *h = sh > PANEL_H ? sh - PANEL_H : 1;
+        return;
+    }
     /* keep the whole window on screen and above the taskbar */
     max_x = (int)sw - (int)tw;
     if (max_x < 0) max_x = 0;
@@ -297,6 +312,27 @@ static void term_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
     *y = (UINT32)win_y;
     *w = tw;
     *h = th;
+}
+
+/* title bar buttons: minimize, maximize, close - 20x18 boxes from the right */
+static void title_btn_rects(UINT32 tx, UINT32 ty, UINT32 tw,
+                            UINT32 *minx, UINT32 *maxx, UINT32 *closex)
+{
+    UINT32 right = tx + tw - 12;
+
+    (void)ty;
+    *closex = right - 20;
+    *maxx = *closex - 4 - 20;
+    *minx = *maxx - 4 - 20;
+}
+
+/* the taskbar terminal app button; click behaviour lives in the mouse handler */
+static void taskbar_term_btn(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
+{
+    *x = 196;
+    *y = bi->fb_height - PANEL_H + 8;
+    *w = 140;
+    *h = PANEL_H - 16;
 }
 
 static UINT32 console_left(void)
@@ -955,7 +991,7 @@ static int timer_logged;
 static int shift_down, ctrl_down, alt_down, gui_down, gui_prefix;
 
 
-static UINT64 heap_next, heap_end, heap_pages_total;
+static UINT64 heap_base, heap_next, heap_end, heap_pages_total;
 
 /* ---------------- console with scrollback ----------------
  * Text lives in a ring of rows and is re-rendered on demand, so the mouse
@@ -1037,6 +1073,7 @@ static void sb_redraw_view(void)
     int rows, cols, start;
 
     if (!sb_ready) return;
+    if (!win_visible()) { fb_dirty = 1; return; }
     term_rect(&wx, &wy, &ww, &wh);
     sc = con_scale();
     lh = con_line_h();
@@ -1176,7 +1213,7 @@ static void console_print(const char *s)
     while (*s) console_putc(*s++);
 }
 
-static char typed[120];
+static char typed[256];
 static int  typed_len;
 
 /* ---------------- bump allocator over the firmware memory map ---------------- */
@@ -1198,6 +1235,7 @@ static void heap_init(void)
     }
 
     heap_next = ALIGN_UP(best_start, 4096);
+    heap_base = heap_next;
     heap_end = best_start + best_pages * 4096;
     heap_pages_total = (heap_end - heap_next) / 4096;
 
@@ -2303,56 +2341,95 @@ static UINT8 cmos_read(UINT8 reg)
     return inb(0x71);
 }
 
-/* "HH:MM:SS" from the firmware realtime clock; bad readings fall back to the
- * tick counter so the taskbar clock always shows something sane */
-static void clock_text(char *out)
+static void rtc_read_time(UINT32 *hh, UINT32 *mm, UINT32 *ss)
 {
-    UINT8 ss, mm, hh, b, pm;
-    UINT32 h, m, s;
+    UINT8 s = 0, m = 0, h = 0, b, pm;
 
     for (int tries = 0; tries < 3; tries++) {
         UINT8 s2;
 
-        ss = cmos_read(0x00);
-        mm = cmos_read(0x02);
-        hh = cmos_read(0x04);
+        s = cmos_read(0x00);
+        m = cmos_read(0x02);
+        h = cmos_read(0x04);
         s2 = cmos_read(0x00);
-        if (ss == s2) break;
+        if (s == s2) break;
     }
     b = cmos_read(0x0B);
-    pm = (UINT8)(hh & 0x80);
-    hh &= 0x7F;
+    pm = (UINT8)(h & 0x80);
+    h &= 0x7F;
     if (!(b & 0x04)) {                           /* BCD */
-        ss = (UINT8)((ss >> 4) * 10 + (ss & 0x0F));
-        mm = (UINT8)((mm >> 4) * 10 + (mm & 0x0F));
-        hh = (UINT8)((hh >> 4) * 10 + (hh & 0x0F));
+        s = (UINT8)((s >> 4) * 10 + (s & 0x0F));
+        m = (UINT8)((m >> 4) * 10 + (m & 0x0F));
+        h = (UINT8)((h >> 4) * 10 + (h & 0x0F));
     }
-    if (!(b & 0x02)) {                           /* 12-hour clock */
-        hh = (UINT8)((hh % 12) + (pm ? 12 : 0));
+    if (!(b & 0x02)) h = (UINT8)((h % 12) + (pm ? 12 : 0));   /* 12-hour clock */
+    *hh = h > 23 ? 0 : h;
+    *mm = m > 59 ? 0 : m;
+    *ss = s > 59 ? 0 : s;
+}
+
+static void rtc_read_date(UINT32 *yy, UINT32 *mo, UINT32 *dd)
+{
+    UINT8 d = 1, mon = 1, y = 0, b;
+
+    for (int tries = 0; tries < 3; tries++) {
+        UINT8 d2;
+
+        d = cmos_read(0x07);
+        mon = cmos_read(0x08);
+        y = cmos_read(0x09);
+        d2 = cmos_read(0x07);
+        if (d == d2) break;
     }
-    h = hh; m = mm; s = ss;
-    if (h > 23 || m > 59 || s > 59) {            /* nonsense: show uptime */
+    b = cmos_read(0x0B);
+    if (!(b & 0x04)) {
+        d = (UINT8)((d >> 4) * 10 + (d & 0x0F));
+        mon = (UINT8)((mon >> 4) * 10 + (mon & 0x0F));
+        y = (UINT8)((y >> 4) * 10 + (y & 0x0F));
+    }
+    *yy = (UINT32)(2000 + y);
+    *mo = (mon >= 1 && mon <= 12) ? mon : 1;
+    *dd = (d >= 1 && d <= 31) ? d : 1;
+}
+
+/* "HH:MM:SS" from the firmware realtime clock; bad readings fall back to the
+ * tick counter so the taskbar clock always shows something sane */
+static void clock_text(char *out)
+{
+    UINT32 hh, mm, ss;
+
+    rtc_read_time(&hh, &mm, &ss);
+    if (hh > 23 || mm > 59 || ss > 59) {         /* nonsense: show uptime */
         UINT64 t = ticks / 100;
 
-        h = (UINT32)((t / 3600) % 24);
-        m = (UINT32)((t / 60) % 60);
-        s = (UINT32)(t % 60);
+        hh = (UINT32)((t / 3600) % 24);
+        mm = (UINT32)((t / 60) % 60);
+        ss = (UINT32)(t % 60);
     }
-    out[0] = (char)('0' + h / 10);
-    out[1] = (char)('0' + h % 10);
+    out[0] = (char)('0' + hh / 10);
+    out[1] = (char)('0' + hh % 10);
     out[2] = ':';
-    out[3] = (char)('0' + m / 10);
-    out[4] = (char)('0' + m % 10);
+    out[3] = (char)('0' + mm / 10);
+    out[4] = (char)('0' + mm % 10);
     out[5] = ':';
-    out[6] = (char)('0' + s / 10);
-    out[7] = (char)('0' + s % 10);
+    out[6] = (char)('0' + ss / 10);
+    out[7] = (char)('0' + ss % 10);
     out[8] = 0;
+}
+
+static void draw_title_box(UINT32 x, UINT32 y, UINT32 bg, UINT32 fg)
+{
+    fb_rect(x, y, 20, 18, bg);
+    fb_rect(x, y, 20, 2, fg);
+    fb_rect(x, y + 16, 20, 2, fg);
+    fb_rect(x, y, 2, 18, fg);
+    fb_rect(x + 18, y, 2, 18, fg);
 }
 
 static void desktop_draw(void)
 {
     UINT32 w = bi->fb_width, h = bi->fb_height;
-    UINT32 tx, ty, tw, th;
+    UINT32 tx, ty, tw, th, minx, maxx, closex;
     UINT32 sx = cur_x, sy = cur_y, sc = text_color, ss = text_scale;
 
     /* wallpaper: a vertical gradient, band by band */
@@ -2368,24 +2445,38 @@ static void desktop_draw(void)
     fb_rect(0, h - PANEL_H, w, 2, fb_rgb(0, 190, 255));
     fb_rect(0, h - PANEL_H + 2, w, PANEL_H - 2, fb_rgb(16, 16, 38));
 
-    /* terminal window: soft border, title bar, accent line, body */
-    term_rect(&tx, &ty, &tw, &th);
-    fb_rect(tx - 4, ty - 4, tw + 8, th + 8, fb_rgb(18, 18, 44));
-    fb_rect(tx, ty, tw, th, fb_rgb(10, 10, 20));
-    fb_rect(tx, ty, tw, 34, fb_rgb(28, 28, 62));
-    fb_rect(tx, ty + 34, tw, 2, fb_rgb(0, 190, 255));
-    fb_rect(tx, ty + 36, 2, th - 36, fb_rgb(46, 46, 92));
-    fb_rect(tx + tw - 2, ty + 36, 2, th - 36, fb_rgb(46, 46, 92));
-    fb_rect(tx, ty + th - 2, tw, 2, fb_rgb(46, 46, 92));
+    if (win_visible()) {
+        /* terminal window: soft border, title bar, accent line, body */
+        term_rect(&tx, &ty, &tw, &th);
+        fb_rect(tx - 4, ty - 4, tw + 8, th + 8, fb_rgb(18, 18, 44));
+        fb_rect(tx, ty, tw, th, fb_rgb(10, 10, 20));
+        fb_rect(tx, ty, tw, 34, fb_rgb(28, 28, 62));
+        fb_rect(tx, ty + 34, tw, 2, fb_rgb(0, 190, 255));
+        fb_rect(tx, ty + 36, 2, th - 36, fb_rgb(46, 46, 92));
+        fb_rect(tx + tw - 2, ty + 36, 2, th - 36, fb_rgb(46, 46, 92));
+        fb_rect(tx, ty + th - 2, tw, 2, fb_rgb(46, 46, 92));
 
-    cur_x = tx + 14;
-    cur_y = ty + 10;
-    text_scale = 2;
-    text_color = fb_rgb(200, 220, 255);
-    print("TERMINAL");
-    cur_x = tx + tw - 14 - 13 * 12;      /* 13 chars at scale 2, inside the frame */
-    text_color = fb_rgb(0, 190, 255);
-    print("PLASMA OS 1.0");
+        cur_x = tx + 14;
+        cur_y = ty + 10;
+        text_scale = 2;
+        text_color = fb_rgb(200, 220, 255);
+        print("TERMINAL");
+
+        /* minimize / maximize / close */
+        title_btn_rects(tx, ty, tw, &minx, &maxx, &closex);
+        draw_title_box(minx, ty + 8, fb_rgb(28, 28, 62), fb_rgb(150, 170, 220));
+        draw_title_box(maxx, ty + 8, fb_rgb(28, 28, 62), fb_rgb(150, 170, 220));
+        draw_title_box(closex, ty + 8, fb_rgb(28, 28, 62), fb_rgb(150, 170, 220));
+        fb_rect(minx + 5, ty + 16, 10, 2, fb_rgb(200, 220, 255));
+        fb_rect(maxx + 5, ty + 12, 10, 2, fb_rgb(200, 220, 255));
+        fb_rect(maxx + 5, ty + 12, 2, 10, fb_rgb(200, 220, 255));
+        fb_rect(maxx + 13, ty + 12, 2, 10, fb_rgb(200, 220, 255));
+        fb_rect(maxx + 5, ty + 20, 10, 2, fb_rgb(200, 220, 255));
+        for (UINT32 i = 0; i < 10; i++) {
+            fb_rect(closex + 5 + i, ty + 12 + i, 2, 2, fb_rgb(255, 140, 140));
+            fb_rect(closex + 14 - i, ty + 12 + i, 2, 2, fb_rgb(255, 140, 140));
+        }
+    }
 
     cur_x = sx; cur_y = sy; text_color = sc; text_scale = ss;
 }
@@ -2394,6 +2485,7 @@ static void panel_text(void)
 {
     UINT32 sx = cur_x, sy = cur_y, sc = text_color, ss = text_scale;
     UINT32 w = bi->fb_width, h = bi->fb_height;
+    UINT32 bx, by, bw, bh;
     char clock[9];
 
     fb_rect(0, h - PANEL_H + 2, w, PANEL_H - 2, fb_rgb(16, 16, 38));
@@ -2404,8 +2496,35 @@ static void panel_text(void)
     text_color = fb_rgb(190, 220, 255);
     print("PLASMA OS");
 
+    /* terminal app button: lit while the window is open and not minimized */
+    taskbar_term_btn(&bx, &by, &bw, &bh);
+    {
+        UINT32 edge = win_visible() ? fb_rgb(0, 190, 255) : fb_rgb(60, 72, 108);
+        UINT32 body = win_visible() ? fb_rgb(30, 30, 70) : fb_rgb(22, 22, 46);
+
+        fb_rect(bx, by, bw, 2, edge);
+        fb_rect(bx, by + bh - 2, bw, 2, edge);
+        fb_rect(bx, by, 2, bh, edge);
+        fb_rect(bx + bw - 2, by, 2, bh, edge);
+        fb_rect(bx + 2, by + 2, bw - 4, bh - 4, body);
+        /* little terminal icon: box with a prompt chevron */
+        fb_rect(bx + 12, by + 11, 18, 14, win_visible() ? fb_rgb(160, 220, 255) : fb_rgb(90, 100, 140));
+        fb_rect(bx + 14, by + 13, 14, 10, body);
+        fb_rect(bx + 16, by + 16, 2, 2, edge);
+        fb_rect(bx + 18, by + 18, 2, 2, edge);
+        fb_rect(bx + 16, by + 20, 2, 2, edge);
+
+        cur_x = bx + 38;
+        cur_y = by + 13;
+        text_scale = 2;
+        text_color = win_visible() ? fb_rgb(220, 235, 255) : fb_rgb(120, 132, 168);
+        print("TERMINAL");
+    }
+
     clock_text(clock);
+    text_scale = 3;
     cur_x = w - 24 - 8 * 6 * 3;          /* right aligned HH:MM:SS */
+    cur_y = h - PANEL_H + 17;
     text_color = fb_rgb(130, 150, 190);
     print(clock);
 
@@ -2497,25 +2616,92 @@ static void cursor_draw(void)
     cur_drawn = 1;
 }
 
-/* ---- dragging the terminal window by its title bar ---- */
-static void window_drag_update(void)
+/* ---- window controls: close / minimize / maximize, taskbar app, drag ---- */
+static void window_repaint(void)
+{
+    cursor_restore();
+    desktop_draw();
+    console_redraw();
+    panel_text();
+    cursor_draw();
+    gfx_present();
+}
+
+static void window_mouse_update(void)
 {
     int pressed = mouse_btn && !drag_btn_prev;
     int was_drag = win_drag;
     int moved = 0;
 
     drag_btn_prev = mouse_btn;
-    if (pressed) {
-        UINT32 tx, ty, tw, th;
 
-        term_rect(&tx, &ty, &tw, &th);
-        if (mouse_x >= (int)tx && mouse_x < (int)(tx + tw) &&
-            mouse_y >= (int)ty && mouse_y < (int)(ty + 34)) {
-            win_drag = 1;
-            drag_off_x = mouse_x - (int)tx;
-            drag_off_y = mouse_y - (int)ty;
+    if (pressed) {
+        UINT32 bx, by, bw, bh;
+
+        taskbar_term_btn(&bx, &by, &bw, &bh);
+        if (mouse_x >= (int)bx && mouse_x < (int)(bx + bw) &&
+            mouse_y >= (int)by && mouse_y < (int)(by + bh)) {
+            /* taskbar terminal: open if closed, restore if minimized,
+             * do nothing when it is already normal or maximized */
+            if (!win_open) {
+                win_open = 1;
+                win_min = 0;
+                slog("[wm] taskbar -> open\n");
+                window_repaint();
+            } else if (win_min) {
+                win_min = 0;
+                slog("[wm] taskbar -> restore\n");
+                window_repaint();
+            } else {
+                slog("[wm] taskbar -> ignored\n");
+            }
+            drag_btn_prev = mouse_btn;
+            return;
+        }
+
+        if (win_visible()) {
+            UINT32 tx, ty, tw, th, minx, maxx, closex;
+
+            term_rect(&tx, &ty, &tw, &th);
+            title_btn_rects(tx, ty, tw, &minx, &maxx, &closex);
+            if (mouse_y >= (int)(ty + 6) && mouse_y < (int)(ty + 28)) {
+                if (mouse_x >= (int)closex && mouse_x < (int)(closex + 20)) {
+                    win_open = 0;
+                    win_drag = 0;
+                    slog("[wm] close\n");
+                    window_repaint();
+                    drag_btn_prev = mouse_btn;
+                    return;
+                }
+                if (mouse_x >= (int)maxx && mouse_x < (int)(maxx + 20)) {
+                    win_max = !win_max;
+                    win_drag = 0;
+                    slog("[wm] maximize ");
+                    slog_dec((UINT64)win_max);
+                    slog("\n");
+                    window_repaint();
+                    drag_btn_prev = mouse_btn;
+                    return;
+                }
+                if (mouse_x >= (int)minx && mouse_x < (int)(minx + 20)) {
+                    win_min = 1;
+                    win_drag = 0;
+                    slog("[wm] minimize\n");
+                    window_repaint();
+                    drag_btn_prev = mouse_btn;
+                    return;
+                }
+            }
+            if (!win_max &&
+                mouse_x >= (int)tx && mouse_x < (int)(tx + tw) &&
+                mouse_y >= (int)ty && mouse_y < (int)(ty + 34)) {
+                win_drag = 1;
+                drag_off_x = mouse_x - (int)tx;
+                drag_off_y = mouse_y - (int)ty;
+            }
         }
     }
+
     if (!mouse_btn) win_drag = 0;
     if (was_drag && !win_drag) {
         slog("[wm] window dropped at ");
@@ -2528,14 +2714,16 @@ static void window_drag_update(void)
 
     {
         UINT32 tx, ty, tw, th;
-        int nx, ny, max_y;
+        int nx, ny, max_x, max_y;
 
         term_rect(&tx, &ty, &tw, &th);
         nx = mouse_x - drag_off_x;
         ny = mouse_y - drag_off_y;
+        max_x = (int)bi->fb_width - (int)tw;
+        if (max_x < 0) max_x = 0;
         max_y = (int)bi->fb_height - PANEL_H - (int)th;
         if (max_y < 0) max_y = 0;
-        if (nx > (int)bi->fb_width - (int)tw) nx = (int)bi->fb_width - (int)tw;
+        if (nx > max_x) nx = max_x;
         if (nx < 0) nx = 0;
         if (ny > max_y) ny = max_y;
         if (ny < 0) ny = 0;
@@ -2545,14 +2733,7 @@ static void window_drag_update(void)
             moved = 1;
         }
     }
-    if (moved) {
-        cursor_restore();
-        desktop_draw();
-        console_redraw();
-        panel_text();
-        cursor_draw();
-        gfx_present();
-    }
+    if (moved) window_repaint();
 }
 
 /* ---- PS/2 mouse (IRQ12) ---- */
@@ -3496,6 +3677,406 @@ static void poweroff(void)
     for (;;) __asm__ __volatile__("cli; hlt");
 }
 
+/* ---------------- kernel shell: the terminal's command interpreter ---------------- */
+
+static char sh_cwd[96] = "/";
+static char sh_hist[16][120];
+static int sh_hist_n, sh_hist_next;
+static volatile int sh_ready;
+static char sh_line[256];
+
+static void sh_dec(UINT64 v)
+{
+    char buf[24];
+    int i = 0;
+
+    if (v == 0) { console_putc('0'); return; }
+    while (v && i < 23) { buf[i++] = (char)('0' + (v % 10)); v /= 10; }
+    while (i--) console_putc(buf[i]);
+}
+
+static void sh_dec2(UINT64 v)
+{
+    if (v < 10) console_putc('0');
+    sh_dec(v);
+}
+
+static void shell_prompt(void)
+{
+    UINT32 save = text_color;
+
+    text_color = fb_rgb(0, 190, 255);
+    console_print("plasma> ");
+    text_color = save;
+}
+
+/* resolve cwd + arg to an absolute path */
+static void sh_fullpath(const char *arg, char *out, int cap)
+{
+    int n = 0;
+
+    if (arg[0] == '/') {
+        while (arg[n] && n < cap - 1) { out[n] = arg[n]; n++; }
+    } else if (arg[0] == 0) {
+        for (int i = 0; sh_cwd[i] && n < cap - 1; i++) out[n++] = sh_cwd[i];
+    } else if (sh_cwd[0] == '/' && sh_cwd[1] == 0) {
+        out[n++] = '/';
+        for (int i = 0; arg[i] && n < cap - 1; i++) out[n++] = arg[i];
+    } else {
+        for (int i = 0; sh_cwd[i] && n < cap - 1; i++) out[n++] = sh_cwd[i];
+        if (n < cap - 1) out[n++] = '/';
+        for (int i = 0; arg[i] && n < cap - 1; i++) out[n++] = arg[i];
+    }
+    out[n] = 0;
+    while (n > 1 && out[n - 1] == '/') out[--n] = 0;
+}
+
+static int fat_dir_path(FAT32 *fs, const char *path, UINT32 *cluster_out)
+{
+    const char *p = path;
+    UINT32 dir = fs->root_cluster;
+
+    while (*p == '/') p++;
+    if (!*p) { *cluster_out = dir; return 1; }
+
+    for (;;) {
+        char comp[13];
+        int n = 0;
+        UINT32 cluster = 0, size = 0;
+        int is_dir = 0;
+
+        while (p[n] && p[n] != '/' && n < 12) { comp[n] = p[n]; n++; }
+        comp[n] = 0;
+        p += n;
+        while (*p == '/') p++;
+        if (n == 0) { *cluster_out = dir; return 1; }
+        if (!dir_find(fs, dir, comp, &cluster, &size, &is_dir)) return 0;
+        if (!is_dir) return 0;
+        dir = cluster;
+    }
+}
+
+static int iso_dir_path(const char *path, UINT32 *lba_out, UINT32 *size_out)
+{
+    UINT32 dir_lba = iso_root_lba, dir_size = iso_root_size;
+    const char *p = path;
+
+    while (*p == '/') p++;
+    for (;;) {
+        char comp[32];
+        int n = 0;
+        UINT32 lba = 0, size = 0;
+        int is_dir = 0;
+
+        while (p[n] && p[n] != '/' && n < 31) { comp[n] = p[n]; n++; }
+        comp[n] = 0;
+        p += n;
+        while (*p == '/') p++;
+        if (n == 0) { *lba_out = dir_lba; *size_out = dir_size; return 1; }
+        if (!iso_lookup(dir_lba, dir_size, comp, &lba, &size, &is_dir)) return 0;
+        if (!is_dir) return 0;
+        dir_lba = lba;
+        dir_size = size;
+    }
+}
+
+static void sh_ls_fat(FAT32 *fs, UINT32 cluster)
+{
+    UINT8 sec[512];
+    int guard = 0;
+
+    while (cluster >= 2 && cluster < 0x0FFFFFF8 && guard++ < 64) {
+        UINT32 per = fs->cluster_bytes / 512;
+
+        for (UINT32 s = 0; s < per; s++) {
+            if (!disk_read(fs->data_lba + (cluster - 2) * per + s, sec, 1)) return;
+            for (int off = 0; off < 512; off += 32) {
+                UINT8 *e = sec + off;
+                char name[16];
+                int n = 0;
+                UINT32 size;
+
+                if (e[0] == 0x00) return;
+                if (e[0] == 0xE5 || e[11] == 0x0F) continue;
+                if (e[11] & 0x08) continue;
+                for (int i = 0; i < 8 && e[i] != ' '; i++)
+                    name[n++] = (char)((e[i] >= 'A' && e[i] <= 'Z') ? e[i] + 32 : e[i]);
+                if (!(e[11] & 0x10)) {
+                    name[n++] = '.';
+                    for (int i = 8; i < 11 && e[i] != ' '; i++)
+                        name[n++] = (char)((e[i] >= 'A' && e[i] <= 'Z') ? e[i] + 32 : e[i]);
+                }
+                name[n] = 0;
+                console_print(name);
+                if (e[11] & 0x10) {
+                    console_print("/\n");
+                } else {
+                    size = (UINT32)e[28] | ((UINT32)e[29] << 8) |
+                           ((UINT32)e[30] << 16) | ((UINT32)e[31] << 24);
+                    console_print("  ");
+                    sh_dec(size);
+                    console_print(" bytes\n");
+                }
+            }
+        }
+        cluster = fat_next(fs, cluster);
+    }
+}
+
+static void sh_ls_iso(UINT32 dir_lba, UINT32 dir_size)
+{
+    UINT32 nsec = (dir_size + 2047) / 2048;
+
+    for (UINT32 s = 0; s < nsec && s < 128; s++) {
+        if (!cd_read(dir_lba + s, iso_sec, 1)) return;
+        for (UINT32 off = 0; off < 2048;) {
+            UINT8 len = iso_sec[off];
+            UINT8 *e;
+            int nl;
+
+            if (len == 0) break;
+            if (off + len > 2048) break;
+            e = iso_sec + off;
+            off += len;
+            if (e[32] == 1 && (e[33] == 0 || e[33] == 1)) continue;   /* . and .. */
+            if (e[32] == 0) continue;
+            nl = e[32];
+            for (int i = 0; i < e[32]; i++) if (e[33 + i] == ';') { nl = i; break; }
+            while (nl > 0 && e[33 + nl - 1] == '.') nl--;
+            for (int i = 0; i < nl; i++) console_putc((char)e[33 + i]);
+            if (e[25] & 0x02) {
+                console_print("/\n");
+            } else {
+                console_print("  ");
+                sh_dec(le32(e + 10));
+                console_print(" bytes\n");
+            }
+        }
+    }
+}
+
+static const char *sh_8ball(UINT32 idx)
+{
+    switch (idx & 7) {
+    case 0: return "yes";
+    case 1: return "no";
+    case 2: return "ask again later";
+    case 3: return "definitely";
+    case 4: return "doubtful";
+    case 5: return "without a doubt";
+    case 6: return "very unlikely";
+    default: return "signs point to yes";
+    }
+}
+
+static void sh_help(void)
+{
+    console_print("commands:\n");
+    console_print("  help            show this list\n");
+    console_print("  clear           clear the terminal\n");
+    console_print("  echo [text]     print text\n");
+    console_print("  uname           system name\n");
+    console_print("  whoami          current user\n");
+    console_print("  date            RTC date and time\n");
+    console_print("  uptime          time since boot\n");
+    console_print("  free            heap usage\n");
+    console_print("  pwd             print working directory\n");
+    console_print("  ls [path]       list a directory\n");
+    console_print("  cd [path]       change directory\n");
+    console_print("  cat <file>      print a file\n");
+    console_print("  history         command history\n");
+    console_print("  8ball [q]       magic 8-ball\n");
+    console_print("  gtest           flash colours through the screen\n");
+    console_print("  mode WxH        set the display mode\n");
+    console_print("  poweroff        power the machine off\n");
+    console_print("  reboot          cold reset\n");
+}
+
+static void sh_execute(const char *line)
+{
+    char cmd[32];
+    const char *arg;
+    int n = 0;
+
+    while (line[n] == ' ') n++;
+    arg = line + n;
+    {
+        int c = 0;
+        while (arg[c] && arg[c] != ' ' && c < 31) { cmd[c] = arg[c]; c++; }
+        cmd[c] = 0;
+        arg += c;
+        while (*arg == ' ') arg++;
+    }
+    if (!cmd[0]) return;
+
+    slog("[shell] ");
+    slog(line);
+    slog("\n");
+
+    /* history */
+    {
+        int i;
+
+        for (i = 0; line[i] && i < 119; i++) sh_hist[sh_hist_next][i] = line[i];
+        sh_hist[sh_hist_next][i] = 0;
+        sh_hist_next = (sh_hist_next + 1) % 16;
+        if (sh_hist_n < 16) sh_hist_n++;
+    }
+
+    if (gtest_same(cmd, "help") || gtest_same(cmd, "?")) {
+        sh_help();
+    } else if (gtest_same(cmd, "clear")) {
+        console_clear();
+    } else if (gtest_same(cmd, "echo")) {
+        console_print(arg);
+        console_putc('\n');
+    } else if (gtest_same(cmd, "uname")) {
+        console_print("PlasmaOS 1.0 x86_64\n");
+    } else if (gtest_same(cmd, "whoami")) {
+        console_print("root\n");
+    } else if (gtest_same(cmd, "date")) {
+        UINT32 yy, mo, dd, hh, mm, ss;
+
+        rtc_read_date(&yy, &mo, &dd);
+        rtc_read_time(&hh, &mm, &ss);
+        sh_dec(yy); console_putc('-'); sh_dec2(mo); console_putc('-'); sh_dec2(dd);
+        console_putc(' '); sh_dec2(hh); console_putc(':'); sh_dec2(mm);
+        console_putc(':'); sh_dec2(ss); console_putc('\n');
+    } else if (gtest_same(cmd, "uptime")) {
+        console_print("up ");
+        sh_dec(ticks / 100);
+        console_putc('.');
+        sh_dec2(ticks % 100);
+        console_print("s\n");
+    } else if (gtest_same(cmd, "free")) {
+        UINT64 used = (heap_next - heap_base) / 4096;
+
+        console_print("heap ");
+        sh_dec(heap_pages_total / 256);
+        console_print(" MB total, ");
+        sh_dec(used);
+        console_print(" pages used\n");
+    } else if (gtest_same(cmd, "pwd")) {
+        console_print(sh_cwd);
+        console_putc('\n');
+    } else if (gtest_same(cmd, "ls")) {
+        char path[128];
+        int ok = 0;
+
+        sh_fullpath(arg, path, (int)sizeof path);
+        if (g_fs_ok) {
+            UINT32 cluster;
+
+            if (fat_dir_path(&g_fs, path, &cluster)) {
+                sh_ls_fat(&g_fs, cluster);
+                ok = 1;
+            }
+        }
+        if (!ok && g_iso_ok) {
+            UINT32 lba, size;
+
+            if (iso_dir_path(path, &lba, &size)) {
+                sh_ls_iso(lba, size);
+                ok = 1;
+            }
+        }
+        if (!ok) {
+            console_print("ls: cannot list ");
+            console_print(path);
+            console_putc('\n');
+        }
+    } else if (gtest_same(cmd, "cd")) {
+        char path[128];
+
+        if (!arg[0]) {
+            sh_cwd[0] = '/';
+            sh_cwd[1] = 0;
+        } else {
+            UINT32 c1 = 0, l = 0, s2 = 0;
+            int ok = 0;
+
+            sh_fullpath(arg, path, (int)sizeof path);
+            if (g_fs_ok && fat_dir_path(&g_fs, path, &c1)) ok = 1;
+            if (!ok && g_iso_ok && iso_dir_path(path, &l, &s2)) ok = 1;
+            if (ok) {
+                int i = 0;
+
+                while (path[i] && i < (int)sizeof sh_cwd - 1) { sh_cwd[i] = path[i]; i++; }
+                sh_cwd[i] = 0;
+            } else {
+                console_print("cd: no such directory: ");
+                console_print(path);
+                console_putc('\n');
+            }
+        }
+    } else if (gtest_same(cmd, "cat")) {
+        char path[128];
+        KFILE f;
+        UINT8 buf[256];
+        UINT32 got;
+        char last = '\n';
+
+        if (!arg[0]) {
+            console_print("usage: cat <file>\n");
+            return;
+        }
+        sh_fullpath(arg, path, (int)sizeof path);
+        if (!vfs_open(path, &f)) {
+            console_print("cat: cannot open ");
+            console_print(path);
+            console_putc('\n');
+            return;
+        }
+        while ((got = vfs_read(&f, buf, sizeof buf)) > 0) {
+            for (UINT32 i = 0; i < got; i++) {
+                char c = (char)buf[i];
+
+                if (c == '\r') continue;
+                if (c >= 32 || c == '\n' || c == '\t') { console_putc(c); last = c; }
+            }
+        }
+        if (last != '\n') console_putc('\n');
+    } else if (gtest_same(cmd, "history")) {
+        int start = (sh_hist_next - sh_hist_n + 16) % 16;
+
+        for (int i = 0; i < sh_hist_n; i++) {
+            console_print(sh_hist[(start + i) % 16]);
+            console_putc('\n');
+        }
+    } else if (gtest_same(cmd, "8ball") || gtest_same(cmd, "magic8")) {
+        UINT32 h = (UINT32)ticks;
+
+        for (int i = 0; arg[i]; i++) h = h * 31 + (UINT8)arg[i];
+        console_print(sh_8ball(h));
+        console_putc('\n');
+    } else if (gtest_same(cmd, "gtest")) {
+        gtest_requested = 1;
+    } else if (gtest_same(cmd, "mode")) {
+        if (!mode_parse(line)) console_print("usage: mode WxH\n");
+        else mode_requested = 1;
+    } else if (gtest_same(cmd, "poweroff")) {
+        poweroff();
+    } else if (gtest_same(cmd, "reboot")) {
+        outb(0x64, 0xFE);
+        for (;;) __asm__ __volatile__("hlt");
+    } else {
+        console_print("unknown command: ");
+        console_print(cmd);
+        console_print(" (type help)\n");
+    }
+}
+
+/* run a submitted line outside the keyboard IRQ, then show the prompt */
+static void shell_poll(void)
+{
+    if (!sh_ready) return;
+    sh_ready = 0;
+    sh_execute(sh_line);
+    shell_prompt();
+    console_dirty = 1;
+    fb_dirty = 1;
+}
+
 void keyboard_irq(void)
 {
     UINT8 sc = inb(0x60);
@@ -3539,7 +4120,11 @@ void keyboard_irq(void)
         for (;;) __asm__ __volatile__("hlt");
     }
 
-    c = shift_down ? KBD_SHIFT[sc] : KBD_MAP[sc];
+    c = KBD_MAP[sc];
+    if (shift_down) {
+        if (KBD_SHIFT[sc]) c = KBD_SHIFT[sc];
+        else if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+    }
 
     if (ctrl_down && (c == 'r' || c == 'R')) {
         slog("[kernel] ctrl+r reboot\n");
@@ -3557,24 +4142,36 @@ void keyboard_irq(void)
             : : : "rax", "rcx", "rdx", "cc");
     }
 
-    if (shift_down && c >= 'a' && c <= 'z') c = (char)(c - 32);
+    if (sc == 0x0E) {                       /* backspace edits the line */
+        if (typed_len > 0) {
+            typed_len--;
+            console_putc(8);
+        }
+        return;
+    }
+
     if (!c) return;
 
     if (c == '\n') {
+        int i;
+
+        console_putc('\n');
+        typed[typed_len] = 0;
         if (typed_len > 0) {
-            typed[typed_len] = 0;
             slog("[typed] ");
             slog(typed);
             slog("\n");
-            if (gtest_same(typed, "gtest")) gtest_requested = 1;
-            else if (mode_parse(typed)) mode_requested = 1;
-            typed_len = 0;
         }
-    } else if (typed_len < (int)sizeof typed - 1) {
-        typed[typed_len++] = c;
+        for (i = 0; i <= typed_len && i < (int)sizeof sh_line - 1; i++) sh_line[i] = typed[i];
+        sh_line[i] = 0;
+        typed_len = 0;
+        sh_ready = 1;
+        return;
     }
-
-    console_putc(c);
+    if (typed_len < (int)sizeof typed - 1) {
+        typed[typed_len++] = c;
+        console_putc(c);
+    }
 }
 
 /* ---------------- kernel main ---------------- */
@@ -3653,6 +4250,8 @@ void kmain(BOOT_INFO *info)
     console_clear();
     text_color = fb_rgb(235, 235, 245);
     text_scale = 3;
+    console_print("PlasmaOS 1.0 - type 'help' for commands\n");
+    shell_prompt();
 
     /* this code is thread 0; three workers never yield, so any progress they
      * make is proof the timer preempted them */
@@ -3693,7 +4292,8 @@ void kmain(BOOT_INFO *info)
                 slog("\n");
             }
             gfx_check_display();
-            window_drag_update();
+            shell_poll();
+            window_mouse_update();
             if (console_dirty) {
                 console_dirty = 0;
                 cursor_restore();
