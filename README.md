@@ -40,11 +40,14 @@ plasma\#
 
 ## Build
 
-Needs `clang`, `lld-link`, `make`. Nothing else.
+Needs `clang`, `lld-link`, `make`. `make iso` additionally needs `xorriso`.
 
 ```sh
 make          # -> build/BOOTX64.EFI   (PE32+ EFI application, machine 0x8664)
 make test     # host unit tests for the pure logic (runs on Linux, no firmware)
+make esp      # -> build/esp/ + build/plasma-esp.img (64 MiB FAT32)
+make vbox     # -> build/plasma-os.vmdk for VirtualBox
+make iso      # -> build/plasma-os.iso (UEFI-bootable CD/DVD image)
 make esp      # -> build/esp/ + build/plasma-esp.img (64 MiB FAT32, superfloppy)
 make gpt      # -> build/plasma-gpt.img (GPT disk with a real ESP, 128 MiB)
 make iso      # -> build/plasma.iso (CD/DVD, read-only by design)
@@ -61,6 +64,30 @@ The image is a PE32+ EFI application linked with
 ./scripts/smoke.sh             # headless, scripted, writes build/shot*.png
 ```
 
+### VirtualBox
+
+```sh
+make vbox
+```
+
+This creates `build/plasma-os.vmdk` and, if `VBoxManage` is available, creates
+a registered VM named `PlasmaOS` with EFI firmware. Start it from VirtualBox
+Manager or run `VBoxManage startvm PlasmaOS --type headless`.
+
+To configure it manually, create a 64-bit VM with EFI enabled, 512 MB RAM, no
+network adapter, and attach `build/plasma-os.vmdk` as a SATA disk. The disk
+starts at the EFI fallback loader `EFI/BOOT/BOOTX64.EFI`, so no operating-system
+installer or boot menu entry is required.
+
+### ISO
+
+Run `make iso` and attach `build/plasma-os.iso` to a VirtualBox optical drive.
+Enable EFI in the VM settings; the ISO contains an El Torito EFI boot image and
+starts the same `BOOTX64.EFI` shell as the disk image.
+
+Real hardware: write `build/plasma-esp.img` to a USB stick (`dd`), or copy
+`build/esp/EFI` onto any FAT32 EFI system partition and boot it (or drop
+`BOOTX64.EFI` into `EFI/BOOT/` and select it from the firmware boot menu).
 Real hardware: `make gpt` then
 `sudo dd if=build/plasma-gpt.img of=/dev/sdX bs=4M conv=fsync` (a partitioned
 disk is what most firmware wants), or `make esp` for the plain FAT32 image, or
@@ -71,6 +98,9 @@ also drop `BOOTX64.EFI` into `EFI/BOOT/` and pick it from the firmware boot menu
 
 | table | commands |
 |---|---|
+| files | `ls [-l] [-a] [path]` `cd [path]` `pwd` `cat file...` `mkdir dir` `rm path` `cp src dst` `mv src dst` `touch file` `tree [path] [depth]` `stat path` |
+| volumes | `df` `mount` |
+| system | `help` `echo` `uname` `whoami` `date` `free` `memmap [low]` `history` `8ball [question]` `clear` `reboot` `exit` |
 | files | `ls [-l] [-a] [path]` `cd [path]` `cd -` `pwd` `cat file...` `head [-n N] file` `tail [-n N] file` `wc file...` `grep [-n] pattern file...` `hexdump file` |
 | write | `mkdir dir` `rmdir dir` `rm path` `cp src dst` `mv src dst` `touch file` |
 | volumes | `df` `mount [fsN] [path]` `umount <path>` `lsvol` |

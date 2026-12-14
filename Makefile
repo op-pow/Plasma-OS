@@ -57,6 +57,12 @@ test: $(HOSTBIN)
 esp: $(EFI)
 	./scripts/mkesp.sh
 
+vbox: $(EFI)
+	./scripts/mkvirtualbox.sh
+
+iso: $(EFI)
+	./scripts/mkiso.sh
+
 # Real GPT disk with a standards-compliant ESP: boots on hardware that ignores
 # superfloppy volumes. Writable.
 gpt: $(EFI)
@@ -85,4 +91,5 @@ kernel-test: $(EFI)
 clean:
 	rm -rf $(BUILD)
 
+.PHONY: all test esp vbox iso smoke clean
 .PHONY: all test run esp gpt iso smoke kernel-test iso-test clean

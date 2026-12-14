@@ -215,6 +215,7 @@ int cmd_clear(UINTN argc, CHAR16 **argv);
 int cmd_history(UINTN argc, CHAR16 **argv);
 int cmd_reboot(UINTN argc, CHAR16 **argv);
 int cmd_exit(UINTN argc, CHAR16 **argv);
+int cmd_magic8(UINTN argc, CHAR16 **argv);
 int cmd_eightball(UINTN argc, CHAR16 **argv);
 
 #endif /* PLASMA_H */

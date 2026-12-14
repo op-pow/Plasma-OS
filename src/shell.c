@@ -256,6 +256,8 @@ const plasma_cmd plasma_cmds[] = {
     { "uname",   "uname",                       "show system identification",         cmd_uname   },
     { "whoami",  "whoami",                      "show current user",                  cmd_whoami  },
     { "history", "history",                     "show command history",               cmd_history },
+    { "8ball",   "8ball [question]",            "ask the Magic 8-Ball",               cmd_magic8  },
+    { "magic8",  "magic8 [question]",           "ask the Magic 8-Ball",               cmd_magic8  },
     { "clear",   "clear",                       "clear the screen",                   cmd_clear   },
     { "reboot",  "reboot",                      "cold reset the machine",             cmd_reboot  },
     { "exit",    "exit",                        "return to firmware",                 cmd_exit    },
