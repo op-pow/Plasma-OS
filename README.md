@@ -190,78 +190,80 @@ lives in firmware-owned memory you must not remap carelessly.
 
 ## Kernel
 
-`boot` is the one-way door. The application stops being an application and
-becomes a bootloader: it reserves pages, copies a position-independent kernel
-there, fills a `BOOT_INFO` (framebuffer, memory map, RSDP, stack), calls
-`ExitBootServices`, and jumps. After that call no firmware service exists — the
-firmware's console, FAT driver and USB stack are gone.
+`boot` is the one-way door. The application becomes a bootloader: it reserves
+pages, copies a position-independent kernel there, fills a `BOOT_INFO`
+(framebuffer, memory map, RSDP, stack), calls `ExitBootServices`, and jumps.
+After that call no firmware service exists.
 
-```
-plasma\# boot
-
-taking the machine over:
-  kernel      8176 bytes (290816 with .bss)
-  loaded at   0x1dc82000
-  stack       64 KiB at 0x1e4d2000
-  framebuffer 1920x1080 at 0x80000000
-  rsdp        0x1fe6b014
-```
-
-What the kernel does on its own:
+What runs in ring 0 now, all written here:
 
 ```
 PLASMA KERNEL
 RING 0 - NO FIRMWARE SERVICES
-
-PAGING 4 GIB IDENTITY MAPPED   CR3 0x000000001DC95000   CPL 0
-HEAP AT 0x0000000001900000   RSDP 0x000000001FE6B014
-ALLOC 4 PAGES AT 0x0000000001900000 - ZEROED
-
-TICKS 001050  UPTIME 10.50S  HEAP 119 MB  USED 4P  IRQ0 001050  IRQ1 0026
-
+PAGING 4 GIB IDENTITY MAPPED   CR3 0x...   CPL 0
+HEAP AT 0x...   RSDP 0x...
+TICKS 001190  UPTIME 11.90S  HEAP 419 MB  USED 24P  IRQ0 001190  IRQ1 0026
 INTERRUPTS ON - TYPE SOMETHING
 ESC HALT   CTRL+R REBOOT   CTRL+D FAULT DEMO
-HELLO KERNEL
+U
+USER TASK EXITED FROM RING 3
+THREAD 1 6298057904   THREAD 2 7151208079   THREAD 3 7752888828
+CONTEXT SWITCHES 0000400
 ```
 
-- its own stack, taken from the boot info
-- its own page tables: 2 MiB pages, identity mapping, CR3 switched at runtime
-- its own IDT: 256 gates; vector 0/13 report and halt
-- its own interrupt path: 8259 PIC remapped to vectors 0x20/0x28 with only
-  IRQ0 and IRQ1 unmasked, IRQ stubs that save all 15 general registers, and a
-  100 Hz 8254 PIT tick — the TICKS/UPTIME counters above are real interrupts
-- its own PS/2 keyboard driver: scancode set 1, shift and ctrl tracking, a
-  console that echoes what you type (that `HELLO KERNEL` was typed over IRQ1)
-- its own bump allocator: it parses the firmware memory map, takes the largest
-  `EfiConventionalMemory` region, aligns it and hands out zeroed pages
-- its own 5x7 bitmap font drawn straight into the framebuffer (no console)
-- serial (COM1) as the debug channel, since `printf` needs firmware
+- **own stack, page tables, IDT** — 2 MiB pages, identity map, CR3 switched at
+  runtime, 256 gates with vector 0/13 reporting and halting
+- **APIC, not the legacy PIC** — LAPIC base from MSR 0x1B, IOAPIC routes ISA
+  IRQ1 (keyboard) to vector 0x21, and the LAPIC timer is calibrated against the
+  PIT (one-shot from 0xFFFFFFFF for 100 ms) then runs periodic at ~100 Hz; the
+  PIC is masked off entirely once that is done
+- **preemptive scheduler** — `sched_tick` runs from the timer stub, saves the
+  interrupted stack, and hands the next thread's stack back so the stub can
+  `iretq` into it. Three worker threads are tight `counter++` loops that never
+  yield, so their advancing counters prove preemption. A fourth thread is user
+  mode.
+- **own GDT + TSS** — kernel/user code and data descriptors, 64-bit TSS with
+  `rsp0` for the ring 3 stack switch
+- **ring 3 + syscalls** — a hand-written 21-byte user program is copied into a
+  user-mapped page and entered with `iretq`; `int 0x80` is a DPL-3 gate that
+  dispatches `sys_write` (1) and `sys_exit` (2). It works: the `U` above came
+  from ring 3 through that gate
+- **ATA PIO driver + FAT32 parser** — LBA28 reads on 0x1F0, then BPB parsing and
+  root-directory cluster walking, because `ExitBootServices` took the firmware's
+  storage stack away. It enumerates its own ESP: `EFI/` and `README.MD 15352 bytes`
+- **bump allocator** over the largest `EfiConventionalMemory` region, handing out
+  zeroed pages
+- **own 5x7 font** drawn straight into the 1920x1080 framebuffer, plus COM1
+  serial as the debug channel
 
-Controls: `ESC` halts, `Ctrl+R` reboots through the keyboard controller,
-`Ctrl+D` runs a real `div` by zero so you can watch our handler catch vector 0.
+Controls: `ESC` halts, `Ctrl+R` reboots, `Ctrl+D` runs a real `div` by zero so
+you can watch the handler catch vector 0.
 
-`make kernel-test` verifies all of it from outside — boots, runs `boot`, types
-into the kernel over QMP, then asserts on the serial log and the framebuffer:
-7 checks, non-zero exit if any fails.
+`make kernel-test` boots, runs `boot`, types into the kernel and then verifies
+17 things from outside: entry, CR3 switch, APIC found, IOAPIC routing, timer
+calibration and interrupts, allocator zeroing, keyboard delivery, ATA read,
+FAT32 parse, scheduler start, all three threads progressing, context switches,
+GDT/TSS load, ring 3 syscall write, ring 3 exit, and a 1920x1080 grab.
 
-Things that bit this build, each now enforced:
+Bugs this brought up, each now encoded in the code or the test:
 
-- the kernel is **position independent** (`-fpie`, base 0). `mkkernel.sh` fails
-  the build if the ELF still has `R_X86_64_*` relocations, because an absolute
-  image loaded at the wrong address faults on its first string.
-- `-fpie -fno-pic` silently means `-fno-pic`: strings were still absolute and
-  read as NUL from physical 0x1d70.
-- `1 / zero` written in C is folded away at `-O2`, so the fault demo issues
-  `div` in inline assembly. Otherwise "prove the IDT works" is a lie.
-- IRQ stubs must preserve all registers *and* keep the stack 16-byte aligned
-  before the C call; getting that wrong corrupts whatever was interrupted.
+- **long mode interrupt frames are 5 qwords** (RIP, CS, RFLAGS, RSP, SS) even at
+  the same privilege, and `IRETQ` pops all five. A 3-qword fabricated thread
+  frame makes the thread start with RSP = 0 and triple fault
+  (CR2 = 0xfffffffffffffff8 in the QEMU trace).
+- **EPIC EOI routing**: after moving the keyboard to the IOAPIC, the handler
+  still sent EOI to the PIC, so the LAPIC ISR bit never cleared and exactly one
+  keystroke was delivered.
+- **GDT descriptor math**: G/D/B/L/AVL live in bits 52-55 and base 24-31 in
+  56-63; shifting the flags to 56 silently produced a garbage code segment.
+- **`-fpie -fno-pic` is just `-fno-pic`**, so strings stayed absolute and read as
+  NUL from low memory.
+- **`1 / zero` in C is folded at -O2**, so the fault demo issues `div` in asm.
 
-Still missing, in the order that matters: local APIC + IOAPIC (so interrupts
-scale past the legacy PIC and SMP becomes possible), a preemptive scheduler,
-a real VFS in the kernel (right now only the UEFI app has the file system), a
-disk driver (AHCI/NVMe) because `ExitBootServices` took the firmware's USB and
-FAT away, user mode (ring 3, syscalls, per-process page tables), and scrollback
-for the console.
+Still missing: AHCI/NVMe (the driver speaks legacy IDE, so q35's AHCI disk is
+not visible yet), a real VFS in the kernel, per-process address spaces, a
+consolidated syscall ABI, SMP bring-up (the IOAPIC can route to other APs but
+nothing starts them), and console scrollback.
 
 ## Magic 8 ball
 

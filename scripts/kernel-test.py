@@ -124,9 +124,12 @@ def main():
         ("keyboard IRQ (via IOAPIC) delivered keystrokes", "[typed] hello kernel" in serial),
         ("ATA disk read with our own driver", "[disk] fat at" in serial),
         ("FAT32 root directory parsed in kernel", "EFI/" in serial and "README.MD" in serial),
-        ("preemptive scheduler started 3 threads", "[kernel] scheduler: 3 threads" in serial),
+        ("preemptive scheduler started 3 threads", "[kernel] scheduler: 4 threads" in serial),
         ("all three threads made progress", threads_progress),
         ("context switches observed", switches_seen),
+        ("own GDT + TSS loaded", "ring 3 segments ready" in serial),
+        ("ring 3 task ran and wrote via int 0x80", "[user] sys_write U" in serial),
+        ("ring 3 task exited through a syscall", "[user] sys_exit" in serial),
         ("framebuffer is 1920x1080", size == (1920, 1080)),
     ]
 

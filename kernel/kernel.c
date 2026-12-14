@@ -332,6 +332,9 @@ extern void isr_default(void);
 extern void irq0_stub(void);
 extern void irq1_stub(void);
 extern void lapic_stub(void);
+extern void syscall_stub(void);
+
+void syscall_handler(UINT64 *frame);
 
 /* Entry point. The loader calls us with the Microsoft x64 convention (the UEFI
  * application is MS ABI), so the boot info arrives in RCX; reload RSP from it,
@@ -406,6 +409,18 @@ __asm__(
 "    pop r15\n pop r14\n pop r13\n pop r12\n pop r11\n pop r10\n pop r9\n pop r8\n"
 "    pop rdi\n pop rsi\n pop rbp\n pop rbx\n pop rdx\n pop rcx\n pop rax\n"
 "    iretq\n"
+".global syscall_stub\n"
+"syscall_stub:\n"
+"    push rax\n push rcx\n push rdx\n push rbx\n push rbp\n push rsi\n push rdi\n"
+"    push r8\n  push r9\n  push r10\n push r11\n push r12\n push r13\n push r14\n push r15\n"
+"    mov rbp, rsp\n"
+"    and rsp, -16\n"
+"    mov rdi, rbp\n"
+"    call syscall_handler\n"
+"    mov rsp, rbp\n"
+"    pop r15\n pop r14\n pop r13\n pop r12\n pop r11\n pop r10\n pop r9\n pop r8\n"
+"    pop rdi\n pop rsi\n pop rbp\n pop rbx\n pop rdx\n pop rcx\n pop rax\n"
+"    iretq\n"
 ".att_syntax prefix\n"
 );
 
@@ -425,17 +440,22 @@ static UINT16 read_ss(void)
     return ss;
 }
 
-static void idt_set(int vector, void (*handler)(void))
+static void idt_set_attr(int vector, void (*handler)(void), UINT8 attributes)
 {
     UINT64 addr = (UINT64)(UINTN)handler;
 
     idt[vector].off_lo = (UINT16)(addr & 0xFFFF);
     idt[vector].selector = read_cs();
     idt[vector].ist = 0;
-    idt[vector].attributes = 0x8E;              /* present, ring 0, interrupt gate */
+    idt[vector].attributes = attributes;
     idt[vector].off_mid = (UINT16)((addr >> 16) & 0xFFFF);
     idt[vector].off_hi = (UINT32)((addr >> 32) & 0xFFFFFFFF);
     idt[vector].zero = 0;
+}
+
+static void idt_set(int vector, void (*handler)(void))
+{
+    idt_set_attr(vector, handler, 0x8E);
 }
 
 static void idt_init(void)
@@ -451,6 +471,7 @@ static void idt_init(void)
     idt_set(0x20, irq0_stub);       /* PIC: PIT tick during calibration */
     idt_set(0x21, irq1_stub);       /* IOAPIC: keyboard */
     idt_set(0x40, lapic_stub);      /* local APIC timer */
+    idt_set_attr(0x80, syscall_stub, 0xEE);   /* ring 3 may call this one */
 
     idtr.limit = (UINT16)(sizeof idt - 1);
     idtr.base = (UINT64)(UINTN)idt;
@@ -877,9 +898,172 @@ static int disk_probe(void)
     return files;
 }
 
+/* ---------------- user mode: our own GDT, TSS, ring 3 and int 0x80 ---------------- */
+
+static UINT64 gdt[8] __attribute__((aligned(16)));
+static UINT8 tss[104] __attribute__((aligned(16)));
+
+static volatile int user_exited;
+
+static void gdt_entry(int i, UINT32 base, UINT32 limit, UINT8 access, UINT8 flags)
+{
+    /* byte 6 (bits 48..55) = limit high nibble | G, D/B, L, AVL
+     * byte 7 (bits 56..63) = base bits 24..31 */
+    gdt[i] = ((UINT64)(limit & 0xFFFF)) |
+             ((UINT64)(base & 0xFFFF) << 16) |
+             ((UINT64)((base >> 16) & 0xFF) << 32) |
+             ((UINT64)access << 40) |
+             ((UINT64)((limit >> 16) & 0x0F) << 48) |
+             ((UINT64)(flags & 0x0F) << 52) |
+             ((UINT64)((base >> 24) & 0xFF) << 56);
+}
+
+static void gdt_reload(void)
+{
+    struct {
+        UINT16 limit;
+        UINT64 base;
+    } __attribute__((packed)) gdtr;
+
+    gdtr.limit = (UINT16)(sizeof gdt - 1);
+    gdtr.base = (UINT64)(UINTN)gdt;
+
+    __asm__ __volatile__(
+        "lgdt %0\n"
+        "mov $0x10, %%ax\n"
+        "mov %%ax, %%ds\n"
+        "mov %%ax, %%es\n"
+        "mov %%ax, %%ss\n"
+        "mov %%ax, %%fs\n"
+        "mov %%ax, %%gs\n"
+        "pushq $0x08\n"
+        "lea 1f(%%rip), %%rax\n"
+        "pushq %%rax\n"
+        "lretq\n"
+        "1:\n"
+        "mov $0x28, %%ax\n"
+        "ltr %%ax\n"
+        : : "m"(gdtr) : "rax", "memory");
+}
+
+static void gdt_init(UINT64 kernel_stack_top)
+{
+    for (int i = 0; i < 8; i++) gdt[i] = 0;
+
+    gdt_entry(1, 0, 0xFFFFF, 0x9A, 0x0A);     /* 0x08 kernel code, long mode */
+    gdt_entry(2, 0, 0xFFFFF, 0x92, 0x0C);     /* 0x10 kernel data */
+    gdt_entry(3, 0, 0xFFFFF, 0xFA, 0x0A);     /* 0x18 user code, DPL 3 */
+    gdt_entry(4, 0, 0xFFFFF, 0xF2, 0x0C);     /* 0x20 user data, DPL 3 */
+
+    /* 64-bit TSS: one extra descriptor slot for the high base */
+    for (int i = 0; i < 104; i++) tss[i] = 0;
+    *(UINT32 *)(tss + 4) = 0;                 /* rsp0 low, set below */
+    *(UINT32 *)(tss + 12) = 0;                /* rsp1/2 */
+    *(UINT16 *)(tss + 102) = 104;             /* iomap base: none */
+
+    gdt_entry(5, (UINT32)(UINTN)tss, 0x67, 0x89, 0x00);
+    gdt[6] = ((UINT64)(UINTN)tss) >> 32;
+
+    *(UINT64 *)(tss + 4) = kernel_stack_top;
+
+
+    gdt_reload();
+}
+
+/* Give the 2 MiB pages holding [addr, addr+len) user permissions, at every
+ * level of the page tables: U/S must be set in PML4E, PDPTE and PDE. */
+static void user_map(UINT64 addr, UINT64 len)
+{
+    pml4[0] |= 0x7;
+    for (int i = 0; i < 512; i++) if (pdpt[i] & 1) pdpt[i] |= 0x7;
+
+    for (UINT64 a = addr & ~0x1FFFFFULL; a < addr + len; a += 0x200000ULL) {
+        UINT64 idx = (a >> 30) & 511;
+        UINT64 *table = (UINT64 *)(UINTN)(pdpt[idx] & ~0xFFFULL);
+
+        table[(a >> 21) & 511] |= 0x4;
+    }
+
+    __asm__ __volatile__("mov %%cr3, %%rax; mov %%rax, %%cr3" : : : "rax", "memory");
+}
+
+static void enter_user(UINT64 rip, UINT64 rsp)
+{
+    __asm__ __volatile__(
+        "mov $0x23, %%ax\n"        /* user data | 3 */
+        "mov %%ax, %%ds\n"
+        "mov %%ax, %%es\n"
+        "pushq $0x23\n"            /* SS */
+        "pushq %1\n"               /* RSP */
+        "pushq $0x202\n"           /* RFLAGS */
+        "pushq $0x1B\n"            /* CS: user code | 3 */
+        "pushq %0\n"               /* RIP */
+        "iretq\n"
+        : : "r"(rip), "r"(rsp) : "rax", "memory");
+}
+
+/* Syscall frame: [0]=r15 ... [8]=rdi, [14]=rax */
+void syscall_handler(UINT64 *f)
+{
+    UINT64 nr = f[14];
+
+    if (nr == 1) {
+        char c = (char)(f[8] & 0xFF);
+
+        slog("[user] sys_write ");
+        serial_putc(c);
+        slog("\n");
+        console_putc(c);
+    } else if (nr == 2) {
+        slog("[user] sys_exit\n");
+        user_exited = 1;
+        fb_rect(0, 540, bi->fb_width, 60, fb_rgb(10, 10, 20));
+        text_color = fb_rgb(255, 190, 120);
+        cur_x = MARGIN;
+        cur_y = 550;
+        text_scale = 3;
+        print("USER TASK EXITED FROM RING 3");
+        /* park this thread; interrupts stay enabled so the scheduler keeps
+         * rotating and the rest of the system survives a well behaved exit */
+        __asm__ __volatile__("sti");
+        for (;;) __asm__ __volatile__("hlt");
+    } else {
+        slog("[user] unknown syscall\n");
+    }
+}
+
+static void user_thread(void)
+{
+    /* hand-written ring 3 program: write 'U', then exit */
+    static const UINT8 program[] = {
+        0xB8, 0x01, 0x00, 0x00, 0x00,   /* mov eax, 1   (sys_write) */
+        0xBF, 0x55, 0x00, 0x00, 0x00,   /* mov edi, 'U' */
+        0xCD, 0x80,                     /* int 0x80 */
+        0xB8, 0x02, 0x00, 0x00, 0x00,   /* mov eax, 2   (sys_exit) */
+        0xCD, 0x80,                     /* int 0x80 */
+        0xF4,                           /* hlt (never reached) */
+    };
+    UINT8 *code = kmalloc_pages(2);
+    UINT8 *ustack = kmalloc_pages(2);
+
+    if (!code || !ustack) return;
+
+    for (UINT64 i = 0; i < sizeof program; i++) code[i] = program[i];
+    user_map((UINT64)(UINTN)code, 2 * 4096);
+    user_map((UINT64)(UINTN)ustack, 2 * 4096);
+
+    slog("[user] entering ring 3 at ");
+    slog_dec((UINT64)(UINTN)code);
+    slog("\n");
+
+    enter_user((UINT64)(UINTN)code, ((UINT64)(UINTN)ustack + 2 * 4096 - 16) & ~0xFULL);
+
+    for (;;) __asm__ __volatile__("hlt");
+}
+
 /* ---------------- preemptive round-robin scheduler ---------------- */
 
-#define MAX_THREADS 4
+#define MAX_THREADS 5
 
 typedef struct {
     UINT64 rsp;                 /* saved stack pointer while descheduled */
@@ -898,6 +1082,7 @@ UINT64 sched_tick(UINT64 rsp);   /* entered from lapic_stub */
 static void worker_a(void);
 static void worker_b(void);
 static void worker_c(void);
+static void user_thread(void);
 
 static void thread_create(THREAD *t, void (*entry)(void))
 {
@@ -1166,6 +1351,10 @@ void kmain(BOOT_INFO *info)
     /* the firmware's storage stack is gone; drive the controller ourselves */
     disk_probe();
 
+    /* our own GDT + TSS must be live before the IDT refers to its selector */
+    gdt_init(bi->stack_top);
+    slog("[kernel] gdt + tss loaded, ring 3 segments ready\n");
+
     /* interrupts */
     idt_init();
     pic_init();
@@ -1233,6 +1422,12 @@ void kmain(BOOT_INFO *info)
     thread_create(&threads[1], worker_a); if (threads[1].used) nthreads = 2;
     thread_create(&threads[2], worker_b); if (threads[2].used) nthreads = 3;
     thread_create(&threads[3], worker_c); if (threads[3].used) nthreads = 4;
+    thread_create(&threads[4], user_thread);
+    if (threads[4].used) {
+        nthreads = 5;
+        /* ring 3 can only be entered with a kernel stack to switch to */
+        *(UINT64 *)(tss + 4) = threads[4].stack_top;
+    }
 
     slog("[kernel] scheduler: ");
     slog_dec((UINT64)(nthreads - 1));
