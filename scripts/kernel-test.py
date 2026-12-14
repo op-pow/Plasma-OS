@@ -110,10 +110,12 @@ def main():
     checks = [
         ("kernel entry reached", "[kernel] entry reached" in serial),
         ("page tables + CR3 switched", "[kernel] cr3 switched" in serial),
-        ("PIC + PIT programmed", "[kernel] pic and pit programmed" in serial),
-        ("timer interrupt firing at 100 Hz", "[kernel] timer running (100 hz)" in serial),
+        ("local APIC located and enabled", "[kernel] lapic base" in serial),
+        ("IOAPIC routed keyboard to gsi1", "keyboard on gsi1" in serial),
+        ("LAPIC timer calibrated and periodic", "hz, timer now 100 hz via apic" in serial),
+        ("LAPIC timer interrupts firing", "[kernel] lapic timer running" in serial),
         ("bump allocator returned zeroed pages", "allocated 4 pages, zeroed=1" in serial),
-        ("keyboard IRQ delivered keystrokes", "[typed] hello kernel" in serial),
+        ("keyboard IRQ (via IOAPIC) delivered keystrokes", "[typed] hello kernel" in serial),
         ("framebuffer is 1920x1080", size == (1920, 1080)),
     ]
 

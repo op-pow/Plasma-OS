@@ -13,7 +13,25 @@
 #define MARGIN          40
 #define CONSOLE_Y       320
 
+#define MSR_APIC_BASE   0x1B
+
 static BOOT_INFO *bi;
+
+/* ---------------- MSR access (apic base lives here) ---------------- */
+
+static UINT64 read_msr(UINT32 msr)
+{
+    UINT32 lo, hi;
+
+    __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((UINT64)hi << 32) | lo;
+}
+
+static void write_msr(UINT32 msr, UINT64 value)
+{
+    __asm__ __volatile__("wrmsr" : : "c"(msr),
+                         "a"((UINT32)value), "d"((UINT32)(value >> 32)));
+}
 
 /* ---------------- port I/O ---------------- */
 
@@ -306,12 +324,14 @@ void kfault(UINT64 vector);
 void kmain(BOOT_INFO *info);
 void timer_irq(void);
 void keyboard_irq(void);
+void lapic_timer_irq(void);
 
 extern void isr_div0(void);
 extern void isr_gp(void);
 extern void isr_default(void);
 extern void irq0_stub(void);
 extern void irq1_stub(void);
+extern void lapic_stub(void);
 
 /* Entry point. The loader calls us with the Microsoft x64 convention (the UEFI
  * application is MS ABI), so the boot info arrives in RCX; reload RSP from it,
@@ -374,6 +394,17 @@ __asm__(
 "    pop r15\n pop r14\n pop r13\n pop r12\n pop r11\n pop r10\n pop r9\n pop r8\n"
 "    pop rdi\n pop rsi\n pop rbp\n pop rbx\n pop rdx\n pop rcx\n pop rax\n"
 "    iretq\n"
+".global lapic_stub\n"
+"lapic_stub:\n"
+"    push rax\n push rcx\n push rdx\n push rbx\n push rbp\n push rsi\n push rdi\n"
+"    push r8\n  push r9\n  push r10\n push r11\n push r12\n push r13\n push r14\n push r15\n"
+"    mov rbp, rsp\n"
+"    and rsp, -16\n"
+"    call lapic_timer_irq\n"
+"    mov rsp, rbp\n"
+"    pop r15\n pop r14\n pop r13\n pop r12\n pop r11\n pop r10\n pop r9\n pop r8\n"
+"    pop rdi\n pop rsi\n pop rbp\n pop rbx\n pop rdx\n pop rcx\n pop rax\n"
+"    iretq\n"
 ".att_syntax prefix\n"
 );
 
@@ -408,8 +439,9 @@ static void idt_init(void)
     for (int i = 0; i < 256; i++) idt_set(i, isr_default);
     idt_set(0, isr_div0);
     idt_set(13, isr_gp);
-    idt_set(0x20, irq0_stub);       /* PIC master: PIT */
-    idt_set(0x21, irq1_stub);       /* PIC master: keyboard */
+    idt_set(0x20, irq0_stub);       /* PIC: PIT tick during calibration */
+    idt_set(0x21, irq1_stub);       /* IOAPIC: keyboard */
+    idt_set(0x40, lapic_stub);      /* local APIC timer */
 
     idtr.limit = (UINT16)(sizeof idt - 1);
     idtr.base = (UINT64)(UINTN)idt;
@@ -428,7 +460,7 @@ static void pic_init(void)
     outb(0xA1, 0x02);
     outb(0x21, 0x01);      /* ICW4: 8086 mode */
     outb(0xA1, 0x01);
-    outb(0x21, 0xFC);      /* mask all but IRQ0 (timer) and IRQ1 (keyboard) */
+    outb(0x21, 0xFE);      /* mask all but IRQ0 (timer) for calibration */
     outb(0xA1, 0xFF);
 }
 
@@ -441,12 +473,109 @@ static void pit_init(void)
     outb(0x40, (UINT8)(divisor >> 8));
 }
 
+static void pic_mask_all(void)
+{
+    outb(0x21, 0xFF);
+    outb(0xA1, 0xFF);
+}
+
+/* ---------------- local APIC + IOAPIC ---------------- */
+
+static UINT64 lapic_base;
+static UINT32 lapic_hz;
+
+static UINT32 lapic_read(UINT32 off)
+{
+    return *(volatile UINT32 *)(UINTN)(lapic_base + off);
+}
+
+static void lapic_write(UINT32 off, UINT32 value)
+{
+    *(volatile UINT32 *)(UINTN)(lapic_base + off) = value;
+}
+
+static UINT32 lapic_id(void)
+{
+    return lapic_read(0x20) >> 24;
+}
+
+static void lapic_init(void)
+{
+    UINT64 msr = read_msr(MSR_APIC_BASE);
+
+    lapic_base = msr & 0xFFFFFF000ULL;
+    if (!(msr & (1 << 11))) {
+        write_msr(MSR_APIC_BASE, msr | (1 << 11));
+        slog("[kernel] lapic was disabled in MSR, enabled\n");
+    }
+
+    lapic_write(0xF0, 0x1FF);        /* SVR: enable, spurious vector 0xFF */
+    lapic_write(0x80, 0x00);         /* TPR: accept everything */
+    lapic_write(0xB0, 0x00);         /* EOI */
+
+    slog("[kernel] lapic base ");
+    slog_dec((UINT64)lapic_base >> 20);
+    slog(" MB, id ");
+    slog_dec(lapic_id());
+    slog("\n");
+}
+
+#define IOAPIC_BASE 0xFEC00000u
+
+static UINT32 ioapic_read(UINT32 reg)
+{
+    *(volatile UINT32 *)(UINTN)IOAPIC_BASE = reg;
+    return *(volatile UINT32 *)(UINTN)(IOAPIC_BASE + 0x10);
+}
+
+static void ioapic_write(UINT32 reg, UINT32 value)
+{
+    *(volatile UINT32 *)(UINTN)IOAPIC_BASE = reg;
+    *(volatile UINT32 *)(UINTN)(IOAPIC_BASE + 0x10) = value;
+}
+
+static void ioapic_init(void)
+{
+    UINT32 entries = (ioapic_read(0x01) >> 16) & 0xFF;
+    UINT32 id = ioapic_read(0x00) >> 24;
+
+    for (UINT32 i = 0; i <= entries; i++) ioapic_write(0x10 + i * 2 + 1, 0x00010000);
+
+    /* ISA IRQ1 = keyboard, edge triggered, active high, fixed delivery */
+    ioapic_write(0x10 + 1 * 2 + 1, 0x00000000);        /* dest: BSP apic id 0 */
+    ioapic_write(0x10 + 1 * 2, 0x00000021);            /* vector 0x21, unmasked */
+
+    slog("[kernel] ioapic id ");
+    slog_dec(id);
+    slog(", ");
+    slog_dec(entries + 1);
+    slog(" entries, keyboard on gsi1\n");
+}
+
+/* one-shot with the maximum count so we can measure the bus rate */
+static void lapic_timer_start_calibration(void)
+{
+    lapic_write(0x3E0, 0x03);                  /* divide by 16 */
+    lapic_write(0x320, 0x40);                  /* one-shot, vector 0x40 */
+    lapic_write(0x380, 0xFFFFFFFF);
+}
+
+static void lapic_timer_start_periodic(UINT32 initial)
+{
+    lapic_write(0x320, 0x40 | (1 << 17));      /* periodic, vector 0x40 */
+    lapic_write(0x380, initial);
+}
+
 /* ---------------- screen state ---------------- */
 
 static volatile UINT64 ticks;
 static volatile UINT64 irq1_count;
 static int timer_logged;
 static int shift_down, ctrl_down;
+
+static int calibrating = 1;
+static int calib_pit_ticks;
+static UINT32 calib_start_count;
 
 static UINT64 heap_next, heap_end, heap_pages_total, heap_pages_used;
 
@@ -586,12 +715,37 @@ void kfault(UINT64 vector)
 
 void timer_irq(void)
 {
-    ticks++;
     outb(0x20, 0x20);                       /* EOI */
 
-    if (!timer_logged && ticks >= 100) {
+    /* For the first 100 ms the PIT drives us while the local APIC timer runs
+     * free as a counter: that is how we learn its bus frequency. */
+    if (calibrating) {
+        calib_pit_ticks++;
+        if (calib_pit_ticks >= 10) {
+            UINT32 now = lapic_read(0x390);
+
+            lapic_hz = (calib_start_count - now) * 10;   /* 0.1 s of ticks */
+
+            lapic_timer_start_periodic(lapic_hz / 100);
+            pic_mask_all();                              /* PIC is done */
+            calibrating = 0;
+
+            slog("[kernel] lapic: ");
+            slog_dec(lapic_hz);
+            slog(" hz, timer now 100 hz via apic\n");
+        }
+        return;
+    }
+}
+
+void lapic_timer_irq(void)
+{
+    lapic_write(0xB0, 0);                   /* EOI to the local APIC */
+    ticks++;
+
+    if (!timer_logged && ticks >= 50) {
         timer_logged = 1;
-        slog("[kernel] timer running (100 hz)\n");
+        slog("[kernel] lapic timer running\n");
     }
     if ((ticks % 10) == 0) status_redraw();
 }
@@ -624,7 +778,7 @@ void keyboard_irq(void)
     char c;
 
     irq1_count++;
-    outb(0x20, 0x20);                       /* EOI */
+    lapic_write(0xB0, 0);                   /* EOI goes to the LAPIC now, not the PIC */
 
     if (sc == 0x2A || sc == 0x36) { shift_down = 1; return; }
     if (sc == 0xAA || sc == 0xB6) { shift_down = 0; return; }
@@ -722,7 +876,12 @@ void kmain(BOOT_INFO *info)
     idt_init();
     pic_init();
     pit_init();
-    slog("[kernel] pic and pit programmed\n");
+    lapic_init();
+    ioapic_init();
+    calib_start_count = 0;                  /* set after the counter starts */
+    lapic_timer_start_calibration();
+    calib_start_count = 0xFFFFFFFF;
+    slog("[kernel] apic up, calibrating the timer\n");
 
     /* state block */
     text_color = fb_rgb(140, 240, 160);
