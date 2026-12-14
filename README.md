@@ -294,11 +294,30 @@ Closed since the first kernel version:
   suffix stripped. `make iso` + `make iso-test` verify `/README.MD` off the CD
   byte for byte against the host file, plus SMP and ring 3 still running.
 
+- **Own graphics** — the kernel no longer draws into whatever mode the firmware
+  left behind. It programs the mode itself through the Bochs/VBE dispi registers
+  (ports `0x1CE/0x1CF`), reads `xres/yres/bpp` back to prove the mode took, and
+  takes the adapter's linear framebuffer from its PCI BAR. Drawing goes to a RAM
+  backbuffer (8 MB) and is presented to VRAM as dirty rows, so a frame is never
+  half painted.
+- **Desktop** — gradient wallpaper, a terminal window with a title bar and
+  accent line, and a bottom panel with `PLASMA OS   CPUS 4   TICKS n   MOUSE x,y`.
+  A 12x18 software cursor in white-on-black with the background under it saved
+  and restored on every move, so it can be lifted and redrawn without leaving
+  ghosts.
+- **PS/2 mouse** — the 8042 controller is configured for aux IRQ12, the ACKs are
+  checked and the 3-byte packets (sign bits, 2x scaling, y inverted) are
+  assembled into a cursor position. Bytes are polled out of port `0x64/0x60`
+  from the main loop rather than delivered by IRQ12: the output buffer is shared
+  with the keyboard, and a pending mouse byte blocks the keyboard queue, so the
+  poll both drains the mouse and unblocks the keyboard.
+
 Still missing: NVMe, a consolidated syscall ABI (three calls, no argument
 marshalling), actual work on the APs (they come up, take a stack and run kernel
 code, but then spin in `ap_main` — no per-CPU scheduler queue yet), a scheduler
-policy beyond plain round robin, and writes on the CD (ISO9660 is read-only, so
-the writable paths stay the FAT/GPT images).
+policy beyond plain round robin, writes on the CD (ISO9660 is read-only, so the
+writable paths stay the FAT/GPT images), and anything resembling window
+management: one terminal window, no dragging, no keyboard focus.
 
 ## Magic 8 ball
 

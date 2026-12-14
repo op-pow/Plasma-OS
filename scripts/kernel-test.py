@@ -90,6 +90,14 @@ def main():
         print("typing into the kernel (PS/2 IRQ1)")
         type_text(qmp, "hello kernel\n", delay=0.12)
         time.sleep(1.5)
+        print("nudging the ps/2 mouse through QMP")
+        for _ in range(6):
+            qmp.cmd("input-send-event", {"events": [
+                {"type": "rel", "data": {"axis": "x", "value": 10}},
+                {"type": "rel", "data": {"axis": "y", "value": 6}}]})
+            time.sleep(0.05)
+        time.sleep(1.0)
+
         print("typing 60 newlines to force the console to scroll")
         type_text(qmp, "\n" * 60, delay=0.02)
         time.sleep(2.0)
@@ -155,6 +163,9 @@ def main():
          "[proc] value 65" in serial and "[proc] value 66" in serial),
         ("each process got its own CR3", serial.count("[proc] task") >= 2),
         ("console scrolled instead of clearing", "[console] scrolled" in serial),
+        ("own modeset: 1920x1080x32 through bochs dispi", "[gfx] own modeset 1920x1080x32" in serial),
+        ("backbuffer for the compositor", "[gfx] backbuffer" in serial),
+        ("ps/2 mouse moved the cursor", "[mouse] moved after" in serial),
         ("framebuffer is 1920x1080", size == (1920, 1080)),
     ]
 

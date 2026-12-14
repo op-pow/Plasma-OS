@@ -84,6 +84,8 @@ static void slog_dec(UINT64 v)
 
 /* ---------------- framebuffer ---------------- */
 
+static volatile int fb_dirty;      /* pixels changed since the last present */
+
 static UINT32 fb_rgb(UINT8 r, UINT8 g, UINT8 b)
 {
     if (bi->fb_bgr) return ((UINT32)r << 16) | ((UINT32)g << 8) | (UINT32)b;
@@ -103,6 +105,7 @@ static void fb_rect(UINT32 x, UINT32 y, UINT32 w, UINT32 h, UINT32 color)
             if (px >= bi->fb_width) break;
             row[px] = color;
         }
+        fb_dirty = 1;
     }
 }
 
@@ -130,6 +133,7 @@ static void fb_scroll(UINT32 x, UINT32 y, UINT32 w, UINT32 h, UINT32 dy)
         for (UINT32 i = 0; i < w; i++) dst[i] = src[i];
     }
     fb_rect(x, y + h - dy, w, dy, fb_rgb(10, 10, 20));
+    fb_dirty = 1;
 }
 
 /* ---------------- 5x7 font, bit 0 = top row ---------------- */
@@ -966,6 +970,11 @@ static void *kmalloc_pages(UINT64 pages)
 }
 
 /* ---------------- ATA PIO + FAT32: reading our own disk without firmware ---------------- */
+
+static void outw(UINT16 port, UINT16 value)
+{
+    __asm__ __volatile__("outw %0, %1" : : "a"(value), "Nd"(port));
+}
 
 static UINT16 inw(UINT16 port)
 {
@@ -1821,6 +1830,383 @@ static void vfs_demo(void)
     vfs_dump("/EFI/BOOT/BOOTX64.EFI");
 }
 
+/* ---------------- own graphics: VBE mode set, backbuffer, desktop ---------------- */
+
+/* Bochs/VBE dispi registers. The firmware hands us a framebuffer pointer; we
+ * prefer to program the mode ourselves so the display is ours, not GOP's. */
+#define VBE_INDEX 0x01CE
+#define VBE_DATA  0x01CF
+
+static UINT64 gfx_lfb;          /* linear framebuffer BAR, 0 if we could not find one */
+static UINT32 *gfx_vram;
+static UINT32 *gfx_bb;
+static int mouse_x = 960, mouse_y = 540;
+static volatile int mouse_moved;
+static volatile UINT64 mouse_packets;
+static volatile int mouse_logged;
+
+static UINT16 vbe_read(UINT16 idx)
+{
+    outw(VBE_INDEX, idx);
+    return inw(VBE_DATA);
+}
+
+static void vbe_write(UINT16 idx, UINT16 value)
+{
+    outw(VBE_INDEX, idx);
+    outw(VBE_DATA, value);
+}
+
+/* the VGA adapter's linear framebuffer BAR (PCI class 0x03) */
+static UINT64 vga_lfb(void)
+{
+    for (UINT8 dev = 0; dev < 32; dev++) {
+        for (UINT8 fn = 0; fn < 8; fn++) {
+            UINT32 id = pci_read32(dev, fn, 0x00);
+            UINT32 cls, bar0;
+
+            if ((id & 0xFFFF) == 0xFFFF) {
+                if (fn == 0) break;
+                continue;
+            }
+            cls = pci_read32(dev, fn, 0x08);
+            if (((cls >> 24) & 0xFF) != 0x03) continue;
+
+            bar0 = pci_read32(dev, fn, 0x10);
+            pci_write32(dev, fn, 0x04, pci_read32(dev, fn, 0x04) | 0x00000002);
+            if ((bar0 & 0x6) == 0x6) {
+                UINT32 bar1 = pci_read32(dev, fn, 0x14);
+                return ((UINT64)bar1 << 32) | (bar0 & ~0xFu);
+            }
+            return (UINT64)(bar0 & ~0xFu);
+        }
+    }
+    return 0;
+}
+
+static int gfx_modeset(UINT32 w, UINT32 h)
+{
+    UINT16 id = vbe_read(0);
+    UINT64 lfb;
+
+    if (id < 0xB0C0 || id > 0xB0C5) {
+        slog("[gfx] no bochs dispi, keeping the firmware framebuffer\n");
+        return 0;
+    }
+
+    vbe_write(1, (UINT16)w);        /* xres */
+    vbe_write(2, (UINT16)h);        /* yres */
+    vbe_write(3, 32);               /* bpp  */
+    vbe_write(4, 0x41);             /* enable + linear framebuffer */
+
+    /* trust the read-back, not the write */
+    if (vbe_read(1) != (UINT16)w || vbe_read(2) != (UINT16)h || vbe_read(3) != 32) {
+        slog("[gfx] modeset refused: ");
+        slog_dec(vbe_read(1));
+        slog("x");
+        slog_dec(vbe_read(2));
+        slog("x");
+        slog_dec(vbe_read(3));
+        slog("\n");
+        return 0;
+    }
+
+    lfb = vga_lfb();
+    if (!lfb) {
+        slog("[gfx] no linear framebuffer BAR\n");
+        return 0;
+    }
+
+    gfx_lfb = lfb;
+    bi->fb_base = lfb;              /* BGRX in memory for 32bpp bochs modes */
+    bi->fb_bgr = 1;
+    bi->fb_width = w;
+    bi->fb_height = h;
+    bi->fb_stride = w;
+
+    slog("[gfx] own modeset ");
+    slog_dec(w);
+    slog("x");
+    slog_dec(h);
+    slog("x32 via bochs dispi, lfb ");
+    slog_dec(lfb);
+    slog("\n");
+    return 1;
+}
+
+/* all drawing goes to a RAM backbuffer so a frame is never half-painted */
+static void gfx_init(void)
+{
+    UINT64 bytes = (UINT64)bi->fb_width * bi->fb_height * 4;
+
+    gfx_vram = (UINT32 *)(UINTN)(gfx_lfb ? gfx_lfb : bi->fb_base);
+    gfx_bb = (UINT32 *)kmalloc_pages((bytes + 4095) / 4096);
+    if (!gfx_bb) {
+        slog("[gfx] no memory for a backbuffer, drawing straight to vram\n");
+        return;
+    }
+
+    bi->fb_base = (UINT64)(UINTN)gfx_bb;
+    slog("[gfx] backbuffer ");
+    slog_dec(bytes >> 20);
+    slog(" MB at ");
+    slog_dec((UINT64)(UINTN)gfx_bb);
+    slog("\n");
+}
+
+static void gfx_present(void)
+{
+    UINT32 w = bi->fb_width, h = bi->fb_height, stride = bi->fb_stride;
+
+    fb_dirty = 0;
+    if (!gfx_bb || !gfx_vram) return;
+
+    for (UINT32 y = 0; y < h; y++) {
+        UINT32 *src = gfx_bb + (UINT64)y * w;
+        UINT32 *dst = gfx_vram + (UINT64)y * stride;
+
+        for (UINT32 x = 0; x < w; x++) dst[x] = src[x];
+    }
+}
+
+/* ---- desktop ---- */
+
+static void desktop_draw(void)
+{
+    UINT32 w = bi->fb_width, h = bi->fb_height;
+    UINT32 wx = 20, wy = 236, ww = w - 40, wh = h - 236 - 70;
+    UINT32 sx = cur_x, sy = cur_y, sc = text_color, ss = text_scale;
+
+    /* wallpaper: a vertical gradient, band by band */
+    for (UINT32 y = 0; y < h; y++) {
+        UINT8 r = (UINT8)(8 + (UINT64)y * 14 / h);
+        UINT8 g = (UINT8)(10 + (UINT64)y * 10 / h);
+        UINT8 b = (UINT8)(26 + (UINT64)y * 34 / h);
+
+        fb_rect(0, y, w, 1, fb_rgb(r, g, b));
+    }
+
+    /* the terminal window: title bar, accent line, frame */
+    fb_rect(wx, wy, ww, 34, fb_rgb(28, 28, 62));
+    fb_rect(wx, wy + 34, ww, 2, fb_rgb(0, 190, 255));
+    fb_rect(wx, wy + 36, 2, wh - 36, fb_rgb(46, 46, 92));
+    fb_rect(wx + ww - 2, wy + 36, 2, wh - 36, fb_rgb(46, 46, 92));
+    fb_rect(wx, wy + wh - 2, ww, 2, fb_rgb(46, 46, 92));
+
+    cur_x = wx + 14;
+    cur_y = wy + 10;
+    text_scale = 2;
+    text_color = fb_rgb(200, 220, 255);
+    print("TERMINAL - RING 0 - NO FIRMWARE SERVICES");
+    cur_x = wx + ww - 150;
+    text_color = fb_rgb(0, 190, 255);
+    print("PLASMA OS 1.0");
+
+    /* bottom panel */
+    fb_rect(0, h - 58, w, 2, fb_rgb(0, 190, 255));
+    fb_rect(0, h - 56, w, 56, fb_rgb(16, 16, 38));
+
+    cur_x = sx; cur_y = sy; text_color = sc; text_scale = ss;
+}
+
+static void panel_text(void)
+{
+    UINT32 sx = cur_x, sy = cur_y, sc = text_color, ss = text_scale;
+    UINT32 h = bi->fb_height;
+    int mx = mouse_x, my = mouse_y;
+
+    fb_rect(0, h - 54, bi->fb_width, 50, fb_rgb(16, 16, 38));
+    cur_x = MARGIN;
+    cur_y = h - 50;
+    text_scale = 3;
+    text_color = fb_rgb(190, 220, 255);
+    print("PLASMA OS");
+    text_color = fb_rgb(130, 150, 190);
+    print("   CPUS ");
+    print_dec((UINT64)cpu_count + 1);
+    print("   TICKS ");
+    print_dec(ticks);
+    print("   MOUSE ");
+    print_dec((UINT64)mx);
+    print(",");
+    print_dec((UINT64)my);
+
+    cur_x = MARGIN;
+    cur_y = h - 22;
+    text_scale = 2;
+    text_color = fb_rgb(90, 110, 150);
+    print("ESC HALT   CTRL+R REBOOT   CTRL+D FAULT DEMO");
+
+    cur_x = sx; cur_y = sy; text_color = sc; text_scale = ss;
+}
+
+/* ---- software cursor ---- */
+
+#define CUR_W 12
+#define CUR_H 18
+
+static const char CURSOR[CUR_H][CUR_W + 1] = {
+    "oo..........",
+    "o#o.........",
+    "o##o........",
+    "o###o.......",
+    "o####o......",
+    "o#####o.....",
+    "o######o....",
+    "o#######o...",
+    "o########o..",
+    "o#########o.",
+    "o##########o",
+    "o#####oooooo",
+    "o##o##o.....",
+    "o#o.o##o....",
+    "oo...o##o...",
+    "......o##o..",
+    ".......o##o.",
+    "........oo..",
+};
+
+static int cur_drawn, cur_px, cur_py;
+static UINT32 cursor_save[CUR_H][CUR_W];
+
+static void cursor_restore(void)
+{
+    UINT32 *base = (UINT32 *)(UINTN)bi->fb_base;
+    UINT32 stride = bi->fb_stride;
+
+    if (!cur_drawn) return;
+    for (int r = 0; r < CUR_H; r++) {
+        for (int c = 0; c < CUR_W; c++) {
+            int px = cur_px + c, py = cur_py + r;
+
+            base[(UINT64)py * stride + px] = cursor_save[r][c];
+        }
+    }
+    cur_drawn = 0;
+}
+
+static void cursor_draw(void)
+{
+    UINT32 *base = (UINT32 *)(UINTN)bi->fb_base;
+    UINT32 stride = bi->fb_stride;
+    int mx = mouse_x, my = mouse_y;
+
+    cursor_restore();
+
+    if (mx > (int)bi->fb_width - CUR_W) mx = (int)bi->fb_width - CUR_W;
+    if (my > (int)bi->fb_height - CUR_H) my = (int)bi->fb_height - CUR_H;
+    if (mx < 0) mx = 0;
+    if (my < 0) my = 0;
+
+    for (int r = 0; r < CUR_H; r++) {
+        for (int c = 0; c < CUR_W; c++) {
+            char ch = CURSOR[r][c];
+            int px = mx + c, py = my + r;
+            UINT32 *p = &base[(UINT64)py * stride + px];
+
+            cursor_save[r][c] = *p;
+            if (ch == 'o') *p = 0x00000000;
+            else if (ch == '#') *p = 0x00FFFFFF;
+        }
+    }
+    cur_px = mx;
+    cur_py = my;
+    cur_drawn = 1;
+    fb_dirty = 1;
+}
+
+/* ---- PS/2 mouse (IRQ12) ---- */
+
+static UINT8 mouse_byte[3];
+static int mouse_idx;
+
+static void mouse_wait_write(void)
+{
+    for (UINT64 i = 0; i < 1000000; i++)
+        if (!(inb(0x64) & 0x02)) return;
+}
+
+static UINT8 mouse_read(void)
+{
+    for (UINT64 i = 0; i < 1000000; i++)
+        if (inb(0x64) & 0x01) return inb(0x60);
+    return 0;
+}
+
+static void mouse_cmd(UINT8 cmd)
+{
+    UINT8 ack;
+
+    mouse_wait_write(); outb(0x64, 0xD4);
+    mouse_wait_write(); outb(0x60, cmd);
+    ack = mouse_read();                  /* ACK */
+    if (ack != 0xFA) {
+        slog("[mouse] command ");
+        slog_dec(cmd);
+        slog(" answered ");
+        slog_dec(ack);
+        slog("\n");
+    }
+    (void)ack;
+}
+
+static void mouse_init(void)
+{
+    UINT8 cfg;
+
+    outb(0x64, 0xA8);                            /* enable the aux port */
+    mouse_wait_write(); outb(0x64, 0x20);        /* read config */
+    cfg = mouse_read();
+    cfg |= 0x02;                                 /* IRQ12 on */
+    cfg &= (UINT8)~0x20;                         /* aux clock on */
+    mouse_wait_write(); outb(0x64, 0x60);
+    mouse_wait_write(); outb(0x60, cfg);
+
+    mouse_wait_write(); outb(0x64, 0x20);
+    cfg = mouse_read();
+    (void)cfg;
+    mouse_cmd(0xF6);                             /* set defaults */
+    mouse_cmd(0xF4);                             /* enable reporting */
+    slog("[mouse] ps/2 mouse streaming, polled from the main loop\n");
+}
+
+/* One byte of a 3-byte ps/2 packet. The controller holds the byte in its
+ * shared output buffer, so while one is pending the keyboard queue is
+ * blocked too - something has to drain it, which is why we poll. */
+static void mouse_feed(UINT8 b)
+{
+    if (mouse_idx == 0 && !(b & 0x08)) return;           /* resync on a stray byte */
+    mouse_byte[mouse_idx++] = b;
+
+    if (mouse_idx == 3) {
+        UINT8 f = mouse_byte[0];
+        int dx = (int)mouse_byte[1] - ((f & 0x10) ? 256 : 0);
+        int dy = (int)mouse_byte[2] - ((f & 0x20) ? 256 : 0);
+
+        mouse_idx = 0;
+        mouse_x += dx * 2;
+        mouse_y -= dy * 2;                           /* ps/2 y grows upwards */
+        if (mouse_x < 0) mouse_x = 0;
+        if (mouse_y < 0) mouse_y = 0;
+        if (mouse_x > (int)bi->fb_width - CUR_W) mouse_x = (int)bi->fb_width - CUR_W;
+        if (mouse_y > (int)bi->fb_height - CUR_H) mouse_y = (int)bi->fb_height - CUR_H;
+        mouse_packets++;
+        mouse_moved = 1;
+    }
+}
+
+/* Called from the main loop (it wakes on the 100 Hz timer). Only aux bytes are
+ * consumed here: a keyboard byte stays put for the keyboard IRQ. */
+static void mouse_poll(void)
+{
+    for (int i = 0; i < 8; i++) {
+        UINT8 st = inb(0x64);
+
+        if (!(st & 0x01) || !(st & 0x20)) break;
+        mouse_feed(inb(0x60));
+    }
+}
+
 /* ---------------- user mode: our own GDT, TSS, ring 3 and int 0x80 ---------------- */
 
 static UINT64 gdt[8] __attribute__((aligned(16)));
@@ -1957,7 +2343,7 @@ void syscall_handler(UINT64 *f)
         cur_x = MARGIN;
         cur_y = 550;
         text_scale = 3;
-        print("USER TASK EXITED FROM RING 3");
+        print("USER TASK EXITED FROM RING 3\n");
         /* park this thread; interrupts stay enabled so the scheduler keeps
          * rotating and the rest of the system survives a well behaved exit */
         __asm__ __volatile__("sti");
@@ -2293,16 +2679,9 @@ void kmain(BOOT_INFO *info)
     serial_init();
     slog("[kernel] entry reached\n");
 
+    /* take the display over from the firmware: our mode, our framebuffer */
+    gfx_modeset(1920, 1080);
     fb_clear(fb_rgb(10, 10, 20));
-
-    text_color = fb_rgb(120, 220, 255);
-    cur_x = MARGIN;
-    cur_y = 30;
-    text_scale = 6;
-    print("PLASMA KERNEL\n");
-    text_scale = 3;
-    text_color = fb_rgb(150, 150, 180);
-    print("RING 0 - NO FIRMWARE SERVICES\n");
 
     /* page tables */
     limit = 4ULL << 30;
@@ -2319,6 +2698,19 @@ void kmain(BOOT_INFO *info)
 
     /* allocator over the firmware memory map */
     heap_init();
+
+    /* pixels go to a backbuffer from here on, and the desktop is drawn once */
+    gfx_init();
+    desktop_draw();
+
+    text_color = fb_rgb(120, 220, 255);
+    cur_x = MARGIN;
+    cur_y = 30;
+    text_scale = 6;
+    print("PLASMA KERNEL\n");
+    text_scale = 3;
+    text_color = fb_rgb(150, 150, 180);
+    print("RING 0 - NO FIRMWARE SERVICES\n");
 
     /* the firmware's storage stack is gone; drive the controller ourselves */
     disk_probe();
@@ -2377,18 +2769,6 @@ void kmain(BOOT_INFO *info)
 
     status_redraw();
 
-    text_color = fb_rgb(200, 200, 220);
-    cur_x = MARGIN;
-    cur_y = 250;
-    text_scale = 3;
-    print("INTERRUPTS ON - TYPE SOMETHING\n");
-
-    text_color = fb_rgb(110, 110, 140);
-    cur_x = MARGIN;
-    cur_y = 288;
-    text_scale = 2;
-    print("ESC HALT   CTRL+R REBOOT   CTRL+D FAULT DEMO");
-
     console_clear();
     text_color = fb_rgb(235, 235, 245);
     text_scale = 3;
@@ -2408,6 +2788,8 @@ void kmain(BOOT_INFO *info)
     slog_dec((UINT64)(nthreads - 1));
     slog(" threads\n");
 
+    mouse_init();
+
     __asm__ __volatile__("sti");
     slog("[kernel] interrupts enabled\n");
 
@@ -2417,9 +2799,30 @@ void kmain(BOOT_INFO *info)
         for (;;) {
             __asm__ __volatile__("hlt");
 
+            mouse_poll();
+            if (mouse_moved) {
+                mouse_moved = 0;
+                cursor_draw();
+                if (!mouse_logged) {
+                    mouse_logged = 1;
+                    slog("[mouse] moved after ");
+                    slog_dec(mouse_packets);
+                    slog(" packets, at ");
+                    slog_dec((UINT64)mouse_x);
+                    slog(",");
+                    slog_dec((UINT64)mouse_y);
+                    slog("\n");
+                }
+            }
+            if (fb_dirty) gfx_present();
+
             if (ticks - last_log >= 100) {
                 last_log = ticks;
                 render_threads();
+                cursor_restore();            /* lift the cursor before the repaint */
+                panel_text();
+                cursor_draw();
+                gfx_present();
                 slog("[threads] ");
                 slog_dec(threads[1].counter);
                 slog(" ");
