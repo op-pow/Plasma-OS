@@ -30,6 +30,8 @@ int cmd_error(EFI_STATUS status, const CHAR16 *what)
         kprintf("permission denied\n");
     } else if (status == EFI_VOLUME_FULL) {
         kprintf("no space left on device\n");
+    } else if (status == EFI_WRITE_PROTECTED) {
+        kprintf("read-only file system\n");
     } else {
         kprintf("firmware status 0x%llx\n", (UINT64)status);
     }

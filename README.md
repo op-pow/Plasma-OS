@@ -43,7 +43,9 @@ Needs `clang`, `lld-link`, `make`. Nothing else.
 ```sh
 make          # -> build/BOOTX64.EFI   (PE32+ EFI application, machine 0x8664)
 make test     # host unit tests for the pure logic (runs on Linux, no firmware)
-make esp      # -> build/esp/ + build/plasma-esp.img (64 MiB FAT32)
+make esp      # -> build/esp/ + build/plasma-esp.img (64 MiB FAT32, superfloppy)
+make gpt      # -> build/plasma-gpt.img (GPT disk with a real ESP, 128 MiB)
+make iso      # -> build/plasma.iso (CD/DVD, read-only by design)
 make smoke    # boot it in QEMU/OVMF, type commands, save screenshots
 ```
 
@@ -57,9 +59,11 @@ The image is a PE32+ EFI application linked with
 ./scripts/smoke.sh             # headless, scripted, writes build/shot*.png
 ```
 
-Real hardware: write `build/plasma-esp.img` to a USB stick (`dd`), or copy
-`build/esp/EFI` onto any FAT32 EFI system partition and boot it (or drop
-`BOOTX64.EFI` into `EFI/BOOT/` and select it from the firmware boot menu).
+Real hardware: `make gpt` then
+`sudo dd if=build/plasma-gpt.img of=/dev/sdX bs=4M conv=fsync` (a partitioned
+disk is what most firmware wants), or `make esp` for the plain FAT32 image, or
+just copy `build/esp/EFI` onto an existing FAT32 EFI system partition. You can
+also drop `BOOTX64.EFI` into `EFI/BOOT/` and pick it from the firmware boot menu.
 
 ## Commands
 
@@ -81,6 +85,38 @@ in `src/shell.c`. The dispatcher and `help` pick it up automatically.
 
 Deliberately **not** implemented: pipes, redirection, globbing, job control,
 scripts. This is a shell, not a POSIX userland.
+
+## Media and formats
+
+`make` produces the application; pick the medium you need.
+
+| target | artifact | filesystem | writable | use it for |
+|---|---|---|---|---|
+| `make esp` | `build/plasma-esp.img` (64 MiB) | FAT32, superfloppy (no partition table) | yes | QEMU, USB sticks, quick tests |
+| `make gpt` | `build/plasma-gpt.img` (128 MiB) | GPT, one ESP (`fat32`, type `esp`) | yes | real hardware — the format firmware expects |
+| `make iso` | `build/plasma.iso` | ISO9660 + El Torito | **no** | CD/DVD boot, read-only rescue shell |
+
+Why the default is not an ISO: ISO9660 is read-only by definition, so half the
+shell (`touch`, `mkdir`, `cp`, `rm`) would be dead on arrival. Also, UEFI El
+Torito points at a **FAT filesystem image**, not at a `.EFI` binary — so an ISO
+still contains a FAT image; the ISO only adds a read-only wrapper around it.
+Verified on OVMF: an ISO boot shows the embedded 8 MB `efiboot.img` as `/boot`,
+does not expose the ISO9660 root at all (firmware has no ISO9660 driver), and
+every write fails with `read-only file system`.
+
+The "floppy" `.img` is a misnomer: it is a 64 MiB FAT32 filesystem that starts at
+LBA 0, which is the historic *superfloppy* layout, not a 1.44 MB floppy. It boots
+in QEMU and on most firmware, but a few vendors only accept a partitioned disk —
+that is exactly what `make gpt` is for:
+
+```
+$ make gpt
+Number  Start   End     Size    File system  Name  Flags
+ 1      1049kB  68.2MB  67.1MB  fat32        ESP   boot, esp
+```
+
+Verified: boots from a USB-attached disk, `touch /boot/GPTPERSIST.TXT` persists
+into the ESP inside the image and is still there across a reboot.
 
 ## File system
 
@@ -155,7 +191,7 @@ src/cmds/eightball_cmd.c  the interactive 8ball game (entropy, prompts, art)
 src/eightball.c       answer table + xorshift64 picker (host-tested)
 src/main.c            efi_main
 tests/host_test.c     host unit tests (format / tokenize / path / string)
-scripts/              mkesp.sh, run-qemu.sh, smoke.py (+ smoke.sh)
+scripts/              mkesp.sh, mkgpt.sh, mkiso.sh, run-qemu.sh, smoke.py (+ smoke.sh)
 docs/superpowers/     design doc and implementation plan
 ```
 
@@ -178,6 +214,9 @@ text tools (`wc`, `head`, `grep -n`, `tail`, `help grep`, `uptime`, `sync`,
 `rmdir`).
 
 Status: boots on OVMF, reads and writes FAT volumes, mounts and unmounts a
-second volume, all commands above verified on screen. Untested: real-hardware
-boot, FAT12/16 volumes, writing to the virtual root (rejected by design), very
-large directories (the directory buffer is 4 KiB).
+second volume, all commands above verified on screen. Real media verified too:
+a superfloppy FAT32 USB stick and a GPT/ESP disk both boot from USB and keep
+files across a reboot, and an El Torito ISO boots read-only (`touch` fails with
+`read-only file system`). Untested: real-hardware boot (no metal run yet),
+FAT12/16 volumes, writing to the virtual root (rejected by design), very large
+directories (the directory buffer is 4 KiB).

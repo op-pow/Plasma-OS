@@ -44,10 +44,20 @@ test: $(HOSTBIN)
 esp: $(EFI)
 	./scripts/mkesp.sh
 
+# Real GPT disk with a standards-compliant ESP: boots on hardware that ignores
+# superfloppy volumes. Writable.
+gpt: $(EFI)
+	./scripts/mkgpt.sh
+
+# CD/DVD image (El Torito). Boots everywhere an optical drive exists, but the
+# medium is read-only, so writes inside the shell fail by design.
+iso: $(EFI)
+	./scripts/mkiso.sh
+
 smoke: $(EFI)
 	./scripts/smoke.sh
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all test esp smoke clean
+.PHONY: all test esp gpt iso smoke clean
