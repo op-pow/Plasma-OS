@@ -2792,22 +2792,37 @@ static UINT8 mouse_cmd_reply(UINT8 cmd)
 
 static void mouse_init(void)
 {
-    UINT8 cfg;
+    UINT8 cfg = 0;
 
     mouse_x = (int)bi->fb_width / 2;
     mouse_y = (int)bi->fb_height / 2;
 
     outb(0x64, 0xA8);                            /* enable the aux port */
-    mouse_wait_write(); outb(0x64, 0x20);        /* read config */
-    cfg = mouse_read();
+
+    /* The firmware can exit with the last keystroke (usually the Enter break
+     * code from typing 'plasma') still sitting in the i8042 output buffer.
+     * Reading the config byte would pick that scancode up instead of the
+     * reply and then write it back as the config, which clears the keyboard
+     * IRQ/clock bits and kills typing in the kernel. Flush first, reject any
+     * reply with bit 7 set (break codes are >= 0x80, config bytes are not),
+     * and force the keyboard+mouse enable bits regardless of what came back. */
+    for (int tries = 0; tries < 4; tries++) {
+        for (int i = 0; i < 64; i++) {
+            if (!(inb(0x64) & 0x01)) break;
+            (void)inb(0x60);
+        }
+        mouse_wait_write(); outb(0x64, 0x20);    /* read config */
+        cfg = mouse_read();
+        if (!(cfg & 0x80)) break;
+    }
+    cfg |= 0x01;                                 /* keyboard IRQ on */
+    cfg &= (UINT8)~0x10;                         /* keyboard clock on */
+    cfg |= 0x40;                                 /* set-1 translation on */
     cfg |= 0x02;                                 /* IRQ12 on */
     cfg &= (UINT8)~0x20;                         /* aux clock on */
     mouse_wait_write(); outb(0x64, 0x60);
     mouse_wait_write(); outb(0x60, cfg);
 
-    mouse_wait_write(); outb(0x64, 0x20);
-    cfg = mouse_read();
-    (void)cfg;
     mouse_cmd(0xF6);                             /* set defaults */
 
     /* IntelliMouse handshake: sample rate 200, 100, 80 then read the id.

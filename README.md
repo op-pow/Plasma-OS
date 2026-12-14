@@ -432,6 +432,13 @@ Closed since the first kernel version:
   (leaving mouse bytes for the poller) so fast typing does not drop keys,
   and the ring 3 demo tasks (`USER TASK EXITED...`) log only to serial - they
   no longer interleave with the prompt on screen.
+- **PS/2 init survives a pending keystroke** - typing `plasma` + Enter leaves
+  the Enter break code (`0x9C`) in the i8042 output buffer when the kernel
+  starts. `mouse_init` used to read that scancode as the controller config
+  byte and write it back, which cleared the keyboard IRQ and clock bits and
+  killed typing in the kernel. It now flushes the buffer, rejects config
+  replies with bit 7 set (break codes are >= 0x80), and forces keyboard IRQ /
+  clock / set-1 translation plus mouse IRQ / clock bits unconditionally.
 - **gtest** — type `gtest` in the kernel console and it floods the whole screen
   with 1000 distinct colours, one per frame, then puts the desktop back. The
   colours are unique by construction (i * an odd constant, masked to 24 bits is
