@@ -260,10 +260,21 @@ Bugs this brought up, each now encoded in the code or the test:
   NUL from low memory.
 - **`1 / zero` in C is folded at -O2**, so the fault demo issues `div` in asm.
 
-Still missing: AHCI/NVMe (the driver speaks legacy IDE, so q35's AHCI disk is
-not visible yet), a real VFS in the kernel, per-process address spaces, a
-consolidated syscall ABI, SMP bring-up (the IOAPIC can route to other APs but
-nothing starts them), and console scrollback.
+Closed since the first kernel version:
+
+- **AHCI** — PCI scan (functions included, the SATA controller is 0x1f.2), ABAR,
+  port take-over from the firmware, command list + FIS + PRDT, READ DMA EXT.
+  The kernel test runs on q35 now and reads its ESP over AHCI DMA.
+- **VFS** — `vfs_open`/`vfs_read` walk a path component by component
+  (`/EFI/BOOT/BOOTX64.EFI` resolves), match 8.3 names and follow cluster chains.
+  The test checksums README.MD through the VFS and compares it to the host file.
+- **Console scrollback** — the console band is memmoved up a line instead of
+  being wiped, exercised by typing 60 newlines in the test.
+
+Still missing: NVMe, per-process address spaces (one CR3 for everything today),
+a consolidated syscall ABI (two calls, no argument marshalling), SMP bring-up
+(the IOAPIC can target other APs but nothing sends INIT-SIPI), and a proper
+scheduler policy beyond round robin.
 
 ## Magic 8 ball
 

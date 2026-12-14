@@ -52,7 +52,7 @@ def main():
 
     accel = ["-accel", "kvm"] if pathlib.Path("/dev/kvm").exists() else ["-accel", "tcg"]
     cmd = [
-        "qemu-system-x86_64", "-machine", "pc", *accel, "-m", "512",
+        "qemu-system-x86_64", "-machine", "q35", *accel, "-m", "512",
         "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
         "-drive", f"if=pflash,format=raw,file={VARS}",
         "-drive", f"format=raw,file={BUILD / 'plasma-esp.img'}",
@@ -85,11 +85,14 @@ def main():
         type_text(qmp, "clear\n", delay=0.1)
         time.sleep(1.2)
         type_text(qmp, "boot\n", delay=0.1)
-        time.sleep(6.0)
+        time.sleep(8.0)
 
         print("typing into the kernel (PS/2 IRQ1)")
         type_text(qmp, "hello kernel\n", delay=0.12)
-        time.sleep(3.0)
+        time.sleep(1.5)
+        print("typing 60 newlines to force the console to scroll")
+        type_text(qmp, "\n" * 60, delay=0.02)
+        time.sleep(2.0)
 
         ppm = BUILD / "kernel1.ppm"
         qmp.screendump(ppm)
@@ -113,6 +116,18 @@ def main():
     threads_progress = any(a > 0 and b > 0 and c > 0 for a, b, c, _ in progress)
     switches_seen = any(sw > 0 for *_, sw in progress)
 
+    def vfs_matches(path, label):
+        # the kernel's size + byte sum must equal the file that went into the image
+        f = ESP / path
+        if not f.exists():
+            return False
+        data = f.read_bytes()
+        m = re.search(rf"\[vfs\] {re.escape(label)} size=(\d+) sum=(\d+)", serial)
+        return bool(m) and int(m.group(1)) == len(data) and int(m.group(2)) == (sum(data) & 0xFFFFFFFF)
+
+    vfs_readme = vfs_matches("README.MD", "/README.MD")
+    vfs_nested = vfs_matches("EFI/BOOT/BOOTX64.EFI", "/EFI/BOOT/BOOTX64.EFI")
+
     checks = [
         ("kernel entry reached", "[kernel] entry reached" in serial),
         ("page tables + CR3 switched", "[kernel] cr3 switched" in serial),
@@ -122,14 +137,18 @@ def main():
         ("LAPIC timer interrupts firing", "[kernel] lapic timer running" in serial),
         ("bump allocator returned zeroed pages", "allocated 4 pages, zeroed=1" in serial),
         ("keyboard IRQ (via IOAPIC) delivered keystrokes", "[typed] hello kernel" in serial),
-        ("ATA disk read with our own driver", "[disk] fat at" in serial),
+        ("AHCI controller found, drive on port 0", "[disk] ahci port 0" in serial),
+        ("AHCI DMA read produced a valid FAT32 BPB", "[disk] fat at" in serial),
         ("FAT32 root directory parsed in kernel", "EFI/" in serial and "README.MD" in serial),
+        ("VFS read /README.MD byte for byte (size + checksum match host)", vfs_readme),
+        ("VFS resolved nested path /EFI/BOOT/BOOTX64.EFI", vfs_nested),
         ("preemptive scheduler started 3 threads", "[kernel] scheduler: 4 threads" in serial),
         ("all three threads made progress", threads_progress),
         ("context switches observed", switches_seen),
         ("own GDT + TSS loaded", "ring 3 segments ready" in serial),
         ("ring 3 task ran and wrote via int 0x80", "[user] sys_write U" in serial),
         ("ring 3 task exited through a syscall", "[user] sys_exit" in serial),
+        ("console scrolled instead of clearing", "[console] scrolled" in serial),
         ("framebuffer is 1920x1080", size == (1920, 1080)),
     ]
 

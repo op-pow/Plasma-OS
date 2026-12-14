@@ -111,6 +111,27 @@ static void fb_clear(UINT32 color)
     fb_rect(0, 0, bi->fb_width, bi->fb_height, color);
 }
 
+/* Move a band of framebuffer rows up by dy pixels and blank the exposed rows,
+ * so the console scrolls instead of being wiped. */
+static void fb_scroll(UINT32 x, UINT32 y, UINT32 w, UINT32 h, UINT32 dy)
+{
+    UINT32 stride = bi->fb_stride;
+    UINT32 *base = (UINT32 *)(UINTN)bi->fb_base;
+
+    if (dy >= h) {
+        fb_rect(x, y, w, h, fb_rgb(10, 10, 20));
+        return;
+    }
+
+    for (UINT32 row = 0; row + dy < h; row++) {
+        UINT32 *src = base + (UINT64)(y + row + dy) * stride + x;
+        UINT32 *dst = base + (UINT64)(y + row) * stride + x;
+
+        for (UINT32 i = 0; i < w; i++) dst[i] = src[i];
+    }
+    fb_rect(x, y + h - dy, w, dy, fb_rgb(10, 10, 20));
+}
+
 /* ---------------- 5x7 font, bit 0 = top row ---------------- */
 
 static const UINT8 FONT[][5] = {
@@ -651,12 +672,25 @@ static void console_clear(void)
     cur_y = CONSOLE_Y;
 }
 
+static int scroll_logged;
+
 static void console_putc(char c)
 {
     if (c == '\n') {
+        UINT32 line = 7 * text_scale + 12;
+
         cur_x = MARGIN;
-        cur_y += 7 * text_scale + 12;
-        if (cur_y > bi->fb_height - 150) console_clear();
+        cur_y += line;
+        if (cur_y + 7 * text_scale > bi->fb_height - 140) {
+            /* scroll the console band instead of clearing it */
+            fb_scroll(0, CONSOLE_Y - 16, bi->fb_width,
+                      bi->fb_height - 140 - (CONSOLE_Y - 16), line);
+            cur_y -= line;
+            if (!scroll_logged) {
+                scroll_logged = 1;
+                slog("[console] scrolled instead of clearing\n");
+            }
+        }
         return;
     }
     if (c == 8) {
@@ -732,6 +766,20 @@ static UINT16 inw(UINT16 port)
     return value;
 }
 
+static UINT32 inl(UINT16 port)
+{
+    UINT32 value;
+
+    __asm__ __volatile__("inl %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+static void outl(UINT16 port, UINT32 value)
+{
+    __asm__ __volatile__("outl %0, %1" : : "a"(value), "Nd"(port));
+}
+
+/* legacy PIO: one 512-byte sector at a time, LBA28 */
 static int ata_read(UINT32 lba, UINT8 *buf, UINT32 count)
 {
     for (UINT32 s = 0; s < count; s++, lba++, buf += 512) {
@@ -756,6 +804,196 @@ static int ata_read(UINT32 lba, UINT8 *buf, UINT32 count)
         for (int i = 0; i < 256; i++) ((UINT16 *)buf)[i] = inw(0x1F0);
     }
     return 1;
+}
+
+/* ---------------- AHCI: the controller real machines actually ship ---------------- */
+
+typedef struct {
+    volatile UINT32 clb, clbu, fb, fbu, is, ie, cmd, rsv0;
+    volatile UINT32 tfd, sig, ssts, sctl, serr, sact, ci, sntf, fbs;
+} AHCI_PORT;
+
+static AHCI_PORT *ahci_port;
+static int ahci_ready;
+
+static UINT8 ahci_cl[1024] __attribute__((aligned(1024)));
+static UINT8 ahci_fis[256] __attribute__((aligned(256)));
+static UINT8 ahci_ct[256] __attribute__((aligned(128)));
+static UINT8 ahci_buf[4096] __attribute__((aligned(4096)));
+
+static UINT32 pci_read32(UINT8 dev, UINT8 fn, UINT8 off)
+{
+    outl(0xCF8, 0x80000000u | ((UINT32)dev << 11) | ((UINT32)fn << 8) | (off & 0xFC));
+    return inl(0xCFC);
+}
+
+static void pci_write32(UINT8 dev, UINT8 fn, UINT8 off, UINT32 value)
+{
+    outl(0xCF8, 0x80000000u | ((UINT32)dev << 11) | ((UINT32)fn << 8) | (off & 0xFC));
+    outl(0xCFC, value);
+}
+
+static int ahci_init(void)
+{
+    UINT32 abar = 0;
+    UINT32 pi, ghc;
+
+    /* function 0 tells us whether the slot is populated at all; the SATA
+     * controller on q35 lives at 0x1f.2, so functions must be scanned too */
+    for (UINT8 dev = 0; dev < 32 && !abar; dev++) {
+        for (UINT8 fn = 0; fn < 8 && !abar; fn++) {
+            UINT32 id = pci_read32(dev, fn, 0x00);
+            UINT32 cls;
+
+            if ((id & 0xFFFF) == 0xFFFF) {
+                if (fn == 0) break;             /* empty slot */
+                continue;
+            }
+
+            cls = pci_read32(dev, fn, 0x08);
+            if (((cls >> 24) & 0xFF) == 0x01 && ((cls >> 16) & 0xFF) == 0x06) {
+                abar = pci_read32(dev, fn, 0x24) & 0xFFFFFFF0u;
+                pci_write32(dev, fn, 0x04, pci_read32(dev, fn, 0x04) | 0x00000006);
+                slog("[disk] ahci controller at pci ");
+                slog_dec(dev);
+                slog(".");
+                slog_dec(fn);
+                slog(", abar ");
+                slog_dec(abar);
+                slog("\n");
+            }
+        }
+    }
+    if (!abar) return 0;
+
+    ghc = *(volatile UINT32 *)(UINTN)(abar + 0x04);
+    *(volatile UINT32 *)(UINTN)(abar + 0x04) = ghc | 0x80000000u;   /* AHCI enable */
+    pi = *(volatile UINT32 *)(UINTN)(abar + 0x0C);
+
+    for (int i = 0; i < 32; i++) {
+        AHCI_PORT *p;
+
+        if (!(pi & (1u << i))) continue;
+        p = (AHCI_PORT *)(UINTN)(abar + 0x100 + (UINT64)i * 0x80);
+        if ((p->ssts & 0x0F) != 3) continue;        /* DET=3: device present */
+
+        /* Take the port over from the firmware: stop the command list, wait
+         * for CR *and* FR to clear, then wipe every error bit. Skipping the FR
+         * wait leaves the device BSY forever (tfd=0x80) with no error set. */
+        p->cmd &= ~1u;                              /* ST = 0 */
+        while (p->cmd & 0x8000) { }                 /* CR = 0 */
+        p->cmd &= ~0x10u;                           /* FRE = 0 */
+        while (p->cmd & 0x4000) { }                 /* FR = 0 */
+        p->serr = 0xFFFFFFFF;
+        p->is = 0xFFFFFFFF;
+
+        p->clb = (UINT32)(UINTN)ahci_cl;
+        p->clbu = 0;
+        p->fb = (UINT32)(UINTN)ahci_fis;
+        p->fbu = 0;
+        p->ie = 0;
+        p->cmd |= 0x10;                             /* FIS receive enable */
+        p->cmd |= 0x01;                             /* start */
+
+        ahci_port = p;
+        ahci_ready = 1;
+        slog("[disk] ahci port ");
+        slog_dec(i);
+        slog(" sig ");
+        slog_dec(p->sig);
+        slog("\n");
+        return 1;
+    }
+    return 0;
+}
+
+static int ahci_read_one(UINT32 lba)
+{
+    AHCI_PORT *p = ahci_port;
+    UINT32 *hdr = (UINT32 *)ahci_cl;
+    UINT8 *cfis = ahci_ct;
+    volatile UINT32 *prdt = (volatile UINT32 *)(ahci_ct + 0x80);
+    UINT32 spins;
+
+    for (int i = 0; i < 256; i++) hdr[i] = 0;
+    for (int i = 0; i < 64; i++) ((UINT32 *)ahci_ct)[i] = 0;
+
+    /* Command header layout (AHCI 1.3, 3.2.2):
+     *   dw0  bits 0-4 CFL, bit 6 W, bits 16-31 PRDTL
+     *   dw1  PRDBC (written by the HBA)
+     *   dw2  CTBA low
+     *   dw3  CTBA high  <- not dw1/dw2, getting this wrong means the HBA
+     *                       finds no command table and the device stays BSY */
+    hdr[0] = 5u | (1u << 16);                /* 5 dword FIS, one PRDT entry */
+    hdr[1] = 0;
+    hdr[2] = (UINT32)(UINTN)ahci_ct;
+    hdr[3] = 0;
+    hdr[4] = 0;
+
+    cfis[0] = 0x27;                          /* host to device FIS */
+    cfis[1] = 0x80;                          /* 'C' bit: update command */
+    cfis[2] = 0x25;                          /* READ DMA EXT */
+    cfis[3] = 0;
+    cfis[4] = (UINT8)(lba & 0xFF);
+    cfis[5] = (UINT8)((lba >> 8) & 0xFF);
+    cfis[6] = (UINT8)((lba >> 16) & 0xFF);
+    cfis[7] = 0x40;                          /* LBA mode */
+    cfis[8] = (UINT8)((lba >> 24) & 0xFF);
+    cfis[9] = 0;
+    cfis[10] = 0;
+    cfis[11] = 0;
+    cfis[12] = 1;                            /* sector count low */
+    cfis[13] = 0;
+
+    prdt[0] = (UINT32)(UINTN)ahci_buf;
+    prdt[1] = 0;
+    prdt[2] = 0;
+    prdt[3] = 511;                           /* byte count - 1 */
+
+    p->is = 0xFFFFFFFF;
+    p->serr = 0xFFFFFFFF;
+    p->ci = 1;
+
+    for (spins = 0; spins < 3000000; spins++) {
+        if (!(p->ci & 1)) break;
+    }
+    if (spins == 3000000) {
+        slog("[disk] ahci ci never cleared, is=");
+        slog_dec(p->is);
+        slog(" tfd=");
+        slog_dec(p->tfd);
+        slog(" cmd=");
+        slog_dec(p->cmd);
+        slog("\n");
+        return 0;
+    }
+    if (p->is & 0x40000000) {                /* task file error */
+        slog("[disk] ahci task file error, tfd=");
+        slog_dec(p->tfd);
+        slog(" is=");
+        slog_dec(p->is);
+        slog("\n");
+        p->is = 0xFFFFFFFF;
+        return 0;
+    }
+    p->is = 0xFFFFFFFF;
+    return 1;
+}
+
+static int ahci_read(UINT32 lba, UINT8 *buf, UINT32 count)
+{
+    for (UINT32 s = 0; s < count; s++, lba++, buf += 512) {
+        if (!ahci_read_one(lba)) return 0;
+        for (int i = 0; i < 512; i++) buf[i] = ahci_buf[i];
+    }
+    return 1;
+}
+
+/* one entry point for the FAT code: AHCI if we found one, else legacy PIO */
+static int disk_read(UINT32 lba, UINT8 *buf, UINT32 count)
+{
+    if (ahci_ready) return ahci_read(lba, buf, count);
+    return ata_read(lba, buf, count);
 }
 
 typedef struct {
@@ -790,7 +1028,7 @@ static UINT32 fat_next(FAT32 *fs, UINT32 cluster)
     UINT8 sec[512];
     UINT32 off = cluster * 4;
 
-    if (!ata_read(fs->fat_lba + off / 512, sec, 1)) return 0x0FFFFFFF;
+    if (!disk_read(fs->fat_lba + off / 512, sec, 1)) return 0x0FFFFFFF;
     return ((UINT32)sec[off % 512] | ((UINT32)sec[(off % 512) + 1] << 8) |
             ((UINT32)sec[(off % 512) + 2] << 16) | ((UINT32)sec[(off % 512) + 3] << 24))
            & 0x0FFFFFFF;
@@ -807,7 +1045,7 @@ static void fat_list(FAT32 *fs, int *files_out)
         UINT32 per_cluster = fs->cluster_bytes / 512;
 
         for (UINT32 s = 0; s < per_cluster; s++) {
-            if (!ata_read(fs->data_lba + (cluster - 2) * per_cluster + s, sec, 1)) return;
+            if (!disk_read(fs->data_lba + (cluster - 2) * per_cluster + s, sec, 1)) return;
 
             for (int off = 0; off < 512; off += 32) {
                 UINT8 *e = sec + off;
@@ -841,6 +1079,9 @@ done:
     *files_out = files;
 }
 
+static FAT32 g_fs;
+static int g_fs_ok;
+
 static int disk_probe(void)
 {
     UINT8 boot[512];
@@ -848,8 +1089,10 @@ static int disk_probe(void)
     FAT32 fs;
     int files = 0;
 
-    if (!ata_read(0, boot, 1)) {
-        slog("[disk] no ATA device\n");
+    ahci_init();
+
+    if (!disk_read(0, boot, 1)) {
+        slog("[disk] no usable disk\n");
         return 0;
     }
 
@@ -857,7 +1100,7 @@ static int disk_probe(void)
         (boot[446 + 8] | boot[446 + 9] | boot[446 + 10] | boot[446 + 11]) != 0) {
         part_lba = (UINT32)boot[446 + 8] | ((UINT32)boot[446 + 9] << 8) |
                    ((UINT32)boot[446 + 10] << 16) | ((UINT32)boot[446 + 11] << 24);
-        if (!ata_read(part_lba, boot, 1)) return 0;
+        if (!disk_read(part_lba, boot, 1)) return 0;
         slog("[disk] MBR, partition starts at lba ");
         slog_dec(part_lba);
         slog("\n");
@@ -883,6 +1126,9 @@ static int disk_probe(void)
         return 0;
     }
 
+    g_fs = fs;
+    g_fs_ok = 1;
+
     slog("[disk] fat at ");
     slog_dec(fs.fat_lba);
     slog(", data at ");
@@ -896,6 +1142,205 @@ static int disk_probe(void)
     slog_dec((UINT64)files);
     slog(" entries in the root\n");
     return files;
+}
+
+
+/* ---------------- VFS: open/read files by path over FAT32 ---------------- */
+
+typedef struct {
+    UINT32 start_cluster;
+    UINT32 cluster;
+    UINT32 size;
+    UINT32 pos;
+    UINT32 cluster_bytes;
+    UINT32 data_lba;
+    UINT32 fat_lba;
+    int valid;
+} KFILE;
+
+static char upper(char c)
+{
+    return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+}
+
+/* compare a directory entry against a component like "README.MD" or "EFI" */
+static int name_matches(const UINT8 *e, const char *name)
+{
+    char want[11];
+
+    for (int i = 0; i < 11; i++) want[i] = ' ';
+
+    int i = 0, j = 0;
+    while (name[i] && name[i] != '.' && j < 8) want[j++] = upper(name[i++]);
+    if (name[i] == '.') {
+        i++;
+        j = 8;
+        while (name[i] && j < 11) want[j++] = upper(name[i++]);
+    }
+    if (name[i] != 0) return 0;
+
+    for (i = 0; i < 11; i++) if ((char)e[i] != want[i]) return 0;
+    return 1;
+}
+
+static int dir_find(FAT32 *fs, UINT32 dir_cluster, const char *name,
+                    UINT32 *cluster_out, UINT32 *size_out, int *is_dir)
+{
+    UINT8 sec[512];
+    UINT32 cluster = dir_cluster;
+    int guard = 0;
+
+    while (cluster >= 2 && cluster < 0x0FFFFFF8 && guard++ < 64) {
+        UINT32 per = fs->cluster_bytes / 512;
+
+        for (UINT32 s = 0; s < per; s++) {
+            if (!disk_read(fs->data_lba + (cluster - 2) * per + s, sec, 1)) return 0;
+
+            for (int off = 0; off < 512; off += 32) {
+                UINT8 *e = sec + off;
+
+                if (e[0] == 0x00) return 0;                  /* end of directory */
+                if (e[0] == 0xE5 || e[11] == 0x0F) continue;  /* deleted / LFN */
+                if (e[11] & 0x08) continue;                   /* volume label */
+                if (!name_matches(e, name)) continue;
+
+                *cluster_out = ((UINT32)e[26] | ((UINT32)e[27] << 8)) |
+                               (((UINT32)e[20] | ((UINT32)e[21] << 8)) << 16);
+                *size_out = (UINT32)e[28] | ((UINT32)e[29] << 8) |
+                            ((UINT32)e[30] << 16) | ((UINT32)e[31] << 24);
+                *is_dir = (e[11] & 0x10) ? 1 : 0;
+                return 1;
+            }
+        }
+        cluster = fat_next(fs, cluster);
+    }
+    return 0;
+}
+
+static int vfs_open(FAT32 *fs, const char *path, KFILE *f)
+{
+    UINT32 dir = fs->root_cluster;
+    const char *p = path;
+
+    while (*p == '/') p++;
+
+    for (;;) {
+        char comp[13];
+        int n = 0;
+        UINT32 cluster = 0, size = 0;
+        int is_dir = 0;
+
+        while (p[n] && p[n] != '/' && n < 12) { comp[n] = p[n]; n++; }
+        comp[n] = 0;
+        p += n;
+        while (*p == '/') p++;
+
+        if (n == 0) return 0;
+        if (!dir_find(fs, dir, comp, &cluster, &size, &is_dir)) return 0;
+
+        if (*p == 0) {
+            if (is_dir) return 0;
+            f->start_cluster = cluster;
+            f->cluster = cluster;
+            f->size = size;
+            f->pos = 0;
+            f->cluster_bytes = fs->cluster_bytes;
+            f->data_lba = fs->data_lba;
+            f->fat_lba = fs->fat_lba;
+            f->valid = 1;
+            return 1;
+        }
+        if (!is_dir) return 0;
+        dir = cluster;
+    }
+}
+
+static UINT32 vfs_read(KFILE *f, void *buf, UINT32 len)
+{
+    UINT8 *out = (UINT8 *)buf;
+    UINT8 sec[512];
+    UINT32 done = 0;
+
+    while (done < len && f->pos < f->size && f->cluster < 0x0FFFFFF8) {
+        UINT32 per = f->cluster_bytes / 512;
+        UINT32 in_cluster = f->pos % f->cluster_bytes;
+        UINT32 lba = f->data_lba + (f->cluster - 2) * per + in_cluster / 512;
+        UINT32 in_sector = in_cluster % 512;
+        UINT32 n = 512 - in_sector;
+
+        if (n > f->size - f->pos) n = f->size - f->pos;
+        if (n > len - done) n = len - done;
+
+        if (!disk_read(lba, sec, 1)) break;
+        for (UINT32 i = 0; i < n; i++) out[done + i] = sec[in_sector + i];
+        done += n;
+        f->pos += n;
+
+        if (f->pos < f->size && (f->pos % f->cluster_bytes) == 0) {
+            UINT8 fatsec[512];
+            UINT32 off = f->cluster * 4;
+
+            if (!disk_read(f->fat_lba + off / 512, fatsec, 1)) break;
+            f->cluster = ((UINT32)fatsec[off % 512] |
+                          ((UINT32)fatsec[(off % 512) + 1] << 8) |
+                          ((UINT32)fatsec[(off % 512) + 2] << 16) |
+                          ((UINT32)fatsec[(off % 512) + 3] << 24)) & 0x0FFFFFFF;
+        }
+    }
+    return done;
+}
+
+/* checksum a whole file through the VFS and report it, so the host can verify
+ * the kernel read exactly what is on the disk */
+/* NOTE: the path is passed as a literal at each call site on purpose. A table
+ * of string pointers in .data needs absolute addresses, and this image is
+ * position independent at base 0: the loader could not apply those, so the
+ * pointers would silently point into low memory. */
+static void vfs_dump(const char *path)
+{
+    UINT8 buf[256];
+    KFILE f;
+    UINT32 sum = 0, total = 0, n;
+    UINT8 head[24];
+    int head_len = 0;
+
+    if (!g_fs_ok) return;
+
+    {
+        if (!vfs_open(&g_fs, path, &f)) {
+            slog("[vfs] cannot open ");
+            slog(path);
+            slog("\n");
+            return;
+        }
+
+        while ((n = vfs_read(&f, buf, sizeof buf)) > 0) {
+            for (UINT32 i = 0; i < n; i++) {
+                sum = (sum + buf[i]) & 0xFFFFFFFFu;
+                if (head_len < (int)sizeof head) head[head_len++] = buf[i];
+            }
+            total += n;
+        }
+
+        slog("[vfs] ");
+        slog(path);
+        slog(" size=");
+        slog_dec(total);
+        slog(" sum=");
+        slog_dec(sum);
+        slog(" head=");
+        for (int i = 0; i < head_len; i++) {
+            char c = (char)head[i];
+            serial_putc(c >= 32 && c < 127 ? c : '.');
+        }
+        slog("\n");
+    }
+}
+
+static void vfs_demo(void)
+{
+    vfs_dump("/README.MD");
+    vfs_dump("/EFI/BOOT/BOOTX64.EFI");
 }
 
 /* ---------------- user mode: our own GDT, TSS, ring 3 and int 0x80 ---------------- */
@@ -1350,6 +1795,7 @@ void kmain(BOOT_INFO *info)
 
     /* the firmware's storage stack is gone; drive the controller ourselves */
     disk_probe();
+    vfs_demo();
 
     /* our own GDT + TSS must be live before the IDT refers to its selector */
     gdt_init(bi->stack_top);
