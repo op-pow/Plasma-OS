@@ -277,10 +277,17 @@ Closed since the first kernel version:
   `0x40000000`, see their own value (65 and 66), and run under different CR3
   values that the scheduler swaps on context switch.
 
+- **SMP** — the MADT is parsed from ACPI to find the APIC IDs, and each
+  application processor is started with INIT-SIPI through the LAPIC ICR. An AP
+  wakes in real mode with no page tables of ours, so a 584-byte trampoline at
+  0x8000 walks it 16 -> 32 -> 64-bit (own GDT, the BSP's CR3, its own stack) and
+  calls `ap_main`. All three secondary cores report in:
+  `[smp] aps online: 3 of 3`.
+
 Still missing: NVMe, a consolidated syscall ABI (three calls, no argument
-marshalling), SMP bring-up (the IOAPIC can target other APs but nothing sends
-INIT-SIPI, so every AP stays parked), and a scheduler policy beyond plain round
-robin.
+marshalling), actual work on the APs (they come up, take a stack and run kernel
+code, but then spin in `ap_main` — no per-CPU scheduler queue yet), and a
+scheduler policy beyond plain round robin.
 
 ## Magic 8 ball
 

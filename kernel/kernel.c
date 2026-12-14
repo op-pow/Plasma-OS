@@ -617,6 +617,223 @@ static void lapic_timer_start_periodic(UINT32 initial)
     lapic_write(0x380, initial);
 }
 
+
+/* ---------------- ACPI: enumerate the CPUs (MADT) ---------------- */
+
+static UINT8  cpu_apic_ids[32];
+static int    cpu_count;
+static UINT32 bsp_apic_id;
+
+static UINT8 acpi_sum_ok(const UINT8 *p, UINT32 len)
+{
+    UINT8 sum = 0;
+
+    for (UINT32 i = 0; i < len; i++) sum = (UINT8)(sum + p[i]);
+    return sum == 0;
+}
+
+static const UINT8 *acpi_find_table(const UINT8 *rsdp, const char *sig)
+{
+    UINT64 sdt_addr;
+    const UINT8 *sdt;
+    UINT32 len, entries;
+    int xsdt;
+
+    if (rsdp[15] >= 2) {
+        sdt_addr = *(const UINT64 *)(rsdp + 24);
+        xsdt = 1;
+    } else {
+        sdt_addr = *(const UINT32 *)(rsdp + 16);
+        xsdt = 0;
+    }
+    if (!sdt_addr) return 0;
+
+    sdt = (const UINT8 *)(UINTN)sdt_addr;
+    len = *(const UINT32 *)(sdt + 4);
+    if (len < 36 || !acpi_sum_ok(sdt, len)) {
+        slog("[acpi] bad root table checksum\n");
+        return 0;
+    }
+
+    entries = (len - 36) / (xsdt ? 8 : 4);
+    for (UINT32 i = 0; i < entries; i++) {
+        UINT64 addr = xsdt ? *(const UINT64 *)(sdt + 36 + i * 8)
+                           : *(const UINT32 *)(sdt + 36 + i * 4);
+        const UINT8 *t = (const UINT8 *)(UINTN)addr;
+
+        if (!addr) continue;
+        if (t[0] == sig[0] && t[1] == sig[1] && t[2] == sig[2] && t[3] == sig[3])
+            return t;
+    }
+    return 0;
+}
+
+static void acpi_cpus_init(void)
+{
+    const UINT8 *rsdp = (const UINT8 *)(UINTN)bi->rsdp;
+    const UINT8 *madt;
+    UINT32 len, off;
+
+    bsp_apic_id = lapic_id();
+    cpu_count = 0;
+
+    if (!bi->rsdp || rsdp[0] != 'R' || rsdp[1] != 'S' || rsdp[2] != 'D') {
+        slog("[acpi] no rsdp\n");
+        return;
+    }
+
+    madt = acpi_find_table(rsdp, "APIC");
+    if (!madt) {
+        slog("[acpi] no madt\n");
+        return;
+    }
+
+    len = *(const UINT32 *)(madt + 4);
+    for (off = 44; off + 2 <= len; ) {
+        UINT8 type = madt[off];
+        UINT8 elen = madt[off + 1];
+
+        if (!elen) break;
+        if (type == 0 && elen >= 8) {            /* processor local APIC */
+            UINT8 apic = madt[off + 3];
+            UINT32 flags = *(const UINT32 *)(madt + off + 4);
+
+            if ((flags & 1) && apic != bsp_apic_id && cpu_count < 32)
+                cpu_apic_ids[cpu_count++] = apic;
+        }
+        off += elen;
+    }
+
+    slog("[acpi] cpus: ");
+    slog_dec((UINT64)cpu_count + 1);
+    slog(" (bsp ");
+    slog_dec(bsp_apic_id);
+    slog(", aps:");
+    for (int i = 0; i < cpu_count; i++) {
+        slog(" ");
+        slog_dec(cpu_apic_ids[i]);
+    }
+    slog(")\n");
+}
+
+
+typedef struct {
+    UINT32 type;
+    UINT32 pad;
+    UINT64 phys;
+    UINT64 virt;
+    UINT64 pages;
+    UINT64 attr;
+} MMAP_DESC;
+
+static void *kmalloc_pages(UINT64 pages);   /* defined with the allocator */
+
+/* ---------------- SMP: start the application processors ---------------- */
+
+extern const unsigned char plasma_ap_blob[];
+extern const unsigned long plasma_ap_blob_size;
+
+static volatile UINT64 ap_online;
+static volatile UINT64 ap_ticks;
+static volatile UINT32 ap_last_id;
+
+void ap_main(void)
+{
+    /* Runs on the AP: no locks, no interrupts, just announce and count. */
+    ap_last_id = lapic_id();
+    ap_online++;
+    slog("[smp] ap ");
+    slog_dec(ap_last_id);
+    slog(" online\n");
+
+    for (;;) {
+        ap_ticks++;
+        __asm__ __volatile__("pause");
+    }
+}
+
+static void delay_loops(UINT64 n)
+{
+    for (volatile UINT64 i = 0; i < n; i++) __asm__ __volatile__("pause");
+}
+
+static void smp_boot_ap(UINT8 apic_id, UINT8 vector)
+{
+    lapic_write(0x310, (UINT32)apic_id << 24);
+    lapic_write(0x300, 0x00004500);      /* INIT, level assert */
+    delay_loops(2000000);
+
+    lapic_write(0x300, 0x00008500);      /* INIT, level de-assert */
+    delay_loops(1000000);
+
+    lapic_write(0x310, (UINT32)apic_id << 24);
+    lapic_write(0x300, 0x00004600 | vector);   /* SIPI */
+    delay_loops(1000000);
+}
+
+/* Is the page we want to use actually free? Writing the trampoline over
+ * firmware data would be silent corruption, so check the memory map. */
+static int page_is_conventional(UINT64 addr)
+{
+    UINT8 *base = (UINT8 *)(UINTN)bi->mmap;
+    UINT64 count = bi->mmap_size / bi->mmap_desc_size;
+
+    for (UINT64 i = 0; i < count; i++) {
+        MMAP_DESC *d = (MMAP_DESC *)(base + i * bi->mmap_desc_size);
+
+        if (addr >= d->phys && addr < d->phys + d->pages * 4096)
+            return d->type == 7;
+    }
+    return 0;
+}
+
+static void smp_start_aps(void)
+{
+    UINT8 *tramp = (UINT8 *)(UINTN)0x8000;
+    UINT64 len = (UINT64)plasma_ap_blob_size;
+    UINT64 cr3;
+
+    if (cpu_count <= 0) {
+        slog("[smp] no application processors\n");
+        return;
+    }
+    if (!page_is_conventional(0x8000)) {
+        slog("[smp] 0x8000 is not free, not starting aps\n");
+        return;
+    }
+
+    for (UINT64 i = 0; i < len; i++) tramp[i] = plasma_ap_blob[i];
+
+    __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
+
+    /* slot addresses are fixed by the trampoline layout (see kernel/ap.S) */
+    *(UINT64 *)(tramp + 0x200) = cr3;
+    *(UINT64 *)(tramp + 0x210) = (UINT64)(UINTN)ap_main;
+
+    slog("[smp] trampoline ");
+    slog_dec(len);
+    slog(" bytes at 0x8000, starting ");
+    slog_dec((UINT64)cpu_count);
+    slog(" aps\n");
+
+    for (int i = 0; i < cpu_count; i++) {
+        /* each AP gets its own stack: patch the slot right before its SIPI */
+        UINT8 *ap_stack = (UINT8 *)kmalloc_pages(4);
+
+        if (!ap_stack) break;
+        *(UINT64 *)(tramp + 0x208) = (UINT64)(UINTN)ap_stack + 4 * 4096 - 16;
+        smp_boot_ap(cpu_apic_ids[i], 0x08);
+    }
+
+    delay_loops(20000000);
+
+    slog("[smp] aps online: ");
+    slog_dec(ap_online);
+    slog(" of ");
+    slog_dec((UINT64)cpu_count);
+    slog("\n");
+}
+
 /* ---------------- screen state ---------------- */
 
 static volatile UINT64 ticks;
@@ -708,14 +925,6 @@ static int  typed_len;
 
 /* ---------------- bump allocator over the firmware memory map ---------------- */
 
-typedef struct {
-    UINT32 type;
-    UINT32 pad;
-    UINT64 phys;
-    UINT64 virt;
-    UINT64 pages;
-    UINT64 attr;
-} MMAP_DESC;
 
 static void heap_init(void)
 {
@@ -1545,11 +1754,14 @@ static void user_task(UINT8 value, const char *name)
      * address space and faults on its first store */
     __asm__ __volatile__("mov %0, %%cr3" : : "r"(cr3) : "memory");
 
+    /* atomic: a timer tick mid-message interleaves the two processes' lines */
+    __asm__ __volatile__("cli");
     slog("[proc] ");
     slog(name);
     slog(" loading ring 3 at 0x40000000, cr3 ");
     slog_dec(cr3);
     slog("\n");
+    __asm__ __volatile__("sti");
 
     enter_user(USER_VA, USER_VA + 0x1000 + 0x1000 - 16);
     for (;;) __asm__ __volatile__("hlt");
@@ -1843,6 +2055,7 @@ void kmain(BOOT_INFO *info)
     disk_probe();
     vfs_demo();
 
+
     /* our own GDT + TSS must be live before the IDT refers to its selector */
     gdt_init(bi->stack_top);
     slog("[kernel] gdt + tss loaded, ring 3 segments ready\n");
@@ -1853,6 +2066,10 @@ void kmain(BOOT_INFO *info)
     pit_init();
     lapic_init();
     ioapic_init();
+    acpi_cpus_init();
+
+    /* bring the other cores up on our page tables */
+    smp_start_aps();
     calib_start_count = 0;                  /* set after the counter starts */
     lapic_timer_start_calibration();
     calib_start_count = 0xFFFFFFFF;

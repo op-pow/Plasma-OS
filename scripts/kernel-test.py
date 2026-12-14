@@ -52,7 +52,7 @@ def main():
 
     accel = ["-accel", "kvm"] if pathlib.Path("/dev/kvm").exists() else ["-accel", "tcg"]
     cmd = [
-        "qemu-system-x86_64", "-machine", "q35", *accel, "-m", "512",
+        "qemu-system-x86_64", "-machine", "q35", *accel, "-smp", "4", "-m", "512",
         "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
         "-drive", f"if=pflash,format=raw,file={VARS}",
         "-drive", f"format=raw,file={BUILD / 'plasma-esp.img'}",
