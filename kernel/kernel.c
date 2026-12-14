@@ -400,8 +400,9 @@ __asm__(
 "    push r8\n  push r9\n  push r10\n push r11\n push r12\n push r13\n push r14\n push r15\n"
 "    mov rbp, rsp\n"
 "    and rsp, -16\n"
-"    call lapic_timer_irq\n"
-"    mov rsp, rbp\n"
+"    mov rdi, rbp\n"
+"    call sched_tick\n"
+"    mov rsp, rax\n"
 "    pop r15\n pop r14\n pop r13\n pop r12\n pop r11\n pop r10\n pop r9\n pop r8\n"
 "    pop rdi\n pop rsi\n pop rbp\n pop rbx\n pop rdx\n pop rcx\n pop rax\n"
 "    iretq\n"
@@ -414,6 +415,14 @@ static UINT16 read_cs(void)
 
     __asm__ __volatile__("mov %%cs, %0" : "=r"(cs));
     return cs;
+}
+
+static UINT16 read_ss(void)
+{
+    UINT16 ss;
+
+    __asm__ __volatile__("mov %%ss, %0" : "=r"(ss));
+    return ss;
 }
 
 static void idt_set(int vector, void (*handler)(void))
@@ -692,6 +701,112 @@ static void *kmalloc_pages(UINT64 pages)
     return p;
 }
 
+/* ---------------- preemptive round-robin scheduler ---------------- */
+
+#define MAX_THREADS 4
+
+typedef struct {
+    UINT64 rsp;                 /* saved stack pointer while descheduled */
+    UINT64 stack_top;
+    volatile UINT64 counter;
+    int used;
+} THREAD;
+
+static THREAD threads[MAX_THREADS];
+static int nthreads;
+static int current;
+static volatile UINT64 switches;
+
+UINT64 sched_tick(UINT64 rsp);   /* entered from lapic_stub */
+
+static void worker_a(void);
+static void worker_b(void);
+static void worker_c(void);
+
+static void thread_create(THREAD *t, void (*entry)(void))
+{
+    const UINT64 stack_pages = 4;
+    UINT8 *stack = kmalloc_pages(stack_pages);
+    UINT64 top;
+    UINT64 *frame;
+
+    if (!stack) return;
+
+    top = ((UINT64)(UINTN)stack + stack_pages * 4096) & ~0xFULL;
+    frame = (UINT64 *)(UINTN)(top - (15 + 5) * 8);
+
+    /* The stub pops 15 general registers then iretq's. In long mode an
+     * interrupt frame is always 5 qwords - RIP, CS, RFLAGS, RSP, SS - even at
+     * the same privilege, and IRETQ pops all five. Get RSP/SS wrong and the
+     * thread starts with a stack pointer of 0. */
+    for (int i = 0; i < 15; i++) frame[i] = 0;
+    frame[15] = (UINT64)(UINTN)entry;      /* RIP */
+    frame[16] = (UINT64)read_cs();         /* CS */
+    frame[17] = 0x202;                     /* RFLAGS: IF set */
+    frame[18] = top;                       /* RSP */
+    frame[19] = (UINT64)read_ss();         /* SS */
+
+    t->rsp = (UINT64)(UINTN)frame;
+    t->stack_top = top;
+    t->used = 1;
+}
+
+UINT64 sched_tick(UINT64 rsp)
+{
+    int next;
+
+    if (nthreads <= 1) {
+        lapic_timer_irq();
+        return rsp;
+    }
+
+    threads[current].rsp = rsp;
+    lapic_timer_irq();                     /* bookkeeping: ticks, status line */
+
+    next = (current + 1) % nthreads;
+    current = next;
+    switches++;
+    return threads[next].rsp;
+}
+
+static void worker_a(void) { slog("[worker] a\n"); for (;;) threads[1].counter++; }
+static void worker_b(void) { slog("[worker] b\n"); for (;;) threads[2].counter++; }
+static void worker_c(void) { slog("[worker] c\n"); for (;;) threads[3].counter++; }
+
+static void render_threads(void)
+{
+    UINT32 save_x = cur_x, save_y = cur_y, save_c = text_color, save_s = text_scale;
+
+    for (int i = 1; i < nthreads; i++) {
+        UINT32 y = 640 + (UINT32)(i - 1) * 60;
+        UINT64 c = threads[i].counter;
+        UINT32 bar = (UINT32)((c / 4096) % 600);
+
+        fb_rect(MARGIN, y - 8, bi->fb_width - 2 * MARGIN, 50, fb_rgb(10, 10, 20));
+        text_color = fb_rgb(150, 200, 255);
+        cur_x = MARGIN;
+        cur_y = y;
+        text_scale = 2;
+        print("THREAD ");
+        print_dec(i);
+        print("  ");
+        print_dec_pad(c, 9);
+        fb_rect(MARGIN, y + 24, bar, 8, fb_rgb(120, 90, 220));
+    }
+
+    text_color = fb_rgb(150, 200, 255);
+    cur_x = MARGIN;
+    cur_y = 640 + (UINT32)(nthreads - 1) * 60;
+    text_scale = 2;
+    print("CONTEXT SWITCHES ");
+    print_dec_pad(switches, 7);
+
+    cur_x = save_x;
+    cur_y = save_y;
+    text_color = save_c;
+    text_scale = save_s;
+}
+
 /* ---------------- handlers ---------------- */
 
 void kfault(UINT64 vector)
@@ -932,8 +1047,40 @@ void kmain(BOOT_INFO *info)
     text_color = fb_rgb(235, 235, 245);
     text_scale = 3;
 
+    /* this code is thread 0; three workers never yield, so any progress they
+     * make is proof the timer preempted them */
+    threads[0].used = 1;
+    nthreads = 1;
+    thread_create(&threads[1], worker_a); if (threads[1].used) nthreads = 2;
+    thread_create(&threads[2], worker_b); if (threads[2].used) nthreads = 3;
+    thread_create(&threads[3], worker_c); if (threads[3].used) nthreads = 4;
+
+    slog("[kernel] scheduler: ");
+    slog_dec((UINT64)(nthreads - 1));
+    slog(" threads\n");
+
     __asm__ __volatile__("sti");
     slog("[kernel] interrupts enabled\n");
 
-    for (;;) __asm__ __volatile__("hlt");
+    {
+        UINT64 last_log = 0;
+
+        for (;;) {
+            __asm__ __volatile__("hlt");
+
+            if (ticks - last_log >= 100) {
+                last_log = ticks;
+                render_threads();
+                slog("[threads] ");
+                slog_dec(threads[1].counter);
+                slog(" ");
+                slog_dec(threads[2].counter);
+                slog(" ");
+                slog_dec(threads[3].counter);
+                slog(" sw=");
+                slog_dec(switches);
+                slog("\n");
+            }
+        }
+    }
 }

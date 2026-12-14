@@ -12,6 +12,7 @@ serial output and the framebuffer that the kernel actually took over:
 
 Exit code 0 means every check passed.
 """
+import re
 import pathlib
 import shutil
 import subprocess
@@ -107,6 +108,11 @@ def main():
 
     serial = SERIAL.read_text(errors="replace") if SERIAL.exists() else ""
 
+    progress = [tuple(int(x) for x in m) for m in
+                re.findall(r"\[threads\] (\d+) (\d+) (\d+) sw=(\d+)", serial)]
+    threads_progress = any(a > 0 and b > 0 and c > 0 for a, b, c, _ in progress)
+    switches_seen = any(sw > 0 for *_, sw in progress)
+
     checks = [
         ("kernel entry reached", "[kernel] entry reached" in serial),
         ("page tables + CR3 switched", "[kernel] cr3 switched" in serial),
@@ -116,6 +122,9 @@ def main():
         ("LAPIC timer interrupts firing", "[kernel] lapic timer running" in serial),
         ("bump allocator returned zeroed pages", "allocated 4 pages, zeroed=1" in serial),
         ("keyboard IRQ (via IOAPIC) delivered keystrokes", "[typed] hello kernel" in serial),
+        ("preemptive scheduler started 3 threads", "[kernel] scheduler: 3 threads" in serial),
+        ("all three threads made progress", threads_progress),
+        ("context switches observed", switches_seen),
         ("framebuffer is 1920x1080", size == (1920, 1080)),
     ]
 
