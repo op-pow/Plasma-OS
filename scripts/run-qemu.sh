@@ -5,6 +5,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# make sure the build + boot tools exist; missing ones are installed
+PLASMA_DEPS=$(dirname "$0")/deps.sh
+if [ ! -f "$PLASMA_DEPS" ]; then PLASMA_DEPS=scripts/deps.sh; fi
+# shellcheck source=scripts/deps.sh
+. "$PLASMA_DEPS"
+plasma_ensure make clang lld qemu ovmf mtools
+
 if [ -f /usr/share/OVMF/OVMF_CODE_4M.fd ]; then
     CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
     VARS_SRC=/usr/share/OVMF/OVMF_VARS_4M.fd

@@ -5,6 +5,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+. scripts/deps.sh
+plasma_ensure mtools
+
 IMG=${1:-build/plasma-esp.img}
 
 rm -rf build/esp

@@ -3,6 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+. scripts/deps.sh
+plasma_ensure mtools qemu-img
+
 if [ ! -f build/BOOTX64.EFI ]; then
     echo "build/BOOTX64.EFI missing - running make first" >&2
     make

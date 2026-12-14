@@ -10,6 +10,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+. scripts/deps.sh
+plasma_ensure mtools xorriso
+
 OUT=${1:-build/plasma-os.iso}
 
 for tool in xorriso mformat mmd mcopy; do

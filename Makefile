@@ -68,11 +68,6 @@ iso: $(EFI)
 gpt: $(EFI)
 	./scripts/mkgpt.sh
 
-# CD/DVD image (El Torito). Boots everywhere an optical drive exists, but the
-# medium is read-only, so writes inside the shell fail by design.
-iso: $(EFI)
-	./scripts/mkiso.sh
-
 # boot PlasmaOS in QEMU with a window; ARGS="-nographic" for serial only
 run: $(EFI)
 	./scripts/run-qemu.sh $(ARGS)
@@ -88,8 +83,10 @@ smoke: $(EFI)
 kernel-test: $(EFI)
 	python3 ./scripts/kernel-test.py
 
+deps:
+	./scripts/deps.sh make clang lld mtools xorriso qemu ovmf
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all test esp vbox iso smoke clean
-.PHONY: all test run esp gpt iso smoke kernel-test iso-test clean
+.PHONY: all test run esp gpt vbox iso smoke kernel-test iso-test deps clean
