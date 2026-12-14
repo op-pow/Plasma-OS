@@ -57,7 +57,8 @@ def main():
         "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
         "-drive", f"if=pflash,format=raw,file={VARS}",
         "-drive", f"format=raw,file={BUILD / 'plasma-esp.img'}",
-        "-net", "none", "-device", "VGA,edid=on,xres=1920,yres=1080", "-display", "none",
+        "-net", "none", "-device", "VGA,edid=on,xres=1920,yres=1080",
+        "-device", "virtio-tablet-pci", "-display", "none",
         "-serial", f"file:{SERIAL}",
         "-qmp", f"unix:{SOCK},server=on,wait=off",
     ]
@@ -98,6 +99,12 @@ def main():
                 {"type": "rel", "data": {"axis": "y", "value": 6}}]})
             time.sleep(0.05)
         time.sleep(1.0)
+
+        print("moving the cursor with absolute virtio-tablet events")
+        qmp.cmd("input-send-event", {"events": [
+            {"type": "abs", "data": {"axis": "x", "value": 8192}},
+            {"type": "abs", "data": {"axis": "y", "value": 4096}}]})
+        time.sleep(0.8)
 
         print("typing 60 newlines to force the console to scroll")
         type_text(qmp, "\n" * 60, delay=0.02)
@@ -204,6 +211,8 @@ def main():
         ("ps/2 mouse moved the cursor", "[mouse] moved after" in serial),
         ("framebuffer follows the monitor: 1920x1080", size == (1920, 1080)),
         ("intellimouse wheel detected (4-byte packets)", "intellimouse wheel, 4-byte packets" in serial),
+        ("virtio-tablet absolute pointer found", "[tablet] virtio-input absolute pointer" in serial),
+        ("tablet abs event moved the cursor", "[tablet] moved to" in serial),
         ("mouse wheel scrolled the console back", wheel_scrolled),
         ("wheel clamps at the live bottom (view 0)", wheel_bottom_ok),
         ("post-boot display change detected", "[gfx] display changed to 1280x800" in serial),

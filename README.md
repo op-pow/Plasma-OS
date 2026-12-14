@@ -358,6 +358,21 @@ Closed since the first kernel version:
   change scanned out the old 1920-wide frame through a 1280 stride (wrapped
   garbage). Kernel console command `mode WxH` writes the dispi directly and is
   what the test uses to change 1920x1080 -> 1280x800 -> 1920x1080 mid-run.
+- **Pointer integration in QEMU (virtio-tablet)** — the cursor no longer starts
+  in the middle of the screen: with `-device virtio-tablet-pci` (now in
+  `run-qemu.sh` / `run-qemu.ps1`) the host pointer position comes in as
+  absolute device coordinates, so the cursor sits exactly under the host
+  pointer. The kernel drives the modern virtio-pci transport itself: PCI
+  vendor-capability walk (common / notify / device config), feature word 1
+  bit 0 (`VIRTIO_F_VERSION_1`), queue 0 (eventq) prefilled with receive
+  descriptors, used ring polled from the main loop. `EV_ABS` ABS_X/ABS_Y are
+  mapped from the device's `0..0x7FFF` range straight to pixels (1:1 with the
+  host pointer, cursor sprite clipped at the screen edges); `EV_REL`
+  `REL_WHEEL` scrolls the console, and the PS/2 wheel copy is dropped while
+  the tablet owns the pointer so a notch never scrolls twice. The tablet's
+  64-bit BAR lands above 4 GiB on q35, so paging got a second PML4 entry
+  (`map_mmio`) instead of identity-mapping the world. No tablet (VirtualBox,
+  real hardware) → falls back to the PS/2 relative mouse.
 - **Console scrollback + mouse wheel** — kernel console text is no longer
   pixels only: a 400x200 ring of cells (character + colour) is re-rendered on
   demand. The wheel scrolls 1 line per notch (snappy, immediate present),

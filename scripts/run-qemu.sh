@@ -44,6 +44,7 @@ exec qemu-system-x86_64 \
     -drive if=pflash,format=raw,file="$VARS" \
     -drive format=raw,file="$PWD/build/plasma-esp.img" \
     -drive format=raw,file="$PWD/build/data.img",if=ide,index=1 \
+    -device virtio-tablet-pci \
     -net none \
     -vga std \
     "${DISPLAY_ARGS[@]}" "$@"

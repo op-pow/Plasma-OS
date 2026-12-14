@@ -324,24 +324,41 @@ static void print_hex(UINT64 v)
 /* ---------------- our own page tables ---------------- */
 
 static UINT64 pml4[512] __attribute__((aligned(4096)));
-static UINT64 pdpt[512] __attribute__((aligned(4096)));
+static UINT64 pdpt[512] __attribute__((aligned(4096)));      /* PML4[0]: 0..512 GiB */
+static UINT64 pdpt_hi[512] __attribute__((aligned(4096)));   /* PML4[1]: 512 GiB..1 TiB, PCI 64-bit MMIO */
 static UINT64 pd[MAX_PD][512] __attribute__((aligned(4096)));
 static int    pd_used;
 
 static void map_2m(UINT64 addr)
 {
+    UINT64 pml4i = (addr >> 39) & 511;
     UINT64 idx = (addr >> 30) & 511;
-    UINT64 *table;
+    UINT64 *pt, *table;
 
-    if (!(pdpt[idx] & 1)) {
+    if (pml4i == 0) pt = pdpt;
+    else if (pml4i == 1) pt = pdpt_hi;
+    else return;
+
+    if (!(pt[idx] & 1)) {
         if (pd_used >= MAX_PD) return;
         for (int i = 0; i < 512; i++) pd[pd_used][i] = 0;
-        pdpt[idx] = (UINT64)(UINTN)pd[pd_used] | 0x3;
+        pt[idx] = (UINT64)(UINTN)pd[pd_used] | 0x3;
         pd_used++;
     }
 
-    table = (UINT64 *)(UINTN)(pdpt[idx] & ~0xFFFULL);
+    table = (UINT64 *)(UINTN)(pt[idx] & ~0xFFFULL);
     table[(addr >> 21) & 511] = (addr & ~0x1FFFFFULL) | 0x83;
+}
+
+/* Map an MMIO range at its physical address so the kernel can poke it
+ * directly. PCI 64-bit BARs on q35 live above 512 GiB, which needs the
+ * second PML4 entry - the identity map only covers the first 4 GiB. */
+static void map_mmio(UINT64 addr, UINT64 size)
+{
+    UINT64 start = addr & ~0x1FFFFFULL;
+    UINT64 end = (addr + size + 0x1FFFFFULL) & ~0x1FFFFFULL;
+
+    for (UINT64 a = start; a < end; a += 0x200000ULL) map_2m(a);
 }
 
 static UINT64 paging_init(UINT64 limit)
@@ -349,6 +366,7 @@ static UINT64 paging_init(UINT64 limit)
     for (UINT64 a = 0; a < limit; a += 0x200000ULL) map_2m(a);
 
     pml4[0] = (UINT64)(UINTN)pdpt | 0x3;
+    pml4[1] = (UINT64)(UINTN)pdpt_hi | 0x3;
     __asm__ __volatile__("mov %0, %%cr3" : : "r"((UINT64)(UINTN)pml4) : "memory");
     return (UINT64)(UINTN)pml4;
 }
@@ -1290,6 +1308,11 @@ static void pci_write32(UINT8 dev, UINT8 fn, UINT8 off, UINT32 value)
 {
     outl(0xCF8, 0x80000000u | ((UINT32)dev << 11) | ((UINT32)fn << 8) | (off & 0xFC));
     outl(0xCFC, value);
+}
+
+static UINT8 pci_read8(UINT8 dev, UINT8 fn, UINT8 off)
+{
+    return (UINT8)(pci_read32(dev, fn, off) >> ((off & 3) * 8));
 }
 
 static int ahci_init(void)
@@ -2407,9 +2430,13 @@ static void cursor_restore(void)
 
     if (!cur_drawn) return;
     for (int r = 0; r < CUR_H; r++) {
-        for (int c = 0; c < CUR_W; c++) {
-            int px = cur_px + c, py = cur_py + r;
+        int py = cur_py + r;
 
+        if (py < 0 || py >= (int)bi->fb_height) continue;
+        for (int c = 0; c < CUR_W; c++) {
+            int px = cur_px + c;
+
+            if (px < 0 || px >= (int)bi->fb_width) continue;
             base[(UINT64)py * stride + px] = cursor_save[r][c];
         }
     }
@@ -2424,17 +2451,24 @@ static void cursor_draw(void)
 
     cursor_restore();
 
-    if (mx > (int)bi->fb_width - CUR_W) mx = (int)bi->fb_width - CUR_W;
-    if (my > (int)bi->fb_height - CUR_H) my = (int)bi->fb_height - CUR_H;
+    /* the tip can sit on the last pixel; the sprite is clipped at the edges
+     * so an absolute pointer matches the host pointer 1:1 across the screen */
+    if (mx > (int)bi->fb_width - 1) mx = (int)bi->fb_width - 1;
+    if (my > (int)bi->fb_height - 1) my = (int)bi->fb_height - 1;
     if (mx < 0) mx = 0;
     if (my < 0) my = 0;
 
     for (int r = 0; r < CUR_H; r++) {
+        int py = my + r;
+
+        if (py < 0 || py >= (int)bi->fb_height) continue;
         for (int c = 0; c < CUR_W; c++) {
             char ch = CURSOR[r][c];
-            int px = mx + c, py = my + r;
-            UINT32 *p = &base[(UINT64)py * stride + px];
+            int px = mx + c;
+            UINT32 *p;
 
+            if (px < 0 || px >= (int)bi->fb_width) continue;
+            p = &base[(UINT64)py * stride + px];
             cursor_save[r][c] = *p;
             if (ch == 'o') *p = 0x00000000;
             else if (ch == '#') *p = 0x00FFFFFF;
@@ -2450,6 +2484,7 @@ static void cursor_draw(void)
 static UINT8 mouse_byte[4];
 static int mouse_idx;
 static int mouse_packet_len = 3;
+static int vt_ready;                 /* virtio-tablet absolute pointer is live */
 
 static void mouse_wait_write(void)
 {
@@ -2569,11 +2604,13 @@ static void mouse_feed(UINT8 b)
         mouse_y -= dy;                               /* ps/2 y grows upwards */
         if (mouse_x < 0) mouse_x = 0;
         if (mouse_y < 0) mouse_y = 0;
-        if (mouse_x > (int)bi->fb_width - CUR_W) mouse_x = (int)bi->fb_width - CUR_W;
-        if (mouse_y > (int)bi->fb_height - CUR_H) mouse_y = (int)bi->fb_height - CUR_H;
+        if (mouse_x > (int)bi->fb_width - 1) mouse_x = (int)bi->fb_width - 1;
+        if (mouse_y > (int)bi->fb_height - 1) mouse_y = (int)bi->fb_height - 1;
         mouse_packets++;
         mouse_moved = 1;
-        if (wheel) console_scroll(wheel);            /* 1 wheel notch = 1 line */
+        /* with a virtio-tablet both devices see wheel buttons: the tablet
+         * reports REL_WHEEL, so the ps/2 copy is dropped to avoid 2x scroll */
+        if (wheel && !vt_ready) console_scroll(wheel);   /* 1 wheel notch = 1 line */
     }
 }
 
@@ -2587,6 +2624,266 @@ static void mouse_poll(void)
         if (!(st & 0x01) || !(st & 0x20)) break;
         mouse_feed(inb(0x60));
     }
+}
+
+/* ---- virtio-input tablet: absolute pointer (QEMU virtio-tablet-pci) ----
+ * With a tablet the host pointer position arrives in absolute device
+ * coordinates, so the cursor sits exactly under the host pointer instead of
+ * starting centred and moving relative. Only the modern virtio-pci transport
+ * is done here: walk the PCI vendor capabilities, set up one virtqueue (the
+ * eventq), prefill receive descriptors and poll the used ring. */
+static UINT32 vt_max_x = 0x7FFF, vt_max_y = 0x7FFF;
+static UINT32 vt_min_x, vt_min_y;
+static UINT32 vt_raw_x, vt_raw_y;
+static UINT16 vt_qsize, vt_last_used;
+static UINT64 vt_slots, vt_notify_addr;
+static volatile UINT16 *vt_avail;
+static volatile UINT16 *vt_used;
+static int vt_logged;
+
+typedef struct {
+    UINT64 addr;
+    UINT32 len;
+    UINT16 flags;
+    UINT16 next;
+} VT_DESC;
+
+static UINT32 vt_r32(UINT64 b, UINT32 o) { return *(volatile UINT32 *)(UINTN)(b + o); }
+static UINT16 vt_r16(UINT64 b, UINT32 o) { return *(volatile UINT16 *)(UINTN)(b + o); }
+static UINT8  vt_r8 (UINT64 b, UINT32 o) { return *(volatile UINT8  *)(UINTN)(b + o); }
+static void vt_w32(UINT64 b, UINT32 o, UINT32 v) { *(volatile UINT32 *)(UINTN)(b + o) = v; }
+static void vt_w16(UINT64 b, UINT32 o, UINT16 v) { *(volatile UINT16 *)(UINTN)(b + o) = v; }
+static void vt_w8 (UINT64 b, UINT32 o, UINT8  v) { *(volatile UINT8  *)(UINTN)(b + o) = v; }
+static void vt_w64(UINT64 b, UINT32 o, UINT64 v) { *(volatile UINT64 *)(UINTN)(b + o) = v; }
+
+static UINT64 vt_bar_base(UINT8 dev, UINT8 fn, UINT8 bar)
+{
+    UINT32 lo = pci_read32(dev, fn, (UINT8)(0x10 + bar * 4));
+    UINT64 base;
+
+    if (lo & 1) return 0;                        /* I/O BAR, not MMIO */
+    base = (UINT64)(lo & ~0xFu);
+    if ((lo & 0x6) == 0x4) {                     /* 64-bit BAR */
+        UINT32 hi = pci_read32(dev, fn, (UINT8)(0x10 + (bar + 1) * 4));
+
+        base |= (UINT64)hi << 32;
+    }
+    return base;
+}
+
+static void vt_notify(void)
+{
+    *(volatile UINT16 *)(UINTN)vt_notify_addr = 0;
+}
+
+static void virtio_input_event(UINT16 type, UINT16 code, UINT32 value)
+{
+    if (type == 3) {                             /* EV_ABS */
+        UINT32 xr, yr;
+        int nx, ny;
+
+        if (code == 0) vt_raw_x = value;         /* ABS_X */
+        else if (code == 1) vt_raw_y = value;    /* ABS_Y */
+        else return;
+
+        xr = vt_raw_x > vt_min_x ? vt_raw_x - vt_min_x : 0;
+        yr = vt_raw_y > vt_min_y ? vt_raw_y - vt_min_y : 0;
+        nx = (int)((UINT64)xr * (bi->fb_width - 1) / (vt_max_x ? vt_max_x : 1));
+        ny = (int)((UINT64)yr * (bi->fb_height - 1) / (vt_max_y ? vt_max_y : 1));
+        if (nx < 0) nx = 0;
+        if (ny < 0) ny = 0;
+        if (nx != mouse_x || ny != mouse_y) {
+            mouse_x = nx;
+            mouse_y = ny;
+            mouse_moved = 1;
+            if (!vt_logged) {
+                vt_logged = 1;
+                slog("[tablet] moved to ");
+                slog_dec((UINT64)mouse_x);
+                slog(",");
+                slog_dec((UINT64)mouse_y);
+                slog("\n");
+            }
+        }
+    } else if (type == 2) {                      /* EV_REL */
+        if (code == 8 && value) console_scroll((int)value);   /* REL_WHEEL */
+    }
+}
+
+static void virtio_input_poll(void)
+{
+    UINT16 uidx;
+
+    if (!vt_ready) return;
+    __asm__ __volatile__("" ::: "memory");
+    uidx = vt_used[1];                           /* used.idx */
+    while (vt_last_used != uidx) {
+        volatile UINT32 *elem = (volatile UINT32 *)(vt_used + 2)
+                                + (UINT32)(vt_last_used % vt_qsize) * 2;
+        UINT32 id = elem[0];
+        UINT64 slot;
+        volatile UINT16 *ev;
+        UINT16 type, code;
+        UINT32 value;
+
+        vt_last_used++;
+        if (id >= vt_qsize) continue;
+        slot = vt_slots + (UINT64)id * 8;
+        ev = (volatile UINT16 *)(UINTN)slot;
+        type = ev[0];
+        code = ev[1];
+        value = *(volatile UINT32 *)(UINTN)(slot + 4);
+        virtio_input_event(type, code, value);
+        /* hand the slot back to the device */
+        vt_avail[2 + (vt_avail[1] % vt_qsize)] = (UINT16)id;
+        __asm__ __volatile__("" ::: "memory");
+        vt_avail[1]++;
+    }
+    vt_notify();
+}
+
+static void virtio_input_init(void)
+{
+    UINT8 dev = 0xFF, fn = 0xFF;
+    UINT64 common = 0, notify = 0, devcfg = 0, base = 0;
+    UINT32 notify_mult = 0;
+    UINT8 cap;
+    UINT16 qsize;
+    VT_DESC *desc;
+    UINT16 *avail, *used;
+
+    for (int d = 0; d < 32 && dev == 0xFF; d++) {
+        for (int f = 0; f < 8; f++) {
+            UINT32 id = pci_read32((UINT8)d, (UINT8)f, 0x00);
+            UINT16 vendor, device;
+
+            if ((id & 0xFFFF) == 0xFFFF) { if (f == 0) break; continue; }
+            vendor = (UINT16)(id & 0xFFFF);
+            device = (UINT16)(id >> 16);
+            if (vendor == 0x1AF4 && (device == 0x1052 || device == 0x1012)) {
+                dev = (UINT8)d;
+                fn = (UINT8)f;
+                break;
+            }
+        }
+    }
+    if (dev == 0xFF) return;                     /* no tablet: ps/2 stays the pointer */
+
+    /* memory space + bus master so the device can write the used ring */
+    pci_write32(dev, fn, 0x04, pci_read32(dev, fn, 0x04) | 0x6);
+
+    cap = pci_read8(dev, fn, 0x34);
+    for (int guard = 0; guard < 48 && cap >= 0x40; guard++) {
+        UINT8 cid = pci_read8(dev, fn, cap);
+        UINT8 next = pci_read8(dev, fn, (UINT8)(cap + 1));
+
+        if (cid == 0x09) {                       /* virtio vendor capability */
+            UINT8 type = pci_read8(dev, fn, (UINT8)(cap + 3));
+            UINT8 baridx = pci_read8(dev, fn, (UINT8)(cap + 4));
+            UINT32 off = pci_read32(dev, fn, (UINT8)(cap + 8));
+
+            base = vt_bar_base(dev, fn, baridx);
+            if (base) {
+                UINT32 len = pci_read32(dev, fn, (UINT8)(cap + 12));
+
+                map_mmio(base, off + len);       /* 64-bit BARs sit above 4 GiB */
+                if (type == 1) common = base + off;
+                else if (type == 2) {
+                    notify = base + off;
+                    notify_mult = pci_read32(dev, fn, (UINT8)(cap + 16));
+                } else if (type == 4) devcfg = base + off;
+            }
+        }
+        cap = next;
+    }
+    if (!common || !notify || !devcfg) {
+        slog("[tablet] virtio-input without modern PCI caps, using the ps/2 mouse\n");
+        return;
+    }
+
+    /* ABS_X / ABS_Y range from the device config (VIRTIO_INPUT_CFG_ABS_INFO) */
+    vt_w16(devcfg, 0, (UINT16)(0x12 | (0 << 8)));
+    {
+        UINT32 mn = vt_r32(devcfg, 8), mx = vt_r32(devcfg, 12);
+
+        if (mx > mn) { vt_min_x = mn; vt_max_x = mx - mn; }
+    }
+    vt_w16(devcfg, 0, (UINT16)(0x12 | (1 << 8)));
+    {
+        UINT32 mn = vt_r32(devcfg, 8), mx = vt_r32(devcfg, 12);
+
+        if (mx > mn) { vt_min_y = mn; vt_max_y = mx - mn; }
+    }
+
+    /* modern virtio handshake, feature word 1 bit 0 = VIRTIO_F_VERSION_1 */
+    vt_w8(common, 20, 0);                        /* reset */
+    vt_w8(common, 20, 1 | 2);                    /* ACK | DRIVER */
+    vt_w32(common, 0, 1);
+    if (!(vt_r32(common, 4) & 1)) {
+        slog("[tablet] virtio-input lacks VERSION_1\n");
+        vt_w8(common, 20, 1 | 2 | 128);
+        return;
+    }
+    vt_w32(common, 8, 1);
+    vt_w32(common, 12, 1);
+    vt_w32(common, 8, 0);
+    vt_w32(common, 12, 0);
+    vt_w8(common, 20, 1 | 2 | 8);                /* FEATURES_OK */
+    if (!(vt_r8(common, 20) & 8)) {
+        slog("[tablet] virtio-input refused features\n");
+        vt_w8(common, 20, 1 | 2 | 128);
+        return;
+    }
+
+    vt_w16(common, 22, 0);                       /* queue 0 = eventq */
+    qsize = vt_r16(common, 24);
+    if (qsize < 2 || qsize > 256) {
+        slog("[tablet] virtio-input odd queue size\n");
+        return;
+    }
+    vt_qsize = qsize;
+    vt_w16(common, 24, qsize);
+    desc = (VT_DESC *)kmalloc_pages((qsize * 16 + 4095) / 4096);
+    avail = (UINT16 *)kmalloc_pages(1);
+    used = (UINT16 *)kmalloc_pages(1);
+    vt_slots = (UINT64)(UINTN)kmalloc_pages((qsize * 8 + 4095) / 4096);
+    if (!desc || !avail || !used || !vt_slots) {
+        slog("[tablet] no memory for the virtqueue\n");
+        return;
+    }
+
+    for (UINT16 i = 0; i < qsize; i++) {
+        desc[i].addr = vt_slots + (UINT64)i * 8;
+        desc[i].len = 8;
+        desc[i].flags = 2;                       /* VIRTQ_DESC_F_WRITE */
+        desc[i].next = 0;
+        avail[2 + i] = i;
+    }
+    avail[0] = 0;
+    avail[1] = qsize;
+    used[0] = 0;
+    used[1] = 0;
+    vt_avail = avail;
+    vt_used = used;
+    vt_last_used = 0;
+
+    vt_w64(common, 32, (UINT64)(UINTN)desc);
+    vt_w64(common, 40, (UINT64)(UINTN)avail);
+    vt_w64(common, 48, (UINT64)(UINTN)used);
+    vt_w16(common, 28, 1);                       /* queue_enable */
+    vt_notify_addr = notify + (UINT64)vt_r16(common, 30) * (UINT64)notify_mult;
+
+    vt_w8(common, 20, 1 | 2 | 8 | 4);            /* DRIVER_OK */
+    vt_notify();
+    vt_ready = 1;
+
+    slog("[tablet] virtio-input absolute pointer, abs ");
+    slog_dec((UINT64)vt_max_x);
+    slog("x");
+    slog_dec((UINT64)vt_max_y);
+    slog(", queue ");
+    slog_dec((UINT64)qsize);
+    slog("\n");
 }
 
 /* ---- gtest: flash 1000 distinct colours through the real scanout ---- */
@@ -2780,6 +3077,7 @@ static UINT64 proc_cr3(UINT64 phys_frame)
 
     for (int i = 0; i < 512; i++) pdptn[i] = pdpt[i];      /* share kernel identity map */
     pml4n[0] = (UINT64)(UINTN)pdptn | 0x7;
+    pml4n[1] = pml4[1];                                    /* high MMIO (virtio BARs) */
 
     pdptn[pdx] = (UINT64)(UINTN)pdn | 0x7;
     pdn[pddx] = (UINT64)(UINTN)ptn | 0x7;                  /* PS=0: a real 4 KiB page table */
@@ -3065,8 +3363,8 @@ static void gfx_check_display(void)
         gfx_bb = bb;
         bi->fb_base = (UINT64)(UINTN)bb;
     }
-    if (mouse_x > (int)bi->fb_width - CUR_W) mouse_x = (int)bi->fb_width - CUR_W;
-    if (mouse_y > (int)bi->fb_height - CUR_H) mouse_y = (int)bi->fb_height - CUR_H;
+    if (mouse_x > (int)bi->fb_width - 1) mouse_x = (int)bi->fb_width - 1;
+    if (mouse_y > (int)bi->fb_height - 1) mouse_y = (int)bi->fb_height - 1;
     slog("[gfx] display changed to ");
     slog_dec(w);
     slog("x");
@@ -3360,6 +3658,7 @@ void kmain(BOOT_INFO *info)
     slog(" threads\n");
 
     mouse_init();
+    virtio_input_init();
 
     __asm__ __volatile__("sti");
     slog("[kernel] interrupts enabled\n");
@@ -3371,6 +3670,7 @@ void kmain(BOOT_INFO *info)
             __asm__ __volatile__("hlt");
 
             mouse_poll();
+            virtio_input_poll();
             if (mode_requested) {
                 mode_requested = 0;
                 vbe_set_mode((UINT32)mode_w, (UINT32)mode_h);
