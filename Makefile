@@ -43,11 +43,11 @@ $(BUILD)/%.obj: src/%.c $(wildcard include/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(EFI): $(OBJS) $(KERNEL_BLOB)
+$(EFI): $(OBJS) $(KERNEL_BLOB) | deps
 	$(LD) $(LDFLAGS) $(OBJS)
 	@ls -l $(EFI)
 
-$(HOSTBIN): $(HOST_SRCS) $(wildcard include/*.h)
+$(HOSTBIN): $(HOST_SRCS) $(wildcard include/*.h) | deps
 	@mkdir -p $(BUILD)
 	$(HOSTCC) $(HOSTFLAGS) $(HOST_SRCS) -o $@
 
@@ -83,8 +83,13 @@ smoke: $(EFI)
 kernel-test: $(EFI)
 	python3 ./scripts/kernel-test.py
 
+# check the toolchain first: missing clang/lld/cc/make are installed
+# automatically through scripts/deps.sh (pacman, apt, dnf, zypper, apk,
+# xbps). Order-only on $(EFI) so it runs every time but never forces a
+# rebuild. Images and launchers pull in their own tools (mtools, xorriso,
+# qemu, qemu-img) the same way.
 deps:
-	./scripts/deps.sh make clang lld mtools xorriso qemu ovmf
+	@./scripts/deps.sh make clang lld cc
 
 clean:
 	rm -rf $(BUILD)
