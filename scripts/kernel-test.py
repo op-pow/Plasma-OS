@@ -23,7 +23,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 from smoke import QMP, type_text  # noqa: E402
-from PIL import Image  # noqa: E402
+from PIL import Image, ImageChops  # noqa: E402
 
 BUILD = ROOT / "build"
 ESP = BUILD / "esp"
@@ -87,7 +87,30 @@ def main():
         type_text(qmp, "clear\n", delay=0.1)
         time.sleep(1.2)
         type_text(qmp, "plasma\n", delay=0.1)
-        time.sleep(8.0)
+
+        print("watching the 4 s spinning-CD boot splash")
+        splash_deadline = time.time() + 25
+        while time.time() < splash_deadline:
+            if SERIAL.exists() and "[boot] splash:" in SERIAL.read_text(errors="replace"):
+                break
+            time.sleep(0.05)
+        time.sleep(0.4)
+        splash1 = BUILD / "kernel-splash1.ppm"
+        splash2 = BUILD / "kernel-splash2.ppm"
+        qmp.screendump(splash1)
+        Image.open(splash1).save(BUILD / "kernel-splash1.png")
+        time.sleep(0.7)
+        qmp.screendump(splash2)
+        Image.open(splash2).save(BUILD / "kernel-splash2.png")
+
+        # splash takes 4 s; wait for the kernel's ready marker instead of a
+        # fixed sleep so the kernel typing below always lands after bring-up
+        ready_deadline = time.time() + 30
+        while time.time() < ready_deadline:
+            if SERIAL.exists() and "[kernel] interrupts enabled" in SERIAL.read_text(errors="replace"):
+                break
+            time.sleep(0.1)
+        time.sleep(1.2)
 
         print("typing into the kernel (PS/2 IRQ1)")
         type_text(qmp, "hello kernel\n", delay=0.12)
@@ -222,6 +245,27 @@ def main():
     vfs_readme = vfs_matches("README.MD", "/README.MD")
     vfs_nested = vfs_matches("EFI/BOOT/BOOTX64.EFI", "/EFI/BOOT/BOOTX64.EFI")
 
+    m_splash = re.search(r"\[boot\] splash done (\d+) frames", serial)
+    splash_ran = ("[boot] splash: spinning CD, 4s" in serial and bool(m_splash)
+                  and int(m_splash.group(1)) >= 30)
+
+    def splash_spin():
+        if not splash1.exists() or not splash2.exists():
+            return False
+        a = Image.open(splash1).convert("RGB")
+        b = Image.open(splash2).convert("RGB")
+        w, h = a.size
+        cx, cy = w // 2, h // 2
+        R = min(w, h) // 5
+        box = (cx - R, cy - R, cx + R, cy + R)
+        ca, cb = a.crop(box), b.crop(box)
+        total = ca.size[0] * ca.size[1]
+        bright = sum(1 for px in ca.get_flattened_data()
+                     if px[0] > 130 and px[1] > 130 and px[2] > 130)
+        diff = ImageChops.difference(ca, cb)
+        changed = sum(1 for px in diff.get_flattened_data() if px != (0, 0, 0))
+        return bright > total * 0.30 and changed > total * 0.01
+
     checks = [
         ("kernel entry reached", "[kernel] entry reached" in serial),
         ("page tables + CR3 switched", "[kernel] cr3 switched" in serial),
@@ -249,6 +293,8 @@ def main():
         ("monitor mode read from the firmware: 1920x1080", "[kernel] entry reached, monitor mode 1920x1080" in serial),
         ("own modeset: 1920x1080x32 through bochs dispi", "[gfx] own modeset 1920x1080x32" in serial),
         ("backbuffer for the compositor", "[gfx] backbuffer" in serial),
+        ("4 s spinning-CD boot splash ran", splash_ran),
+        ("splash frames show a silver disc that rotates", splash_spin()),
         ("ps/2 mouse moved the cursor", "[mouse] moved after" in serial),
         ("framebuffer follows the monitor: 1920x1080", size == (1920, 1080)),
         ("intellimouse wheel detected (4-byte packets)", "intellimouse wheel, 4-byte packets" in serial),

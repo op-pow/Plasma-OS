@@ -394,6 +394,15 @@ Closed since the first kernel version:
   window) and the uptime ran fast. 50 PIT reloads = 0.5 s, polled with no
   interrupts involved; the measured 100 Hz drives the kernel tick counter (and
   the RTC fallback in the taskbar clock).
+- **4 second boot animation** — right after the kernel takes the display and
+  allocates the backbuffer, a CD spins on screen for 4.000 s (timed off PIT
+  channel 0's counter at 1.193182 MHz, ~250 frames) before the desktop comes
+  up: silver radial base with faint track rings, a rotating iridescent sheen
+  band, a real centre hole showing the wallpaper, and `PlasmaOS` drawn in the
+  kernel font on the label, rotated around the hub so it travels with the disc.
+  The label is inverse-mapped per pixel with a 512-step Q14 sin/cos table, and
+  only the disc's square is copied to scanout each frame. Logs
+  `[boot] splash: spinning CD, 4s` and `[boot] splash done <frames> frames`.
 - **Desktop** — gradient wallpaper, one terminal window (title bar, accent
   line, body), and a 56 px taskbar with `PLASMA OS` and a live `HH:MM:SS` clock
   from the CMOS RTC. No debug HUD on screen: tick/heap/thread/context-switch
