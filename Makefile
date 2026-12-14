@@ -24,13 +24,26 @@ HOSTFLAGS = -std=c11 -O1 -g -Wall -Wextra -DPLASMA_HOST -Iinclude
 HOST_SRCS = tests/host_test.c src/lib.c src/format.c src/tokenize.c src/path.c src/vfs.c src/eightball.c
 HOSTBIN   = $(BUILD)/host_test
 
+# freestanding kernel, embedded into the EFI application as a C array
+KERNEL_BLOB = $(BUILD)/kernel_blob.c
+
 all: $(EFI)
+
+$(KERNEL_BLOB): kernel/kernel.c kernel/link.ld scripts/mkkernel.sh scripts/embed.py $(wildcard include/*.h)
+	@mkdir -p $(BUILD)
+	./scripts/mkkernel.sh
+
+$(BUILD)/kernel_blob.obj: $(KERNEL_BLOB)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+OBJS += $(BUILD)/kernel_blob.obj
 
 $(BUILD)/%.obj: src/%.c $(wildcard include/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(EFI): $(OBJS)
+$(EFI): $(OBJS) $(KERNEL_BLOB)
 	$(LD) $(LDFLAGS) $(OBJS)
 	@ls -l $(EFI)
 
@@ -57,7 +70,11 @@ iso: $(EFI)
 smoke: $(EFI)
 	./scripts/smoke.sh
 
+# boot the kernel: firmware -> loader -> ExitBootServices -> ring 0
+kernel-test: $(EFI)
+	python3 ./scripts/kernel-test.py
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all test esp gpt iso smoke clean
+.PHONY: all test esp gpt iso smoke kernel-test clean

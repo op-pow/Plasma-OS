@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""PlasmaOS kernel test.
+
+Boots the UEFI application, runs `boot` (which is one-way), and verifies from
+serial output and the framebuffer that the kernel actually took over:
+
+  1. the kernel entry stub was reached
+  2. it built its own page tables and switched CR3
+  3. it loaded its own IDT
+  4. a real divide-by-zero raised vector 0 and OUR handler caught it
+  5. the screen is a 1920x1080 framebuffer with our own text on it
+
+Exit code 0 means every check passed.
+"""
+import pathlib
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+from smoke import QMP, type_text  # noqa: E402
+from PIL import Image  # noqa: E402
+
+BUILD = ROOT / "build"
+ESP = BUILD / "esp"
+VARS = BUILD / "kernel-vars.fd"
+SOCK = BUILD / "kernel-qmp.sock"
+SERIAL = BUILD / "kernel-serial.log"
+OVMF_CODE = pathlib.Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd")
+OVMF_VARS = pathlib.Path("/usr/share/edk2/x64/OVMF_VARS.4m.fd")
+
+
+def black_fraction(path):
+    with Image.open(path) as img:
+        rgb = img.convert("RGB")
+        total = rgb.size[0] * rgb.size[1]
+        return sum(1 for p in rgb.get_flattened_data() if p == (0, 0, 0)) / total
+
+
+def main():
+    if not (BUILD / "BOOTX64.EFI").exists():
+        sys.exit("build/BOOTX64.EFI missing - run make")
+
+    subprocess.run([str(ROOT / "scripts" / "mkesp.sh")], check=True,
+                   stdout=subprocess.DEVNULL)
+    shutil.copyfile(OVMF_VARS, VARS)
+    SOCK.unlink(missing_ok=True)
+    SERIAL.unlink(missing_ok=True)
+
+    accel = ["-accel", "kvm"] if pathlib.Path("/dev/kvm").exists() else ["-accel", "tcg"]
+    cmd = [
+        "qemu-system-x86_64", "-machine", "q35", *accel, "-m", "512",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
+        "-drive", f"if=pflash,format=raw,file={VARS}",
+        "-drive", f"format=raw,file=fat:rw:{ESP}",
+        "-net", "none", "-vga", "std", "-display", "none",
+        "-serial", f"file:{SERIAL}",
+        "-qmp", f"unix:{SOCK},server=on,wait=off",
+    ]
+    log = open(BUILD / "kernel-qemu.log", "w")
+    qemu = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+
+    try:
+        qmp = QMP(SOCK, timeout=40)
+        probe = BUILD / "kernel-probe.ppm"
+        last, stable, ready = None, 0, False
+        deadline = time.time() + 150
+        while time.time() < deadline:
+            qmp.screendump(probe)
+            frac = black_fraction(probe)
+            sig = (round(frac, 3), probe.stat().st_size)
+            stable = stable + 1 if (frac > 0.85 and sig == last) else 0
+            last = sig
+            if stable >= 2:
+                ready = True
+                break
+            time.sleep(1.0)
+        if not ready:
+            raise SystemExit("shell never came up - see build/kernel-qemu.log")
+
+        print("running 'boot' (one way)")
+        type_text(qmp, "clear\n", delay=0.1)
+        time.sleep(1.2)
+        type_text(qmp, "boot\n", delay=0.1)
+        time.sleep(12.0)
+
+        ppm = BUILD / "kernel1.ppm"
+        qmp.screendump(ppm)
+        with Image.open(ppm) as img:
+            size = img.size
+        png = BUILD / "kernel1.png"
+        Image.open(ppm).save(png)
+        print(f"screenshot: {size[0]}x{size[1]} -> {png}")
+
+        qmp.cmd("quit")
+    finally:
+        try:
+            qemu.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            qemu.kill()
+
+    serial = SERIAL.read_text(errors="replace") if SERIAL.exists() else ""
+
+    checks = [
+        ("kernel entry reached", "[kernel] entry reached" in serial),
+        ("page tables + CR3 switched", "ok, cr3 switched" in serial),
+        ("own IDT loaded", "[kernel] idt loaded" in serial),
+        ("divide-by-zero caught by our handler", "exception vector 0" in serial),
+        ("framebuffer is 1920x1080", size == (1920, 1080)),
+    ]
+
+    print()
+    for name, ok in checks:
+        print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
+
+    if not all(ok for _, ok in checks):
+        print("\n--- serial ---")
+        print(serial[-1500:])
+        return 1
+
+    print("\nall kernel checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -74,6 +74,7 @@ also drop `BOOTX64.EFI` into `EFI/BOOT/` and pick it from the firmware boot menu
 | volumes | `df` `mount [fsN] [path]` `umount <path>` `lsvol` |
 | games | `8ball [question]` |
 | graphics | `gop [list\|WxH\|desktop\|text]` |
+| kernel | `boot` (one-way: leaves UEFI and runs our kernel) |
 | system | `help [command]` `echo` `uname` `whoami` `date` `uptime` `free` `memmap [low]` `sync` `history` `clear` `reboot` `exit` |
 
 Paths are Unix style: `/` is the root, `\` is accepted as a separator, `~` also
@@ -187,6 +188,65 @@ the framebuffer is typically write-combining, so expect a few hundred MB/s), no
 vsync (tearing is possible until double buffering lands), and the framebuffer
 lives in firmware-owned memory you must not remap carelessly.
 
+## Kernel
+
+`boot` is the one-way door. The application stops being an application and
+becomes a bootloader: it reserves pages, copies a position-independent kernel
+there, fills a `BOOT_INFO` (framebuffer, memory map, RSDP, stack), calls
+`ExitBootServices`, and jumps. After that call no firmware service exists — the
+firmware's console, FAT driver and USB stack are gone.
+
+```
+plasma\# boot
+
+taking the machine over:
+  kernel      8176 bytes (290816 with .bss)
+  loaded at   0x1dc82000
+  stack       64 KiB at 0x1e4d2000
+  framebuffer 1920x1080 at 0x80000000
+  rsdp        0x1fe6b014
+```
+
+What the kernel does on its own:
+
+```
+PLASMA KERNEL
+RING 0 - NO FIRMWARE SERVICES
+PAGING   own tables, 4 GiB identity mapped, CR3 = 0x1dc86000
+IDT      256 vectors loaded, CPL = 0, CS = 0x0038
+FRAMEBUFFER 1920X1080 AT 0x80000000
+MEMORY MAP 4992 BYTES, 48 PER DESCRIPTOR
+RSDP 0x1fe6b014
+EXECUTING DIV BY ZERO
+EXCEPTION CAUGHT IN RING 0, VECTOR 0
+THE IDT IS OURS - HALTING
+```
+
+- its own stack, taken from the boot info
+- its own page tables: 2 MiB pages, identity mapping, CR3 switched at runtime
+- its own IDT: 256 gates, and a real `div` by zero is caught by vector 0
+- its own 5x7 bitmap font drawn straight into the framebuffer (no console)
+- serial (COM1) as the only debug channel, since `printf` needs firmware
+
+`make kernel-test` verifies all of it from the outside: it boots, runs `boot`,
+then asserts on the serial log and the framebuffer size — 5 passes or it exits
+non-zero.
+
+Two things that bit this build, both now enforced:
+
+- the kernel is **position independent** (`-fpie`, base 0). `mkkernel.sh` fails
+  the build if the ELF still has `R_X86_64_*` relocations, because an absolute
+  image loaded at the wrong address faults on its first string.
+- `1 / zero` written in C is folded away at `-O2`, so the IDT test issues `div`
+  in inline assembly instead. Otherwise the "prove the IDT works" line is a lie.
+
+What is still missing before this can be called an OS: no interrupt
+controllers (APIC/PIC) and no timer, so no preemption; no keyboard driver, so
+the machine is dead after the fault and the power button is the only exit; no
+allocator built from the memory map; no SMP; no disk driver. The next slice is
+APIC + timer + keyboard, then a heap, then the window manager from the graphics
+work above runs in ring 0.
+
 ## Magic 8 ball
 
 ```
@@ -232,6 +292,11 @@ src/cmds/fs_cmds.c    file system + mount/umount/lsvol commands
 src/cmds/text_cmds.c  head, tail, wc, grep, hexdump
 src/gfx.c             GOP framebuffer: modes, primitives, the desktop
 src/cmds/gfx_cmds.c   the `gop` command
+src/loader.c          the one-way door: BOOT_INFO + ExitBootServices
+kernel/kernel.c       ring 0: own stack, page tables, IDT, font, serial
+kernel/link.ld        position-independent layout at base 0
+scripts/mkkernel.sh   builds the kernel blob embedded in the EFI binary
+scripts/kernel-test.py verifies the takeover from outside
 src/cmds/sys_cmds.c   system commands
 src/cmds/eightball_cmd.c  the interactive 8ball game (entropy, prompts, art)
 src/eightball.c       answer table + xorshift64 picker (host-tested)
