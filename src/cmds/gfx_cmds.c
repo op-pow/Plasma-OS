@@ -98,3 +98,52 @@ int cmd_gop(UINTN argc, CHAR16 **argv)
     gfx_list_modes();
     return 0;
 }
+
+/* `gtest`: flash the whole screen through 1000 distinct colours.
+ *
+ * The colours are unique by construction: i * an odd constant is a bijection
+ * on the low 24 bits, so i = 0..999 cannot collide. Every frame is read back
+ * from scanout memory before the next one goes up. */
+int cmd_gtest(UINTN argc, CHAR16 **argv)
+{
+    static UINT32 seen[1000];
+    UINT32 w, h, unique = 0, readback = 0;
+
+    (void)argc;
+    (void)argv;
+
+    if (!gfx_init()) {
+        con_set_color(EFI_LIGHTRED, EFI_BLACK);
+        kprintf("no Graphics Output Protocol on this machine\n");
+        con_reset_color();
+        return 1;
+    }
+    if (!gfx_set_mode(1920, 1080)) {
+        con_set_color(EFI_LIGHTRED, EFI_BLACK);
+        kprintf("could not set a 1920x1080 (or larger) mode\n");
+        con_reset_color();
+        return 1;
+    }
+
+    w = gfx.width;
+    h = gfx.height;
+
+    for (UINT32 i = 0; i < 1000; i++) {
+        UINT32 v = (i * 0x9E3779B1u) & 0xFFFFFFu;
+        UINT32 color = gfx_rgb((UINT8)(v >> 16), (UINT8)(v >> 8), (UINT8)v);
+        int dup = 0;
+
+        for (UINT32 j = 0; j < unique; j++) if (seen[j] == color) { dup = 1; break; }
+        if (!dup) seen[unique++] = color;
+
+        gfx_clear(color);
+        if (gfx.base[(UINTN)(h / 2) * gfx.stride + w / 2] == color) readback++;
+
+        g.bs->Stall(6000);              /* ~6 ms per colour, ~6 s in total */
+    }
+
+    gfx_restore_mode();
+    kprintf("gtest: flashed 1000 colours, %llu unique, scanout read back %llu/1000\n",
+            (UINT64)unique, (UINT64)readback);
+    return 0;
+}

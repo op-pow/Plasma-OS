@@ -196,6 +196,7 @@ void   gfx_text(UINT32 col, UINT32 row, const char *text, UINTN fg, UINTN bg);
 void   gfx_bench(void);
 int    gfx_desktop(void);
 int cmd_gop(UINTN argc, CHAR16 **argv);
+int cmd_gtest(UINTN argc, CHAR16 **argv);
 int cmd_boot(UINTN argc, CHAR16 **argv);
 int cmd_df(UINTN argc, CHAR16 **argv);
 int cmd_mount(UINTN argc, CHAR16 **argv);
