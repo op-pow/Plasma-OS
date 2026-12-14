@@ -3378,13 +3378,8 @@ void syscall_handler(UINT64 *f)
     } else if (nr == 2) {
         slog("[user] sys_exit\n");
         user_exited = 1;
-        {
-            UINT32 save_c = text_color;
-
-            text_color = fb_rgb(255, 190, 120);
-            console_print("\nUSER TASK EXITED FROM RING 3\n");
-            text_color = save_c;
-        }
+        /* the demo ring 3 tasks just exit; keep that off the desktop terminal
+         * (the serial log still records it) */
         /* park this thread; interrupts stay enabled so the scheduler keeps
          * rotating and the rest of the system survives a well behaved exit */
         __asm__ __volatile__("sti");
@@ -4077,13 +4072,9 @@ static void shell_poll(void)
     fb_dirty = 1;
 }
 
-void keyboard_irq(void)
+static void kbd_key(UINT8 sc)
 {
-    UINT8 sc = inb(0x60);
     char c;
-
-    irq1_count++;
-    lapic_write(0xB0, 0);                   /* EOI goes to the LAPIC now, not the PIC */
 
     if (sc == 0xE0) { gui_prefix = 1; return; }
     if (gui_prefix) {
@@ -4171,6 +4162,25 @@ void keyboard_irq(void)
     if (typed_len < (int)sizeof typed - 1) {
         typed[typed_len++] = c;
         console_putc(c);
+    }
+}
+
+/* Drain every scancode the controller has queued before returning. The
+ * controller holds IRQ1 high while its output buffer is non-empty; with an
+ * edge-triggered IOAPIC entry a second byte that arrived before we finished
+ * the first read would never raise a fresh edge, so a fast typist could lose
+ * keys. Leave aux (mouse) bytes alone: mouse_poll owns those. */
+void keyboard_irq(void)
+{
+    irq1_count++;
+    lapic_write(0xB0, 0);                   /* EOI goes to the LAPIC now, not the PIC */
+
+    for (int guard = 0; guard < 32; guard++) {
+        UINT8 st = inb(0x64);
+
+        if (!(st & 1)) break;               /* output buffer empty */
+        if (st & 0x20) break;               /* mouse byte, leave it for mouse_poll */
+        kbd_key(inb(0x60));
     }
 }
 

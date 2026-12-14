@@ -428,6 +428,10 @@ Closed since the first kernel version:
   `;1` stripped on ISO, directory paths resolved component by component), and
   `cat` streams through the console scrollback. Shift now produces uppercase
   letters and symbols properly (previously shifted letters came out empty).
+  The keyboard IRQ drains every scancode queued in the i8042 output buffer
+  (leaving mouse bytes for the poller) so fast typing does not drop keys,
+  and the ring 3 demo tasks (`USER TASK EXITED...`) log only to serial - they
+  no longer interleave with the prompt on screen.
 - **gtest** — type `gtest` in the kernel console and it floods the whole screen
   with 1000 distinct colours, one per frame, then puts the desktop back. The
   colours are unique by construction (i * an odd constant, masked to 24 bits is
