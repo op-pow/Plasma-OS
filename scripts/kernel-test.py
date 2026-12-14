@@ -111,6 +111,40 @@ def main():
         Image.open(ppm).save(png)
         print(f"screenshot: {size[0]}x{size[1]} -> {png}")
 
+        print("scrolling the console back with the wheel")
+        before = SERIAL.read_text(errors="replace")
+        for _ in range(4):
+            qmp.cmd("input-send-event", {"events": [
+                {"type": "btn", "data": {"down": True, "button": "wheel-up"}},
+                {"type": "btn", "data": {"down": False, "button": "wheel-up"}}]})
+            time.sleep(0.05)
+        time.sleep(0.8)
+        wheel_up = SERIAL.read_text(errors="replace")
+        wheel_scrolled = ("[console] wheel -> view" in wheel_up) and (wheel_up != before)
+        for _ in range(40):
+            qmp.cmd("input-send-event", {"events": [
+                {"type": "btn", "data": {"down": True, "button": "wheel-down"}},
+                {"type": "btn", "data": {"down": False, "button": "wheel-down"}}]})
+            time.sleep(0.02)
+        time.sleep(0.8)
+        wheel_bottom_ok = "[console] wheel -> view 0/" in SERIAL.read_text(errors="replace")
+
+        print("changing the display mode after boot")
+        type_text(qmp, "mode 1280x800\n", delay=0.06)
+        time.sleep(2.0)
+        mode_ppm = BUILD / "kernel-mode.ppm"
+        qmp.screendump(mode_ppm)
+        with Image.open(mode_ppm) as img:
+            mode_size = img.size
+        Image.open(mode_ppm).save(BUILD / "kernel-mode.png")
+        print(f"post-boot mode screenshot: {mode_size[0]}x{mode_size[1]}")
+        type_text(qmp, "mode 1920x1080\n", delay=0.06)
+        time.sleep(2.0)
+        back_ppm = BUILD / "kernel-back.ppm"
+        qmp.screendump(back_ppm)
+        with Image.open(back_ppm) as img:
+            back_size = img.size
+
         qmp.cmd("quit")
     finally:
         try:
@@ -169,6 +203,13 @@ def main():
         ("backbuffer for the compositor", "[gfx] backbuffer" in serial),
         ("ps/2 mouse moved the cursor", "[mouse] moved after" in serial),
         ("framebuffer follows the monitor: 1920x1080", size == (1920, 1080)),
+        ("intellimouse wheel detected (4-byte packets)", "intellimouse wheel, 4-byte packets" in serial),
+        ("mouse wheel scrolled the console back", wheel_scrolled),
+        ("wheel clamps at the live bottom (view 0)", wheel_bottom_ok),
+        ("post-boot display change detected", "[gfx] display changed to 1280x800" in serial),
+        ("kernel re-laid out for 1280x800", mode_size == (1280, 800)),
+        ("display change back to 1920x1080 detected", "[gfx] display changed to 1920x1080" in serial),
+        ("backbuffer re-laid out for 1920x1080", back_size == (1920, 1080)),
     ]
 
     print()

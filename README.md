@@ -349,6 +349,24 @@ Closed since the first kernel version:
   cannot hold a frame. Layout is relative: the window, console band, thread bars
   and panel recompute from the real width/height. Verified at 1280x800 (QEMU
   default EDID) and 1600x900 (`VGA,edid=on,xres=1600,yres=900`).
+- **Display changes after boot are picked up too** — the main loop watches the
+  dispi `xres/yres/bpp` registers; when they differ from what the kernel set,
+  it takes a fresh backbuffer for the new size, re-lays out the masthead,
+  status box, terminal, console band, thread bars, panel and cursor, and
+  repaints. Writing the mode also writes `VIRT_WIDTH` (index 6) — QEMU keeps
+  the previous virtual width once VBE was enabled, and without that a live
+  change scanned out the old 1920-wide frame through a 1280 stride (wrapped
+  garbage). Kernel console command `mode WxH` writes the dispi directly and is
+  what the test uses to change 1920x1080 -> 1280x800 -> 1920x1080 mid-run.
+- **Console scrollback + mouse wheel** — kernel console text is no longer
+  pixels only: a 400x200 ring of cells (character + colour) is re-rendered on
+  demand. The wheel scrolls 1 line per notch (snappy, immediate present),
+  clamped both ways: wheel up stops at the oldest line, wheel down stops with
+  the newest line on the bottom row of the console band. While at the live
+  bottom new output auto-scrolls the view down; scrolled up, the view stays on
+  the same text. The PS/2 mouse is negotiated as IntelliMouse (sample rate
+  200/100/80, device id 3/4, 4-byte packets) and the wheel nibble is a signed
+  4-bit delta (ps/2 sends -1 for wheel up; negated like Linux does).
 - **A clock that keeps time** — the LAPIC timer is calibrated against the PIT's
   *counter* (1.193182 MHz, divisor 11931 reloads every 10 ms), not its
   interrupts: counting IRQ0 ticks came out 2.6x short (and 23x with a 10-tick
@@ -373,8 +391,9 @@ Closed since the first kernel version:
   memory before the next, so `[gtest] flashed 1000 colours, 1000 unique, scanout
   read back 1000/1000` proves the pixels really reached VRAM.
 - **PS/2 mouse** — the 8042 controller is configured for aux IRQ12, the ACKs are
-  checked and the 3-byte packets (sign bits, 1:1 motion, y inverted) are
-  assembled into a cursor position that starts in the middle of the real screen.
+  checked and the 3/4-byte packets (sign bits, 1:1 motion, y inverted,
+  IntelliMouse wheel nibble) are assembled into a cursor position that starts
+  in the middle of the real screen.
   A move repaints only the two 12x18 cursor squares in scanout, not the whole
   frame, which is what keeps the pointer smooth. Bytes are polled out of port `0x64/0x60`
   from the main loop rather than delivered by IRQ12: the output buffer is shared

@@ -48,6 +48,19 @@ static UINT8 inb(UINT16 port)
     return value;
 }
 
+static UINT64 irq_save(void)
+{
+    UINT64 flags;
+
+    __asm__ __volatile__("pushfq; pop %0; cli" : "=r"(flags) : : "memory");
+    return flags;
+}
+
+static void irq_restore(UINT64 flags)
+{
+    __asm__ __volatile__("push %0; popfq" : : "r"(flags) : "memory", "cc");
+}
+
 /* ---------------- serial: the debug channel after firmware is gone ---------------- */
 
 static void serial_init(void)
@@ -112,28 +125,6 @@ static void fb_rect(UINT32 x, UINT32 y, UINT32 w, UINT32 h, UINT32 color)
 static void fb_clear(UINT32 color)
 {
     fb_rect(0, 0, bi->fb_width, bi->fb_height, color);
-}
-
-/* Move a band of framebuffer rows up by dy pixels and blank the exposed rows,
- * so the console scrolls instead of being wiped. */
-static void fb_scroll(UINT32 x, UINT32 y, UINT32 w, UINT32 h, UINT32 dy)
-{
-    UINT32 stride = bi->fb_stride;
-    UINT32 *base = (UINT32 *)(UINTN)bi->fb_base;
-
-    if (dy >= h) {
-        fb_rect(x, y, w, h, fb_rgb(10, 10, 20));
-        return;
-    }
-
-    for (UINT32 row = 0; row + dy < h; row++) {
-        UINT32 *src = base + (UINT64)(y + row + dy) * stride + x;
-        UINT32 *dst = base + (UINT64)(y + row) * stride + x;
-
-        for (UINT32 i = 0; i < w; i++) dst[i] = src[i];
-    }
-    fb_rect(x, y + h - dy, w, dy, fb_rgb(10, 10, 20));
-    fb_dirty = 1;
 }
 
 /* ---------------- 5x7 font, bit 0 = top row ---------------- */
@@ -233,9 +224,11 @@ static UINT32 cur_x = MARGIN, cur_y = 24;
 static UINT32 text_color;
 static UINT32 text_scale = 4;
 
-static void put_char(char c)
+static void draw_glyph(char c, UINT32 x, UINT32 y, UINT32 scale, UINT32 color)
 {
     int gi = glyph_index(c);
+    UINT32 *base = (UINT32 *)(UINTN)bi->fb_base;
+    UINT32 stride = bi->fb_stride;
 
     if (gi < 0 || gi >= GLYPH_COUNT) gi = 36;
 
@@ -244,16 +237,26 @@ static void put_char(char c)
 
         for (int row = 0; row < 7; row++) {
             if (!(bits & (1u << row))) continue;
-            fb_rect(cur_x + (UINT32)col * text_scale,
-                    cur_y + (UINT32)row * text_scale,
-                    text_scale, text_scale, text_color);
+            for (UINT32 sy = 0; sy < scale; sy++) {
+                UINT32 py = y + (UINT32)row * scale + sy;
+                if (py >= bi->fb_height) continue;
+                for (UINT32 sx = 0; sx < scale; sx++) {
+                    UINT32 px = x + (UINT32)col * scale + sx;
+                    if (px < bi->fb_width) base[(UINT64)py * stride + px] = color;
+                }
+            }
         }
     }
+    fb_dirty = 1;
+}
+
+static void put_char(char c)
+{
+    draw_glyph(c, cur_x, cur_y, text_scale, text_color);
     cur_x += 6 * text_scale;
 }
 
 static int nthreads;
-static void console_clamp(void);
 
 /* The thread bars sit at the bottom of the screen; the console stops above
  * them so text never runs underneath. Same numbers render_threads uses. */
@@ -277,7 +280,6 @@ static void print(const char *s)
         if (*s == '\n') {
             cur_x = MARGIN;
             cur_y += 7 * text_scale + 10;
-            console_clamp();
         } else {
             put_char(*s);
         }
@@ -944,56 +946,222 @@ static void status_redraw(void)
     text_scale = save_s;
 }
 
-static void console_clear(void)
-{
-    fb_rect(0, CONSOLE_Y - 16, bi->fb_width, console_bottom() - (CONSOLE_Y - 16),
-            fb_rgb(10, 10, 20));
-    cur_x = MARGIN;
-    cur_y = CONSOLE_Y;
-}
+/* ---------------- console with scrollback ----------------
+ * Text lives in a ring of rows and is re-rendered on demand, so the mouse
+ * wheel can scroll back through lines that already went off the top. Each
+ * cell stores the character and its colour; no pixel history is kept.
+ *
+ * sb_view = 0 is the live bottom: the newest line sits on the bottom row and
+ * new output is followed automatically. Wheel up raises sb_view (older
+ * lines), clamped to sb_used - con_rows() so you cannot scroll past the
+ * oldest line.
+ */
+#define SB_ROWS 400
+#define SB_COLS 200
 
+static UINT32 *sb_cells;        /* SB_ROWS * SB_COLS, cell = colour << 8 | char */
+static int sb_used;             /* rows in use (<= SB_ROWS) */
+static int sb_head;             /* ring slot of logical row 0 (oldest) */
+static int sb_crow;             /* logical row the cursor is on */
+static int sb_ccol;             /* cursor column */
+static int sb_view;             /* rows scrolled up from the live bottom */
+static int sb_ready;
+static volatile int console_dirty;
 static int scroll_logged;
 
-/* Keep the cursor inside the console band: the band ends where the thread
- * bars start, which depends on the resolution. */
-static void console_clamp(void)
+static UINT32 con_scale(void)
 {
-    UINT32 line = 7 * text_scale + 12;
-    UINT32 bottom = console_bottom();
+    return bi->fb_height >= 900 ? 3 : 2;
+}
 
-    if (bottom <= CONSOLE_Y + line) {
-        cur_y = CONSOLE_Y;
-        return;
-    }
-    while (cur_y + 7 * text_scale > bottom && cur_y > CONSOLE_Y) {
-        fb_scroll(0, CONSOLE_Y - 16, bi->fb_width, bottom - (CONSOLE_Y - 16), line);
-        cur_y -= line;
-        if (!scroll_logged) {
-            scroll_logged = 1;
-            slog("[console] scrolled instead of clearing\n");
+static UINT32 con_line_h(void)
+{
+    return 7 * con_scale() + 10;
+}
+
+static int con_rows(void)
+{
+    UINT32 top = CONSOLE_Y, bottom = console_bottom(), lh = con_line_h();
+
+    if (bottom <= top + 7) return 1;
+    return (int)((bottom - top) / lh);
+}
+
+static int con_cols(void)
+{
+    UINT32 sc = con_scale();
+    UINT32 c = bi->fb_width > 2 * MARGIN ? (bi->fb_width - 2 * MARGIN) / (6 * sc) : 1;
+
+    if (c > SB_COLS) c = SB_COLS;
+    if (c < 1) c = 1;
+    return (int)c;
+}
+
+static UINT32 *sb_row(int logical)
+{
+    return sb_cells + ((sb_head + logical) % SB_ROWS) * SB_COLS;
+}
+
+static int sb_alloc(void)
+{
+    if (sb_cells) { sb_ready = 1; return 1; }
+    sb_cells = (UINT32 *)kmalloc_pages((SB_ROWS * SB_COLS * 4 + 4095) / 4096);
+    if (!sb_cells) return 0;
+    sb_ready = 1;
+    return 1;
+}
+
+static void sb_clear_row(int logical)
+{
+    UINT32 *row = sb_row(logical);
+
+    for (int i = 0; i < SB_COLS; i++) row[i] = 0;
+}
+
+static void sb_redraw_view(void)
+{
+    UINT32 band_top = CONSOLE_Y - 16;
+    UINT32 bottom = console_bottom();
+    UINT32 band_h = bottom > band_top ? bottom - band_top : 1;
+    UINT32 sc, lh;
+    int rows, cols, start;
+
+    if (!sb_ready) return;
+    sc = con_scale();
+    lh = con_line_h();
+    rows = con_rows();
+    cols = con_cols();
+
+    fb_rect(0, band_top, bi->fb_width, band_h, fb_rgb(10, 10, 20));
+
+    start = sb_used > rows ? sb_used - rows - sb_view : 0;
+    if (start < 0) start = 0;
+    if (start > sb_used) start = sb_used;
+
+    for (int r = 0; r < rows; r++) {
+        int logical = start + r;
+        UINT32 *row;
+        UINT32 y;
+
+        if (logical >= sb_used) break;
+        row = sb_row(logical);
+        y = CONSOLE_Y + (UINT32)r * lh;
+        for (int c = 0; c < cols; c++) {
+            UINT32 cell = row[c];
+            if (!(cell & 0xFF)) continue;
+            draw_glyph((char)(cell & 0xFF), MARGIN + (UINT32)c * 6 * sc, y, sc, cell >> 8);
         }
     }
+    fb_dirty = 1;
+}
+
+/* Called from the main loop with interrupts on; the console buffer is shared
+ * with the keyboard/syscall path, so take a short irq-off window. */
+static void console_redraw(void)
+{
+    UINT64 flags = irq_save();
+
+    sb_redraw_view();
+    irq_restore(flags);
+}
+
+static void sb_newline(void)
+{
+    if (sb_used < SB_ROWS) {
+        sb_used++;
+        sb_crow = sb_used - 1;
+    } else {
+        sb_head = (sb_head + 1) % SB_ROWS;
+        sb_crow = SB_ROWS - 1;
+    }
+    /* The view is bottom-relative: one more row shifts the bottom by one, so
+     * bump the offset to show the same text (sb_view 0 stays pinned to the
+     * live bottom = auto-scroll). */
+    if (sb_view > 0) {
+        int max_off = sb_used > con_rows() ? sb_used - con_rows() : 0;
+
+        sb_view++;
+        if (sb_view > max_off) sb_view = max_off;
+    }
+    sb_clear_row(sb_crow);
+    sb_ccol = 0;
+
+    if (sb_used > con_rows() && !scroll_logged) {
+        scroll_logged = 1;
+        slog("[console] scrolled instead of clearing\n");
+    }
+}
+
+static void console_clear(void)
+{
+    if (!sb_ready && !sb_alloc()) return;
+    {
+        UINT64 flags = irq_save();
+
+        for (int i = 0; i < SB_ROWS; i++) sb_clear_row(i);
+        sb_used = 1;
+        sb_head = 0;
+        sb_crow = 0;
+        sb_ccol = 0;
+        sb_view = 0;
+        console_dirty = 0;
+        irq_restore(flags);
+    }
+    console_redraw();
+}
+
+/* > 0 scrolls up into older lines, < 0 back down. Clamped so the newest line
+ * stops at the bottom row and the oldest stops at the top. */
+static void console_scroll(int lines)
+{
+    int rows, max_off, v;
+    UINT64 flags = irq_save();
+
+    if (!sb_ready) { irq_restore(flags); return; }
+    rows = con_rows();
+    max_off = sb_used > rows ? sb_used - rows : 0;
+    v = sb_view + lines;
+    if (v < 0) v = 0;
+    if (v > max_off) v = max_off;
+    if (v != sb_view) {
+        sb_view = v;
+        console_dirty = 1;
+        fb_dirty = 1;
+        slog("[console] wheel -> view ");
+        slog_dec((UINT64)v);
+        slog("/");
+        slog_dec((UINT64)max_off);
+        slog("\n");
+    }
+    irq_restore(flags);
 }
 
 static void console_putc(char c)
 {
-    if (c == '\n') {
-        UINT32 line = 7 * text_scale + 12;
+    UINT64 flags;
 
-        cur_x = MARGIN;
-        cur_y += line;
-        console_clamp();
-        return;
-    }
-    if (c == 8) {
-        if (cur_x > MARGIN) {
-            cur_x -= 6 * text_scale;
-            fb_rect(cur_x, cur_y, 6 * text_scale, 7 * text_scale, fb_rgb(10, 10, 20));
+    if (!sb_ready && !sb_alloc()) return;
+    flags = irq_save();
+    if (c == '\n') {
+        sb_newline();
+    } else if (c == '\r') {
+        sb_ccol = 0;
+    } else if (c == 8) {
+        if (sb_ccol > 0) {
+            sb_row(sb_crow)[--sb_ccol] = 0;
         }
-        return;
+    } else {
+        if (sb_ccol >= con_cols()) sb_newline();
+        sb_row(sb_crow)[sb_ccol++] = ((text_color & 0xFFFFFFu) << 8) | (UINT8)c;
     }
-    console_clamp();
-    put_char(c);
+    console_dirty = 1;
+    fb_dirty = 1;
+    irq_restore(flags);
+}
+
+static void console_print(const char *s)
+{
+    while (*s) console_putc(*s++);
 }
 
 static char typed[120];
@@ -1956,6 +2124,21 @@ static UINT64 vga_lfb(void)
     return 0;
 }
 
+/* Program one bochs-dispi mode. VIRT_WIDTH must be written as well: QEMU
+ * keeps the previous virtual width once VBE has been enabled, so a live
+ * mode change without it scans out with the old stride (the old frame shows
+ * up wrapped at the new width). */
+static void vbe_set_mode(UINT32 w, UINT32 h)
+{
+    vbe_write(1, (UINT16)w);        /* xres */
+    vbe_write(2, (UINT16)h);        /* yres */
+    vbe_write(3, 32);               /* bpp  */
+    vbe_write(6, (UINT16)w);        /* virt width = xres = stride */
+    vbe_write(8, 0);                /* x offset */
+    vbe_write(9, 0);                /* y offset */
+    vbe_write(4, 0x41);             /* enable + linear framebuffer */
+}
+
 static int gfx_modeset(UINT32 w, UINT32 h)
 {
     UINT16 id = vbe_read(0);
@@ -1966,10 +2149,7 @@ static int gfx_modeset(UINT32 w, UINT32 h)
         return 0;
     }
 
-    vbe_write(1, (UINT16)w);        /* xres */
-    vbe_write(2, (UINT16)h);        /* yres */
-    vbe_write(3, 32);               /* bpp  */
-    vbe_write(4, 0x41);             /* enable + linear framebuffer */
+    vbe_set_mode(w, h);
 
     /* trust the read-back, not the write */
     if (vbe_read(1) != (UINT16)w || vbe_read(2) != (UINT16)h || vbe_read(3) != 32) {
@@ -2140,6 +2320,25 @@ static void desktop_draw(void)
     cur_x = sx; cur_y = sy; text_color = sc; text_scale = ss;
 }
 
+/* the once-drawn masthead; kept in a function so a resolution change can
+ * repaint it in the new geometry */
+static void gfx_header(void)
+{
+    UINT32 sx = cur_x, sy = cur_y, sc = text_color, ss = text_scale;
+
+    text_color = fb_rgb(120, 220, 255);
+    cur_x = MARGIN;
+    cur_y = 30;
+    text_scale = 6;
+    print("PLASMA KERNEL");
+    text_scale = 3;
+    text_color = fb_rgb(150, 150, 180);
+    cur_y = 82;
+    print("RING 0 - NO FIRMWARE SERVICES");
+
+    cur_x = sx; cur_y = sy; text_color = sc; text_scale = ss;
+}
+
 static void panel_text(void)
 {
     UINT32 sx = cur_x, sy = cur_y, sc = text_color, ss = text_scale;
@@ -2248,8 +2447,9 @@ static void cursor_draw(void)
 
 /* ---- PS/2 mouse (IRQ12) ---- */
 
-static UINT8 mouse_byte[3];
+static UINT8 mouse_byte[4];
 static int mouse_idx;
+static int mouse_packet_len = 3;
 
 static void mouse_wait_write(void)
 {
@@ -2281,6 +2481,23 @@ static void mouse_cmd(UINT8 cmd)
     (void)ack;
 }
 
+static UINT8 mouse_cmd_reply(UINT8 cmd)
+{
+    UINT8 ack;
+
+    mouse_wait_write(); outb(0x64, 0xD4);
+    mouse_wait_write(); outb(0x60, cmd);
+    ack = mouse_read();                  /* ACK */
+    if (ack != 0xFA) {
+        slog("[mouse] command ");
+        slog_dec(cmd);
+        slog(" answered ");
+        slog_dec(ack);
+        slog("\n");
+    }
+    return mouse_read();                 /* the reply byte */
+}
+
 static void mouse_init(void)
 {
     UINT8 cfg;
@@ -2300,7 +2517,28 @@ static void mouse_init(void)
     cfg = mouse_read();
     (void)cfg;
     mouse_cmd(0xF6);                             /* set defaults */
+
+    /* IntelliMouse handshake: sample rate 200, 100, 80 then read the id.
+     * id 3 (or 4 for 5 buttons) means 4-byte packets with a wheel nibble. */
+    mouse_cmd(0xF3); mouse_cmd(200);
+    mouse_cmd(0xF3); mouse_cmd(100);
+    mouse_cmd(0xF3); mouse_cmd(80);
+    {
+        UINT8 id = mouse_cmd_reply(0xF2);
+
+        if (id == 3 || id == 4) {
+            mouse_packet_len = 4;
+            slog("[mouse] intellimouse wheel, 4-byte packets\n");
+        } else {
+            slog("[mouse] plain ps/2 mouse, 3-byte packets\n");
+        }
+    }
+
     mouse_cmd(0xF4);                             /* enable reporting */
+    for (int i = 0; i < 32; i++) {               /* drain any queued bytes */
+        if (!(inb(0x64) & 0x01)) break;
+        (void)inb(0x60);
+    }
     slog("[mouse] ps/2 mouse streaming, polled from the main loop\n");
 }
 
@@ -2312,11 +2550,20 @@ static void mouse_feed(UINT8 b)
     if (mouse_idx == 0 && !(b & 0x08)) return;           /* resync on a stray byte */
     mouse_byte[mouse_idx++] = b;
 
-    if (mouse_idx == 3) {
+    if (mouse_idx == mouse_packet_len) {
         UINT8 f = mouse_byte[0];
         int dx = (int)mouse_byte[1] - ((f & 0x10) ? 256 : 0);
         int dy = (int)mouse_byte[2] - ((f & 0x20) ? 256 : 0);
+        int wheel = 0;
 
+        if (mouse_packet_len == 4) {
+            int z = (int)(mouse_byte[3] & 0x0F);     /* signed 4-bit wheel */
+
+            if (z & 0x08) z -= 16;
+            /* ps/2 sends -1 for wheel up (Linux negates it too: REL_WHEEL
+             * positive = up); console_scroll wants + = up/older */
+            wheel = -z;
+        }
         mouse_idx = 0;
         mouse_x += dx;                               /* 0xF6 left it at 1:1 */
         mouse_y -= dy;                               /* ps/2 y grows upwards */
@@ -2326,6 +2573,7 @@ static void mouse_feed(UINT8 b)
         if (mouse_y > (int)bi->fb_height - CUR_H) mouse_y = (int)bi->fb_height - CUR_H;
         mouse_packets++;
         mouse_moved = 1;
+        if (wheel) console_scroll(wheel);            /* 1 wheel notch = 1 line */
     }
 }
 
@@ -2350,6 +2598,42 @@ static int gtest_same(const char *a, const char *b)
 {
     while (*a && *a == *b) { a++; b++; }
     return *a == *b;
+}
+
+/* 'mode WxH' writes the bochs dispi registers directly - the same thing an
+ * external display change would do - and the watcher in the main loop notices
+ * and re-lays everything out. Also a way to test post-boot mode changes. */
+static volatile int mode_requested;
+static int mode_w, mode_h;
+
+static int parse_uint(const char **pp, int *out)
+{
+    const char *p = *pp;
+    int v = 0, n = 0;
+
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; n++; }
+    if (!n) return 0;
+    *pp = p;
+    *out = v;
+    return 1;
+}
+
+static int mode_parse(const char *s)
+{
+    int w, h;
+
+    if (!(s[0] == 'm' && s[1] == 'o' && s[2] == 'd' && s[3] == 'e' && s[4] == ' '))
+        return 0;
+    s += 5;
+    if (!parse_uint(&s, &w)) return 0;
+    if (*s != 'x' && *s != 'X') return 0;
+    s++;
+    if (!parse_uint(&s, &h)) return 0;
+    if (*s) return 0;
+    if (w < 640 || w > 2560 || h < 480 || h > 1600) return 0;
+    mode_w = w;
+    mode_h = h;
+    return 1;
 }
 
 /* Distinct by construction: multiplying by an odd constant is a bijection on
@@ -2537,15 +2821,12 @@ void syscall_handler(UINT64 *f)
         slog("[user] sys_exit\n");
         user_exited = 1;
         {
-            UINT32 y = console_bottom() > 110 ? console_bottom() - 80 : CONSOLE_Y;
+            UINT32 save_c = text_color;
 
-            fb_rect(0, y, bi->fb_width, 60, fb_rgb(10, 10, 20));
-            cur_y = y + 10;
+            text_color = fb_rgb(255, 190, 120);
+            console_print("\nUSER TASK EXITED FROM RING 3\n");
+            text_color = save_c;
         }
-        text_color = fb_rgb(255, 190, 120);
-        cur_x = MARGIN;
-        text_scale = 3;
-        print("USER TASK EXITED FROM RING 3\n");
         /* park this thread; interrupts stay enabled so the scheduler keeps
          * rotating and the rest of the system survives a well behaved exit */
         __asm__ __volatile__("sti");
@@ -2737,6 +3018,63 @@ static void render_threads(void)
     text_scale = save_s;
 }
 
+/* ---- display change watcher ----
+ * vbe_read(1/2/3) is the live mode of the adapter. If something changes it
+ * after boot (a mode write, a monitor swap through the vbios, another guest
+ * agent) the kernel spots the mismatch, takes a new backbuffer for the new
+ * size and repaints every layer at the new geometry. */
+static void gfx_relayout(void)
+{
+    desktop_draw();
+    gfx_header();
+    status_redraw();
+    console_redraw();
+    render_threads();
+    panel_text();
+    cur_drawn = 0;
+    cursor_draw();
+    gfx_present();
+}
+
+static void gfx_check_display(void)
+{
+    UINT16 id = vbe_read(0);
+    UINT16 w, h, b;
+    UINT64 lfb, bytes;
+    UINT32 *bb;
+
+    if (id < 0xB0C0 || id > 0xB0C5) return;      /* no dispi, nothing to watch */
+    w = vbe_read(1);
+    h = vbe_read(2);
+    b = vbe_read(3);
+    if (w < 640 || h < 480 || b != 32) return;
+    if (w == (UINT16)bi->fb_width && h == (UINT16)bi->fb_height) return;
+
+    lfb = vga_lfb();
+    if (!lfb) return;
+    bytes = (UINT64)w * h * 4;
+    bb = (UINT32 *)kmalloc_pages((bytes + 4095) / 4096);
+    gfx_lfb = lfb;
+    gfx_vram = (UINT32 *)(UINTN)lfb;
+    bi->fb_base = lfb;
+    bi->fb_bgr = 1;
+    bi->fb_width = w;
+    bi->fb_height = h;
+    bi->fb_stride = w;
+    if (bb) {
+        gfx_bb = bb;
+        bi->fb_base = (UINT64)(UINTN)bb;
+    }
+    if (mouse_x > (int)bi->fb_width - CUR_W) mouse_x = (int)bi->fb_width - CUR_W;
+    if (mouse_y > (int)bi->fb_height - CUR_H) mouse_y = (int)bi->fb_height - CUR_H;
+    slog("[gfx] display changed to ");
+    slog_dec(w);
+    slog("x");
+    slog_dec(h);
+    slog("\n");
+    gfx_relayout();
+}
+
 /* ---------------- handlers ---------------- */
 
 void kfault(UINT64 vector)
@@ -2897,6 +3235,7 @@ void keyboard_irq(void)
             slog(typed);
             slog("\n");
             if (gtest_same(typed, "gtest")) gtest_requested = 1;
+            else if (mode_parse(typed)) mode_requested = 1;
             typed_len = 0;
         }
     } else if (typed_len < (int)sizeof typed - 1) {
@@ -2945,15 +3284,7 @@ void kmain(BOOT_INFO *info)
     /* pixels go to a backbuffer from here on, and the desktop is drawn once */
     gfx_init();
     desktop_draw();
-
-    text_color = fb_rgb(120, 220, 255);
-    cur_x = MARGIN;
-    cur_y = 30;
-    text_scale = 6;
-    print("PLASMA KERNEL\n");
-    text_scale = 3;
-    text_color = fb_rgb(150, 150, 180);
-    print("RING 0 - NO FIRMWARE SERVICES\n");
+    gfx_header();
 
     /* the firmware's storage stack is gone; drive the controller ourselves */
     disk_probe();
@@ -3040,6 +3371,23 @@ void kmain(BOOT_INFO *info)
             __asm__ __volatile__("hlt");
 
             mouse_poll();
+            if (mode_requested) {
+                mode_requested = 0;
+                vbe_set_mode((UINT32)mode_w, (UINT32)mode_h);
+                slog("[mode] dispi write ");
+                slog_dec((UINT64)mode_w);
+                slog("x");
+                slog_dec((UINT64)mode_h);
+                slog("\n");
+            }
+            gfx_check_display();
+            if (console_dirty) {
+                console_dirty = 0;
+                cursor_restore();
+                console_redraw();
+                cursor_draw();
+                fb_dirty = 1;
+            }
             if (gtest_requested) {
                 gtest_requested = 0;
                 gtest_run();
