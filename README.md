@@ -117,7 +117,7 @@ also drop `BOOTX64.EFI` into `EFI/BOOT/` and pick it from the firmware boot menu
 | volumes | `df` `mount [fsN] [path]` `umount <path>` `lsvol` |
 | games | `8ball [question]` |
 | graphics | `gop [list\|WxH\|desktop\|text]` |
-| kernel | `boot` (one-way: leaves UEFI and runs our kernel) |
+| kernel | `plasma` (one-way: leaves UEFI and starts the Plasma OS desktop) |
 | system | `help [command]` `echo` `uname` `whoami` `date` `uptime` `free` `memmap [low]` `sync` `history` `clear` `reboot` `exit` |
 
 Paths are Unix style: `/` is the root, `\` is accepted as a separator, `~` also
@@ -233,7 +233,7 @@ lives in firmware-owned memory you must not remap carelessly.
 
 ## Kernel
 
-`boot` is the one-way door. The application becomes a bootloader: it reserves
+`plasma` is the one-way door. The application becomes a bootloader: it reserves
 pages, copies a position-independent kernel there, fills a `BOOT_INFO`
 (framebuffer, memory map, RSDP, stack), calls `ExitBootServices`, and jumps.
 After that call no firmware service exists.
@@ -241,18 +241,22 @@ After that call no firmware service exists.
 What runs in ring 0 now, all written here:
 
 ```
-PLASMA KERNEL
-RING 0 - NO FIRMWARE SERVICES
-PAGING 4 GIB IDENTITY MAPPED   CR3 0x...   CPL 0
-HEAP AT 0x...   RSDP 0x...
-TICKS 001190  UPTIME 11.90S  HEAP 419 MB  USED 24P  IRQ0 001190  IRQ1 0026
-INTERRUPTS ON - TYPE SOMETHING
-ESC HALT   CTRL+R REBOOT   CTRL+D FAULT DEMO
-U
-USER TASK EXITED FROM RING 3
-THREAD 1 6298057904   THREAD 2 7151208079   THREAD 3 7752888828
-CONTEXT SWITCHES 0000400
++-- TERMINAL ------------------------------------ PLASMA OS 1.0 --+
+| USER TASK EXITED FROM RING 3                                   |
+| USER TASK EXITED FROM RING 3                                   |
+| hello desktop                                                  |
++----------------------------------------------------------------+
+PLASMA OS                                                 22:51:03
 ```
+
+The desktop is deliberately plain: a gradient wallpaper, one terminal window
+(the console with scrollback, title bar `TERMINAL` / `PLASMA OS 1.0`, accent
+line and frame) and a taskbar showing `PLASMA OS` on the left and a live
+`HH:MM:SS` clock on the right, read from the CMOS realtime clock (BCD/24h/12h
+handled, falls back to uptime if the RTC returns nonsense). The old debug HUD
+(masthead, PAGING/HEAP/CR3 block, TICKS/UPTIME box, per-thread bars and
+CONTEXT SWITCHES) is gone from the screen - those numbers still go to the
+serial log.
 
 - **own stack, page tables, IDT** — 2 MiB pages, identity map, CR3 switched at
   runtime, 256 gates with vector 0/13 reporting and halting
@@ -282,7 +286,7 @@ CONTEXT SWITCHES 0000400
 Controls: `ESC` halts, `Ctrl+R` reboots, `Ctrl+D` runs a real `div` by zero so
 you can watch the handler catch vector 0.
 
-`make kernel-test` boots, runs `boot`, types into the kernel and then verifies
+`make kernel-test` boots, runs `plasma`, types into the kernel and then verifies
 17 things from outside: entry, CR3 switch, APIC found, IOAPIC routing, timer
 calibration and interrupts, allocator zeroing, keyboard delivery, ATA read,
 FAT32 parse, scheduler start, all three threads progressing, context switches,
@@ -346,14 +350,13 @@ Closed since the first kernel version:
   the firmware's (EDID-preferred) GOP size in BOOT_INFO and the kernel sets that
   mode, falling back through 2560x1440 / 1920x1080 / 1600x900 / 1366x768 /
   1280x720 / 1024x768 / 800x600 only if the adapter refuses it or video memory
-  cannot hold a frame. Layout is relative: the window, console band, thread bars
-  and panel recompute from the real width/height. Verified at 1280x800 (QEMU
+  cannot hold a frame. Layout is relative: the terminal window, console band
+  and taskbar recompute from the real width/height. Verified at 1280x800 (QEMU
   default EDID) and 1600x900 (`VGA,edid=on,xres=1600,yres=900`).
 - **Display changes after boot are picked up too** — the main loop watches the
   dispi `xres/yres/bpp` registers; when they differ from what the kernel set,
-  it takes a fresh backbuffer for the new size, re-lays out the masthead,
-  status box, terminal, console band, thread bars, panel and cursor, and
-  repaints. Writing the mode also writes `VIRT_WIDTH` (index 6) — QEMU keeps
+  it takes a fresh backbuffer for the new size, re-lays out the desktop: the
+  terminal window, console band, taskbar and cursor, and repaints. Writing the mode also writes `VIRT_WIDTH` (index 6) — QEMU keeps
   the previous virtual width once VBE was enabled, and without that a live
   change scanned out the old 1920-wide frame through a 1280 stride (wrapped
   garbage). Kernel console command `mode WxH` writes the dispi directly and is
@@ -386,19 +389,21 @@ Closed since the first kernel version:
   *counter* (1.193182 MHz, divisor 11931 reloads every 10 ms), not its
   interrupts: counting IRQ0 ticks came out 2.6x short (and 23x with a 10-tick
   window) and the uptime ran fast. 50 PIT reloads = 0.5 s, polled with no
-  interrupts involved; the measured 100 Hz is what the panel's UPTIME shows.
-- **Desktop** — gradient wallpaper, a terminal window with a title bar and
-  accent line, and a bottom panel with `PLASMA OS   CPUS 4   TICKS n   MOUSE x,y`.
-  A 12x18 software cursor in white-on-black with the background under it saved
-  and restored on every move, so it can be lifted and redrawn without leaving
-  ghosts.
+  interrupts involved; the measured 100 Hz drives the kernel tick counter (and
+  the RTC fallback in the taskbar clock).
+- **Desktop** — gradient wallpaper, one terminal window (title bar, accent
+  line, body), and a 56 px taskbar with `PLASMA OS` and a live `HH:MM:SS` clock
+  from the CMOS RTC. No debug HUD on screen: tick/heap/thread/context-switch
+  numbers only go to serial. A 12x18 software cursor in white-on-black with the
+  background under it saved and restored on every move, so it can be lifted and
+  redrawn without leaving ghosts; it clips at the screen edges so an absolute
+  pointer can reach the last pixel.
 - **Shutdown keybind** — `CTRL+SHIFT+ALT+WIN+J` powers the machine off for real
   (ACPI S5: PM1a_CNT_BLK from the FADT with SLP_TYP 0 and SLP_EN set), no
   reboot. The FADT field is at offset 0x40/0x44, not 0x34/0x38 — the 64-bit
   FirmwareCtrl/Dsdt fields push the PM blocks 0x0C further than ACPI 1.0.
   If no FADT answers it stops the CPU with `cli; hlt` and says so on serial.
-  The panel hint lists it, along with ESC (halt), CTRL+R (reboot) and
-  CTRL+D (fault demo).
+  The keybinds are documented in the serial log and the kernel source.
 - **gtest** — type `gtest` in the kernel console and it floods the whole screen
   with 1000 distinct colours, one per frame, then puts the desktop back. The
   colours are unique by construction (i * an odd constant, masked to 24 bits is

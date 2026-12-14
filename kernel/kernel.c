@@ -11,7 +11,8 @@
 #define MAX_PD          64          /* 64 GiB of 2 MiB pages */
 #define COM1            0x3F8
 #define MARGIN          40
-#define CONSOLE_Y       320
+#define PANEL_H         56      /* taskbar height */
+#define TERM_TITLE_H    36      /* terminal title bar + accent line */
 
 #define MSR_APIC_BASE   0x1B
 
@@ -258,20 +259,45 @@ static void put_char(char c)
 
 static int nthreads;
 
-/* The thread bars sit at the bottom of the screen; the console stops above
- * them so text never runs underneath. Same numbers render_threads uses. */
+/* The desktop is a wallpaper, one terminal window and a taskbar. The console
+ * text area is the inside of that window, so every console measurement comes
+ * from the window rectangle, not from constants. */
+static void term_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
+{
+    UINT32 sw = bi->fb_width, sh = bi->fb_height;
+    UINT32 mx = sw / 12, top = sh / 12, bot = PANEL_H + sh / 12;
+
+    if (mx < 12) mx = 12;
+    if (top < 12) top = 12;
+    if (sh <= top + bot + 140) { top = 10; bot = PANEL_H + 10; }
+    *x = mx;
+    *y = top;
+    *w = sw > 2 * mx ? sw - 2 * mx : sw;
+    *h = sh > top + bot ? sh - top - bot : 100;
+}
+
+static UINT32 console_left(void)
+{
+    UINT32 x, y, w, h;
+
+    term_rect(&x, &y, &w, &h);
+    return x + 16;
+}
+
+static UINT32 console_top(void)
+{
+    UINT32 x, y, w, h;
+
+    term_rect(&x, &y, &w, &h);
+    return y + TERM_TITLE_H + 12;
+}
+
 static UINT32 console_bottom(void)
 {
-    UINT32 rows = nthreads > 1 ? (UINT32)nthreads : 1;
-    UINT32 top = CONSOLE_Y + 100;
-    UINT32 avail = bi->fb_height > top + 70 ? bi->fb_height - 70 - top : 1;
-    UINT32 step = avail / rows;
-    UINT32 y0;
+    UINT32 x, y, w, h;
 
-    if (step > 60) step = 60;
-    if (step < 40) step = 40;
-    y0 = bi->fb_height > 70 + rows * step ? bi->fb_height - 70 - rows * step : top;
-    return y0 - 10;
+    term_rect(&x, &y, &w, &h);
+    return y + h - 12;
 }
 
 static void print(const char *s)
@@ -295,30 +321,6 @@ static void print_dec(UINT64 v)
     if (!v) { put_char('0'); return; }
     while (v && i < 23) { buf[i++] = (char)('0' + (v % 10)); v /= 10; }
     while (i--) put_char(buf[i]);
-}
-
-static void print_dec_pad(UINT64 v, int width)
-{
-    char buf[24];
-    int i = 0;
-
-    while (v && i < 23) { buf[i++] = (char)('0' + (v % 10)); v /= 10; }
-    for (int k = i; k < width; k++) put_char('0');
-    while (i--) put_char(buf[i]);
-}
-
-static void print_hex(UINT64 v)
-{
-    char buf[19];
-    int i = 0;
-
-    print("0x");
-    for (int shift = 60; shift >= 0; shift -= 4) {
-        UINT8 nibble = (UINT8)((v >> shift) & 0xF);
-        buf[i++] = (char)(nibble < 10 ? '0' + nibble : 'A' + (nibble - 10));
-    }
-    buf[i] = 0;
-    print(buf);
 }
 
 /* ---------------- our own page tables ---------------- */
@@ -930,39 +932,7 @@ static int timer_logged;
 static int shift_down, ctrl_down, alt_down, gui_down, gui_prefix;
 
 
-static UINT64 heap_next, heap_end, heap_pages_total, heap_pages_used;
-
-static void status_redraw(void)
-{
-    UINT32 save_x = cur_x, save_y = cur_y, save_c = text_color, save_s = text_scale;
-
-    cur_x = MARGIN;
-    cur_y = 170;
-    text_scale = 2;
-    text_color = fb_rgb(140, 240, 160);
-    fb_rect(0, 160, bi->fb_width, 64, fb_rgb(10, 10, 20));
-
-    print("TICKS ");
-    print_dec_pad(ticks, 6);
-    print("  UPTIME ");
-    print_dec(ticks / 100);
-    print(".");
-    print_dec_pad(ticks % 100, 2);
-    print("S  HEAP ");
-    print_dec(heap_pages_total / 256);
-    print(" MB");
-    print("  USED ");
-    print_dec(heap_pages_used);
-    print("P  IRQ0 ");
-    print_dec_pad(ticks, 6);
-    print("  IRQ1 ");
-    print_dec_pad(irq1_count, 4);
-
-    cur_x = save_x;
-    cur_y = save_y;
-    text_color = save_c;
-    text_scale = save_s;
-}
+static UINT64 heap_next, heap_end, heap_pages_total;
 
 /* ---------------- console with scrollback ----------------
  * Text lives in a ring of rows and is re-rendered on demand, so the mouse
@@ -989,7 +959,7 @@ static int scroll_logged;
 
 static UINT32 con_scale(void)
 {
-    return bi->fb_height >= 900 ? 3 : 2;
+    return console_bottom() > console_top() + 380 ? 3 : 2;
 }
 
 static UINT32 con_line_h(void)
@@ -999,7 +969,7 @@ static UINT32 con_line_h(void)
 
 static int con_rows(void)
 {
-    UINT32 top = CONSOLE_Y, bottom = console_bottom(), lh = con_line_h();
+    UINT32 top = console_top(), bottom = console_bottom(), lh = con_line_h();
 
     if (bottom <= top + 7) return 1;
     return (int)((bottom - top) / lh);
@@ -1007,9 +977,11 @@ static int con_rows(void)
 
 static int con_cols(void)
 {
-    UINT32 sc = con_scale();
-    UINT32 c = bi->fb_width > 2 * MARGIN ? (bi->fb_width - 2 * MARGIN) / (6 * sc) : 1;
+    UINT32 sc = con_scale(), x, y, w, h;
+    UINT32 c;
 
+    term_rect(&x, &y, &w, &h);
+    c = w > 32 ? (w - 32) / (6 * sc) : 1;
     if (c > SB_COLS) c = SB_COLS;
     if (c < 1) c = 1;
     return (int)c;
@@ -1038,19 +1010,18 @@ static void sb_clear_row(int logical)
 
 static void sb_redraw_view(void)
 {
-    UINT32 band_top = CONSOLE_Y - 16;
-    UINT32 bottom = console_bottom();
-    UINT32 band_h = bottom > band_top ? bottom - band_top : 1;
-    UINT32 sc, lh;
+    UINT32 wx, wy, ww, wh, sc, lh;
     int rows, cols, start;
 
     if (!sb_ready) return;
+    term_rect(&wx, &wy, &ww, &wh);
     sc = con_scale();
     lh = con_line_h();
     rows = con_rows();
     cols = con_cols();
 
-    fb_rect(0, band_top, bi->fb_width, band_h, fb_rgb(10, 10, 20));
+    fb_rect(wx + 4, wy + TERM_TITLE_H + 4, ww - 8, wh - TERM_TITLE_H - 8,
+            fb_rgb(10, 10, 20));
 
     start = sb_used > rows ? sb_used - rows - sb_view : 0;
     if (start < 0) start = 0;
@@ -1063,11 +1034,11 @@ static void sb_redraw_view(void)
 
         if (logical >= sb_used) break;
         row = sb_row(logical);
-        y = CONSOLE_Y + (UINT32)r * lh;
+        y = console_top() + (UINT32)r * lh;
         for (int c = 0; c < cols; c++) {
             UINT32 cell = row[c];
             if (!(cell & 0xFF)) continue;
-            draw_glyph((char)(cell & 0xFF), MARGIN + (UINT32)c * 6 * sc, y, sc, cell >> 8);
+            draw_glyph((char)(cell & 0xFF), console_left() + (UINT32)c * 6 * sc, y, sc, cell >> 8);
         }
     }
     fb_dirty = 1;
@@ -1206,7 +1177,6 @@ static void heap_init(void)
     heap_next = ALIGN_UP(best_start, 4096);
     heap_end = best_start + best_pages * 4096;
     heap_pages_total = (heap_end - heap_next) / 4096;
-    heap_pages_used = 0;
 
     slog("[kernel] heap ");
     slog_dec(heap_pages_total / 256);
@@ -1222,7 +1192,6 @@ static void *kmalloc_pages(UINT64 pages)
 
     p = (UINT8 *)(UINTN)heap_next;
     heap_next += bytes;
-    heap_pages_used += pages;
     for (UINT64 i = 0; i < bytes; i++) p[i] = 0;
     return p;
 }
@@ -2305,10 +2274,62 @@ static void gfx_present_rect(UINT32 x, UINT32 y, UINT32 w, UINT32 h)
 
 /* ---- desktop ---- */
 
+static UINT8 cmos_read(UINT8 reg)
+{
+    outb(0x70, (UINT8)(0x80 | reg));
+    return inb(0x71);
+}
+
+/* "HH:MM:SS" from the firmware realtime clock; bad readings fall back to the
+ * tick counter so the taskbar clock always shows something sane */
+static void clock_text(char *out)
+{
+    UINT8 ss, mm, hh, b, pm;
+    UINT32 h, m, s;
+
+    for (int tries = 0; tries < 3; tries++) {
+        UINT8 s2;
+
+        ss = cmos_read(0x00);
+        mm = cmos_read(0x02);
+        hh = cmos_read(0x04);
+        s2 = cmos_read(0x00);
+        if (ss == s2) break;
+    }
+    b = cmos_read(0x0B);
+    pm = (UINT8)(hh & 0x80);
+    hh &= 0x7F;
+    if (!(b & 0x04)) {                           /* BCD */
+        ss = (UINT8)((ss >> 4) * 10 + (ss & 0x0F));
+        mm = (UINT8)((mm >> 4) * 10 + (mm & 0x0F));
+        hh = (UINT8)((hh >> 4) * 10 + (hh & 0x0F));
+    }
+    if (!(b & 0x02)) {                           /* 12-hour clock */
+        hh = (UINT8)((hh % 12) + (pm ? 12 : 0));
+    }
+    h = hh; m = mm; s = ss;
+    if (h > 23 || m > 59 || s > 59) {            /* nonsense: show uptime */
+        UINT64 t = ticks / 100;
+
+        h = (UINT32)((t / 3600) % 24);
+        m = (UINT32)((t / 60) % 60);
+        s = (UINT32)(t % 60);
+    }
+    out[0] = (char)('0' + h / 10);
+    out[1] = (char)('0' + h % 10);
+    out[2] = ':';
+    out[3] = (char)('0' + m / 10);
+    out[4] = (char)('0' + m % 10);
+    out[5] = ':';
+    out[6] = (char)('0' + s / 10);
+    out[7] = (char)('0' + s % 10);
+    out[8] = 0;
+}
+
 static void desktop_draw(void)
 {
     UINT32 w = bi->fb_width, h = bi->fb_height;
-    UINT32 wx = 20, wy = 236, ww = w - 40, wh = h - 236 - 70;
+    UINT32 tx, ty, tw, th;
     UINT32 sx = cur_x, sy = cur_y, sc = text_color, ss = text_scale;
 
     /* wallpaper: a vertical gradient, band by band */
@@ -2320,44 +2341,28 @@ static void desktop_draw(void)
         fb_rect(0, y, w, 1, fb_rgb(r, g, b));
     }
 
-    /* the terminal window: title bar, accent line, frame */
-    fb_rect(wx, wy, ww, 34, fb_rgb(28, 28, 62));
-    fb_rect(wx, wy + 34, ww, 2, fb_rgb(0, 190, 255));
-    fb_rect(wx, wy + 36, 2, wh - 36, fb_rgb(46, 46, 92));
-    fb_rect(wx + ww - 2, wy + 36, 2, wh - 36, fb_rgb(46, 46, 92));
-    fb_rect(wx, wy + wh - 2, ww, 2, fb_rgb(46, 46, 92));
+    /* taskbar */
+    fb_rect(0, h - PANEL_H, w, 2, fb_rgb(0, 190, 255));
+    fb_rect(0, h - PANEL_H + 2, w, PANEL_H - 2, fb_rgb(16, 16, 38));
 
-    cur_x = wx + 14;
-    cur_y = wy + 10;
+    /* terminal window: soft border, title bar, accent line, body */
+    term_rect(&tx, &ty, &tw, &th);
+    fb_rect(tx - 4, ty - 4, tw + 8, th + 8, fb_rgb(18, 18, 44));
+    fb_rect(tx, ty, tw, th, fb_rgb(10, 10, 20));
+    fb_rect(tx, ty, tw, 34, fb_rgb(28, 28, 62));
+    fb_rect(tx, ty + 34, tw, 2, fb_rgb(0, 190, 255));
+    fb_rect(tx, ty + 36, 2, th - 36, fb_rgb(46, 46, 92));
+    fb_rect(tx + tw - 2, ty + 36, 2, th - 36, fb_rgb(46, 46, 92));
+    fb_rect(tx, ty + th - 2, tw, 2, fb_rgb(46, 46, 92));
+
+    cur_x = tx + 14;
+    cur_y = ty + 10;
     text_scale = 2;
     text_color = fb_rgb(200, 220, 255);
-    print("TERMINAL - RING 0 - NO FIRMWARE SERVICES");
-    cur_x = wx + ww - 14 - 13 * 12;      /* 13 chars at scale 2, inside the frame */
+    print("TERMINAL");
+    cur_x = tx + tw - 14 - 13 * 12;      /* 13 chars at scale 2, inside the frame */
     text_color = fb_rgb(0, 190, 255);
     print("PLASMA OS 1.0");
-
-    /* bottom panel */
-    fb_rect(0, h - 58, w, 2, fb_rgb(0, 190, 255));
-    fb_rect(0, h - 56, w, 56, fb_rgb(16, 16, 38));
-
-    cur_x = sx; cur_y = sy; text_color = sc; text_scale = ss;
-}
-
-/* the once-drawn masthead; kept in a function so a resolution change can
- * repaint it in the new geometry */
-static void gfx_header(void)
-{
-    UINT32 sx = cur_x, sy = cur_y, sc = text_color, ss = text_scale;
-
-    text_color = fb_rgb(120, 220, 255);
-    cur_x = MARGIN;
-    cur_y = 30;
-    text_scale = 6;
-    print("PLASMA KERNEL");
-    text_scale = 3;
-    text_color = fb_rgb(150, 150, 180);
-    cur_y = 82;
-    print("RING 0 - NO FIRMWARE SERVICES");
 
     cur_x = sx; cur_y = sy; text_color = sc; text_scale = ss;
 }
@@ -2365,31 +2370,21 @@ static void gfx_header(void)
 static void panel_text(void)
 {
     UINT32 sx = cur_x, sy = cur_y, sc = text_color, ss = text_scale;
-    UINT32 h = bi->fb_height;
-    int mx = mouse_x, my = mouse_y;
+    UINT32 w = bi->fb_width, h = bi->fb_height;
+    char clock[9];
 
-    fb_rect(0, h - 54, bi->fb_width, 50, fb_rgb(16, 16, 38));
-    cur_x = MARGIN;
-    cur_y = h - 50;
+    fb_rect(0, h - PANEL_H + 2, w, PANEL_H - 2, fb_rgb(16, 16, 38));
+
     text_scale = 3;
+    cur_x = 20;
+    cur_y = h - PANEL_H + 17;
     text_color = fb_rgb(190, 220, 255);
     print("PLASMA OS");
-    text_color = fb_rgb(130, 150, 190);
-    print("   CPUS ");
-    print_dec((UINT64)cpu_count + 1);
-    print("   TICKS ");
-    print_dec(ticks);
-    print("   MOUSE ");
-    print_dec((UINT64)mx);
-    print(",");
-    print_dec((UINT64)my);
 
-    cur_x = MARGIN;
-    cur_y = h - 22;
-    text_scale = 2;
-    text_color = fb_rgb(90, 110, 150);
-    print("ESC HALT   CTRL+R REBOOT   CTRL+D FAULT DEMO");
-    if (bi->fb_width >= 1200) print("   CTRL+SHIFT+ALT+WIN+J SHUTDOWN");
+    clock_text(clock);
+    cur_x = w - 24 - 8 * 6 * 3;          /* right aligned HH:MM:SS */
+    text_color = fb_rgb(130, 150, 190);
+    print(clock);
 
     cur_x = sx; cur_y = sy; text_color = sc; text_scale = ss;
 }
@@ -3273,48 +3268,6 @@ static void worker_a(void) { slog("[worker] a\n"); for (;;) threads[1].counter++
 static void worker_b(void) { slog("[worker] b\n"); for (;;) threads[2].counter++; }
 static void worker_c(void) { slog("[worker] c\n"); for (;;) threads[3].counter++; }
 
-static void render_threads(void)
-{
-    UINT32 save_x = cur_x, save_y = cur_y, save_c = text_color, save_s = text_scale;
-    UINT32 rows = (UINT32)nthreads;             /* one row per thread + switches */
-    UINT32 top = CONSOLE_Y + 100;
-    UINT32 avail = bi->fb_height > top + 70 ? bi->fb_height - 70 - top : 1;
-    UINT32 step = avail / rows;                 /* 60 px on 1080p, tighter below */
-    UINT32 y0;
-
-    if (step > 60) step = 60;
-    if (step < 40) step = 40;
-    y0 = bi->fb_height > 70 + rows * step ? bi->fb_height - 70 - rows * step : top;
-
-    for (int i = 1; i < nthreads; i++) {
-        UINT32 y = y0 + (UINT32)(i - 1) * step;
-        UINT64 c = threads[i].counter;
-        UINT32 bar = (UINT32)((c / 4096) % 600);
-
-        fb_rect(MARGIN, y - 8, bi->fb_width - 2 * MARGIN, step - 8, fb_rgb(10, 10, 20));
-        text_color = fb_rgb(150, 200, 255);
-        cur_x = MARGIN;
-        cur_y = y;
-        text_scale = 2;
-        print("THREAD ");
-        print_dec(i);
-        print("  ");
-        print_dec_pad(c, 9);
-        fb_rect(MARGIN, y + 24, bar, 8, fb_rgb(120, 90, 220));
-    }
-
-    text_color = fb_rgb(150, 200, 255);
-    cur_x = MARGIN;
-    cur_y = y0 + (UINT32)(nthreads - 1) * step;
-    text_scale = 2;
-    print("CONTEXT SWITCHES ");
-    print_dec_pad(switches, 7);
-
-    cur_x = save_x;
-    cur_y = save_y;
-    text_color = save_c;
-    text_scale = save_s;
-}
 
 /* ---- display change watcher ----
  * vbe_read(1/2/3) is the live mode of the adapter. If something changes it
@@ -3324,10 +3277,7 @@ static void render_threads(void)
 static void gfx_relayout(void)
 {
     desktop_draw();
-    gfx_header();
-    status_redraw();
     console_redraw();
-    render_threads();
     panel_text();
     cur_drawn = 0;
     cursor_draw();
@@ -3408,7 +3358,6 @@ void lapic_timer_irq(void)
         timer_logged = 1;
         slog("[kernel] lapic timer running\n");
     }
-    if ((ticks % 10) == 0) status_redraw();
 }
 
 /* scancode set 1 */
@@ -3547,7 +3496,7 @@ void keyboard_irq(void)
 
 void kmain(BOOT_INFO *info)
 {
-    UINT64 limit, cr3, cs;
+    UINT64 limit;
     void *probe;
 
     bi = info;
@@ -3572,8 +3521,7 @@ void kmain(BOOT_INFO *info)
     if (bi->kernel_base + bi->kernel_size > limit) limit = bi->kernel_base + bi->kernel_size;
     limit = ALIGN_UP(limit, 1ULL << 30);
 
-    cr3 = paging_init(limit);
-    cs = read_cs();
+    paging_init(limit);
     slog("[kernel] cr3 switched\n");
 
     /* allocator over the firmware memory map */
@@ -3582,7 +3530,6 @@ void kmain(BOOT_INFO *info)
     /* pixels go to a backbuffer from here on, and the desktop is drawn once */
     gfx_init();
     desktop_draw();
-    gfx_header();
 
     /* the firmware's storage stack is gone; drive the controller ourselves */
     disk_probe();
@@ -3605,21 +3552,6 @@ void kmain(BOOT_INFO *info)
     smp_start_aps();
     lapic_timer_calibrate();
 
-    /* state block */
-    text_color = fb_rgb(140, 240, 160);
-    cur_x = MARGIN;
-    cur_y = 110;
-    text_scale = 2;
-    print("PAGING ");
-    print_dec(limit >> 30);
-    print(" GIB IDENTITY MAPPED   CR3 ");
-    print_hex(cr3);
-    print("   CPL ");
-    print_dec(cs & 3);
-    print("\nHEAP AT ");
-    print_hex(heap_next);
-    print("   RSDP ");
-    print_hex(bi->rsdp);
 
     probe = kmalloc_pages(4);
     if (probe) {
@@ -3631,12 +3563,7 @@ void kmain(BOOT_INFO *info)
         slog("[kernel] allocated 4 pages, zeroed=");
         serial_putc(clean ? '1' : '0');
         slog("\n");
-        print("\nALLOC 4 PAGES AT ");
-        print_hex((UINT64)(UINTN)probe);
-        print(clean ? " - ZEROED" : " - DIRTY");
     }
-
-    status_redraw();
 
     console_clear();
     text_color = fb_rgb(235, 235, 245);
@@ -3714,7 +3641,6 @@ void kmain(BOOT_INFO *info)
 
             if (ticks - last_log >= 100) {
                 last_log = ticks;
-                render_threads();
                 cursor_restore();            /* lift the cursor before the repaint */
                 panel_text();
                 cursor_draw();

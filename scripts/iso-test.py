@@ -56,7 +56,7 @@ def main():
     try:
         qmp = QMP(SOCK, timeout=40)
         time.sleep(25)                      # firmware + shell prompt
-        type_text(qmp, "boot\n", delay=0.1)
+        type_text(qmp, "plasma\n", delay=0.1)
 
         deadline = time.time() + 70
         while time.time() < deadline:

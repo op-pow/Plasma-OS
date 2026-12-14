@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PlasmaOS kernel test.
 
-Boots the UEFI application, runs `boot` (which is one-way), and verifies from
+Boots the UEFI application, runs `plasma` (which is one-way), and verifies from
 serial output and the framebuffer that the kernel actually took over:
 
   1. the kernel entry stub was reached
@@ -83,10 +83,10 @@ def main():
         if not ready:
             raise SystemExit("shell never came up - see build/kernel-qemu.log")
 
-        print("running 'boot' (one way)")
+        print("running 'plasma' (one way)")
         type_text(qmp, "clear\n", delay=0.1)
         time.sleep(1.2)
-        type_text(qmp, "boot\n", delay=0.1)
+        type_text(qmp, "plasma\n", delay=0.1)
         time.sleep(8.0)
 
         print("typing into the kernel (PS/2 IRQ1)")

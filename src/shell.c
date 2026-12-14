@@ -252,7 +252,7 @@ const plasma_cmd plasma_cmds[] = {
     { "sync",    "sync",                        "flush all mounted volumes",          cmd_sync    },
     { "gop",     "gop [list|WxH|desktop|text]", "graphics modes + our own desktop",   cmd_gop     },
     { "gtest",   "gtest", "flash 1000 unique colours through the screen",        cmd_gtest   },
-    { "boot",    "boot",                        "hand the machine to the kernel",     cmd_boot    },
+    { "plasma",  "plasma",                      "start the Plasma OS desktop",        cmd_boot    },
     { "uname",   "uname",                       "show system identification",         cmd_uname   },
     { "whoami",  "whoami",                      "show current user",                  cmd_whoami  },
     { "history", "history",                     "show command history",               cmd_history },
