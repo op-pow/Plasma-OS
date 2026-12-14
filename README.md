@@ -45,12 +45,10 @@ Needs `clang`, `lld-link`, `make`. `make iso` additionally needs `xorriso`.
 ```sh
 make          # -> build/BOOTX64.EFI   (PE32+ EFI application, machine 0x8664)
 make test     # host unit tests for the pure logic (runs on Linux, no firmware)
-make esp      # -> build/esp/ + build/plasma-esp.img (64 MiB FAT32)
-make vbox     # -> build/plasma-os.vmdk for VirtualBox
-make iso      # -> build/plasma-os.iso (UEFI-bootable CD/DVD image)
 make esp      # -> build/esp/ + build/plasma-esp.img (64 MiB FAT32, superfloppy)
 make gpt      # -> build/plasma-gpt.img (GPT disk with a real ESP, 128 MiB)
-make iso      # -> build/plasma.iso (CD/DVD, read-only by design)
+make vbox     # -> build/plasma-os.vmdk for VirtualBox
+make iso      # -> build/plasma-os.iso (UEFI CD/DVD, read-only by design)
 make smoke    # boot it in QEMU/OVMF, type commands, save screenshots
 ```
 
@@ -85,9 +83,6 @@ Run `make iso` and attach `build/plasma-os.iso` to a VirtualBox optical drive.
 Enable EFI in the VM settings; the ISO contains an El Torito EFI boot image and
 starts the same `BOOTX64.EFI` shell as the disk image.
 
-Real hardware: write `build/plasma-esp.img` to a USB stick (`dd`), or copy
-`build/esp/EFI` onto any FAT32 EFI system partition and boot it (or drop
-`BOOTX64.EFI` into `EFI/BOOT/` and select it from the firmware boot menu).
 Real hardware: `make gpt` then
 `sudo dd if=build/plasma-gpt.img of=/dev/sdX bs=4M conv=fsync` (a partitioned
 disk is what most firmware wants), or `make esp` for the plain FAT32 image, or
@@ -128,13 +123,13 @@ scripts. This is a shell, not a POSIX userland.
 |---|---|---|---|---|
 | `make esp` | `build/plasma-esp.img` (64 MiB) | FAT32, superfloppy (no partition table) | yes | QEMU, USB sticks, quick tests |
 | `make gpt` | `build/plasma-gpt.img` (128 MiB) | GPT, one ESP (`fat32`, type `esp`) | yes | real hardware — the format firmware expects |
-| `make iso` | `build/plasma.iso` | ISO9660 + El Torito | **no** | CD/DVD boot, read-only rescue shell |
+| `make iso` | `build/plasma-os.iso` | ISO9660 + El Torito | **no** | CD/DVD boot, read-only rescue shell |
 
 Why the default is not an ISO: ISO9660 is read-only by definition, so half the
 shell (`touch`, `mkdir`, `cp`, `rm`) would be dead on arrival. Also, UEFI El
 Torito points at a **FAT filesystem image**, not at a `.EFI` binary — so an ISO
 still contains a FAT image; the ISO only adds a read-only wrapper around it.
-Verified on OVMF: an ISO boot shows the embedded 8 MB `efiboot.img` as `/boot`,
+Verified on OVMF: an ISO boot shows the embedded `efiboot.img` as `/boot`,
 does not expose the ISO9660 root at all (firmware has no ISO9660 driver), and
 every write fails with `read-only file system`.
 

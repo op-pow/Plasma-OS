@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from smoke import QMP, type_text  # noqa: E402
 
 BUILD = ROOT / "build"
-ISO = BUILD / "plasma.iso"
+ISO = BUILD / "plasma-os.iso"
 VARS = BUILD / "iso-test-vars.fd"
 SOCK = BUILD / "iso-qmp.sock"
 SERIAL = BUILD / "iso-serial.log"
@@ -32,7 +32,7 @@ OVMF_VARS = pathlib.Path("/usr/share/edk2/x64/OVMF_VARS.4m.fd")
 
 def main():
     if not ISO.exists():
-        sys.exit("build/plasma.iso missing - run make iso")
+        sys.exit("build/plasma-os.iso missing - run make iso")
     if not (BUILD / "BOOTX64.EFI").exists():
         sys.exit("build/BOOTX64.EFI missing - run make")
 
