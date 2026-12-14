@@ -316,6 +316,13 @@ Closed since the first kernel version:
   A 12x18 software cursor in white-on-black with the background under it saved
   and restored on every move, so it can be lifted and redrawn without leaving
   ghosts.
+- **Shutdown keybind** — `CTRL+SHIFT+ALT+WIN+J` powers the machine off for real
+  (ACPI S5: PM1a_CNT_BLK from the FADT with SLP_TYP 0 and SLP_EN set), no
+  reboot. The FADT field is at offset 0x40/0x44, not 0x34/0x38 — the 64-bit
+  FirmwareCtrl/Dsdt fields push the PM blocks 0x0C further than ACPI 1.0.
+  If no FADT answers it stops the CPU with `cli; hlt` and says so on serial.
+  The panel hint lists it, along with ESC (halt), CTRL+R (reboot) and
+  CTRL+D (fault demo).
 - **gtest** — type `gtest` in the kernel console and it floods the whole screen
   with 1000 distinct colours, one per frame, then puts the desktop back. The
   colours are unique by construction (i * an odd constant, masked to 24 bits is

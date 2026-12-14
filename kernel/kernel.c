@@ -907,7 +907,7 @@ static void smp_start_aps(void)
 static volatile UINT64 ticks;
 static volatile UINT64 irq1_count;
 static int timer_logged;
-static int shift_down, ctrl_down;
+static int shift_down, ctrl_down, alt_down, gui_down, gui_prefix;
 
 
 static UINT64 heap_next, heap_end, heap_pages_total, heap_pages_used;
@@ -2161,6 +2161,7 @@ static void panel_text(void)
     text_scale = 2;
     text_color = fb_rgb(90, 110, 150);
     print("ESC HALT   CTRL+R REBOOT   CTRL+D FAULT DEMO");
+    if (bi->fb_width >= 1200) print("   CTRL+SHIFT+ALT+WIN+J SHUTDOWN");
 
     cur_x = sx; cur_y = sy; text_color = sc; text_scale = ss;
 }
@@ -2790,6 +2791,35 @@ static const char KBD_SHIFT[128] = {
     [0x33]='<',[0x34]='>',[0x35]='?',
 };
 
+/* Hard shutdown: ACPI S5 through the PM1a control block the FADT names
+ * (SLP_TYP 0 with SLP_EN set), so the machine really powers off instead of
+ * resetting. Falls back to stopping the CPU if the firmware gave us no FADT. */
+static void poweroff(void)
+{
+    const UINT8 *rsdp = (const UINT8 *)(UINTN)bi->rsdp;
+    const UINT8 *fadt = 0;
+
+    if (rsdp && rsdp[0] == 'R' && rsdp[1] == 'S' && rsdp[2] == 'D')
+        fadt = acpi_find_table(rsdp, "FACP");
+
+    if (fadt) {
+        /* FADT: PM1a_CNT_BLK is at 0x40, PM1b_CNT_BLK at 0x44 (the 64-bit
+         * FirmwareCtrl/Dsdt fields push them 0x0C further than ACPI 1.0) */
+        UINT16 pm1a = (UINT16)(*(const UINT32 *)(fadt + 0x40) & 0xFFFF);
+        UINT16 pm1b = (UINT16)(*(const UINT32 *)(fadt + 0x44) & 0xFFFF);
+
+        slog("[acpi] pm1a_cnt "); slog_dec(pm1a);
+        slog(", pm1b_cnt "); slog_dec(pm1b);
+        slog("\n");
+        if (pm1a) outw(pm1a, 0x2000);        /* SLP_TYP 0 | SLP_EN */
+        if (pm1b) outw(pm1b, 0x2000);
+    }
+    if (!fadt) outw(0x604, 0x2000);          /* q35 default PM1a_CNT, as a last try */
+
+    slog("[kernel] power off did not take - halting the CPU\n");
+    for (;;) __asm__ __volatile__("cli; hlt");
+}
+
 void keyboard_irq(void)
 {
     UINT8 sc = inb(0x60);
@@ -2798,11 +2828,29 @@ void keyboard_irq(void)
     irq1_count++;
     lapic_write(0xB0, 0);                   /* EOI goes to the LAPIC now, not the PIC */
 
+    if (sc == 0xE0) { gui_prefix = 1; return; }
+    if (gui_prefix) {
+        gui_prefix = 0;
+        if (sc == 0x38) { alt_down = 1; return; }            /* right alt */
+        if (sc == 0xB8) { alt_down = 0; return; }
+        if (sc == 0x5B || sc == 0x5C) { gui_down = 1; return; }   /* win keys */
+        if (sc == 0xDB || sc == 0xDC) { gui_down = 0; return; }
+        return;                                             /* other extended */
+    }
+
     if (sc == 0x2A || sc == 0x36) { shift_down = 1; return; }
     if (sc == 0xAA || sc == 0xB6) { shift_down = 0; return; }
     if (sc == 0x1D) { ctrl_down = 1; return; }
     if (sc == 0x9D) { ctrl_down = 0; return; }
+    if (sc == 0x38) { alt_down = 1; return; }                /* left alt */
+    if (sc == 0xB8) { alt_down = 0; return; }
     if (sc & 0x80) return;                  /* key release */
+
+    /* CTRL+SHIFT+ALT+WIN+J: hard shutdown, not a reboot */
+    if (sc == 0x24 && shift_down && ctrl_down && alt_down && gui_down) {
+        slog("[kernel] ctrl+shift+alt+win+j -> power off\n");
+        poweroff();
+    }
 
     if (sc == 0x01) {                       /* ESC halts */
         slog("[kernel] halted by ESC\n");
