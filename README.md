@@ -1,5 +1,7 @@
 # Plasma-OS
 
+Main Developer: ![If you want to view this larger, right click this, open image in new tab, and then change the size parameter to 360.](https://avatars.githubusercontent.com/u/115497288?v=4&size=30)
+
 a uefi os that is super lightweight and plasma like.
 has: magic 8 ball app, and more defaults.
 no bloating.
