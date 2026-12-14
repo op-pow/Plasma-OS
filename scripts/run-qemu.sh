@@ -31,11 +31,12 @@ DISPLAY_ARGS=(-display gtk)
 if [ "$#" -gt 0 ]; then DISPLAY_ARGS=(); fi
 
 exec qemu-system-x86_64 \
-    -machine q35 $ACCEL \
+    -machine q35 $ACCEL -smp 4 \
     -m 512 \
     -drive if=pflash,format=raw,readonly=on,file="$CODE" \
     -drive if=pflash,format=raw,file="$VARS" \
-    -drive format=raw,file=fat:rw:"$PWD/build/esp" \
+    -drive format=raw,file="$PWD/build/plasma-esp.img" \
+    -drive format=raw,file="$PWD/build/data.img",if=ide,index=1 \
     -net none \
     -vga std \
     "${DISPLAY_ARGS[@]}" "$@"

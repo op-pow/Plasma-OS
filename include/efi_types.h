@@ -125,6 +125,14 @@ typedef enum {
     EfiMaxMemoryType
 } EFI_MEMORY_TYPE;
 
+/* EFI_ALLOCATE_TYPE for AllocatePages */
+typedef enum {
+    AllocateAnyPages,
+    AllocateMaxAddress,
+    AllocateAddress,
+    MaxAllocateType
+} EFI_ALLOCATE_TYPE;
+
 typedef struct {
     UINT32 Type;
     UINT32 Pad;

@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""PlasmaOS kernel test.
+
+Boots the UEFI application, runs `boot` (which is one-way), and verifies from
+serial output and the framebuffer that the kernel actually took over:
+
+  1. the kernel entry stub was reached
+  2. it built its own page tables and switched CR3
+  3. it loaded its own IDT
+  4. a real divide-by-zero raised vector 0 and OUR handler caught it
+  5. the screen is a 1920x1080 framebuffer with our own text on it (the
+     EDID says 1920x1080 and the kernel sets that mode itself)
+
+Exit code 0 means every check passed.
+"""
+import re
+import pathlib
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+from smoke import QMP, type_text  # noqa: E402
+from PIL import Image  # noqa: E402
+
+BUILD = ROOT / "build"
+ESP = BUILD / "esp"
+VARS = BUILD / "kernel-vars.fd"
+SOCK = BUILD / "kernel-qmp.sock"
+SERIAL = BUILD / "kernel-serial.log"
+OVMF_CODE = pathlib.Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd")
+OVMF_VARS = pathlib.Path("/usr/share/edk2/x64/OVMF_VARS.4m.fd")
+
+
+def black_fraction(path):
+    with Image.open(path) as img:
+        rgb = img.convert("RGB")
+        total = rgb.size[0] * rgb.size[1]
+        return sum(1 for p in rgb.get_flattened_data() if p == (0, 0, 0)) / total
+
+
+def main():
+    if not (BUILD / "BOOTX64.EFI").exists():
+        sys.exit("build/BOOTX64.EFI missing - run make")
+
+    subprocess.run([str(ROOT / "scripts" / "mkesp.sh")], check=True,
+                   stdout=subprocess.DEVNULL)
+    shutil.copyfile(OVMF_VARS, VARS)
+    SOCK.unlink(missing_ok=True)
+    SERIAL.unlink(missing_ok=True)
+
+    accel = ["-accel", "kvm"] if pathlib.Path("/dev/kvm").exists() else ["-accel", "tcg"]
+    cmd = [
+        "qemu-system-x86_64", "-machine", "q35", *accel, "-smp", "4", "-m", "512",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
+        "-drive", f"if=pflash,format=raw,file={VARS}",
+        "-drive", f"format=raw,file={BUILD / 'plasma-esp.img'}",
+        "-net", "none", "-device", "VGA,edid=on,xres=1920,yres=1080", "-display", "none",
+        "-serial", f"file:{SERIAL}",
+        "-qmp", f"unix:{SOCK},server=on,wait=off",
+    ]
+    log = open(BUILD / "kernel-qemu.log", "w")
+    qemu = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+
+    try:
+        qmp = QMP(SOCK, timeout=40)
+        probe = BUILD / "kernel-probe.ppm"
+        last, stable, ready = None, 0, False
+        deadline = time.time() + 150
+        while time.time() < deadline:
+            qmp.screendump(probe)
+            frac = black_fraction(probe)
+            sig = (round(frac, 3), probe.stat().st_size)
+            stable = stable + 1 if (frac > 0.85 and sig == last) else 0
+            last = sig
+            if stable >= 2:
+                ready = True
+                break
+            time.sleep(1.0)
+        if not ready:
+            raise SystemExit("shell never came up - see build/kernel-qemu.log")
+
+        print("running 'boot' (one way)")
+        type_text(qmp, "clear\n", delay=0.1)
+        time.sleep(1.2)
+        type_text(qmp, "boot\n", delay=0.1)
+        time.sleep(8.0)
+
+        print("typing into the kernel (PS/2 IRQ1)")
+        type_text(qmp, "hello kernel\n", delay=0.12)
+        time.sleep(1.5)
+        print("nudging the ps/2 mouse through QMP")
+        for _ in range(6):
+            qmp.cmd("input-send-event", {"events": [
+                {"type": "rel", "data": {"axis": "x", "value": 10}},
+                {"type": "rel", "data": {"axis": "y", "value": 6}}]})
+            time.sleep(0.05)
+        time.sleep(1.0)
+
+        print("typing 60 newlines to force the console to scroll")
+        type_text(qmp, "\n" * 60, delay=0.02)
+        time.sleep(2.0)
+
+        ppm = BUILD / "kernel1.ppm"
+        qmp.screendump(ppm)
+        with Image.open(ppm) as img:
+            size = img.size
+        png = BUILD / "kernel1.png"
+        Image.open(ppm).save(png)
+        print(f"screenshot: {size[0]}x{size[1]} -> {png}")
+
+        qmp.cmd("quit")
+    finally:
+        try:
+            qemu.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            qemu.kill()
+
+    serial = SERIAL.read_text(errors="replace") if SERIAL.exists() else ""
+
+    progress = [tuple(int(x) for x in m) for m in
+                re.findall(r"\[threads\] (\d+) (\d+) (\d+) sw=(\d+)", serial)]
+    threads_progress = any(a > 0 and b > 0 and c > 0 for a, b, c, _ in progress)
+    switches_seen = any(sw > 0 for *_, sw in progress)
+
+    def vfs_matches(path, label):
+        # the kernel's size + byte sum must equal the file that went into the image
+        f = ESP / path
+        if not f.exists():
+            return False
+        data = f.read_bytes()
+        m = re.search(rf"\[vfs\] {re.escape(label)} size=(\d+) sum=(\d+)", serial)
+        return bool(m) and int(m.group(1)) == len(data) and int(m.group(2)) == (sum(data) & 0xFFFFFFFF)
+
+    cr3s = re.findall(r"\[proc\] task \w+ loading ring 3 at 0x40000000, cr3 (\d+)", serial)
+    cr3_distinct = len(set(cr3s)) >= 2
+
+    vfs_readme = vfs_matches("README.MD", "/README.MD")
+    vfs_nested = vfs_matches("EFI/BOOT/BOOTX64.EFI", "/EFI/BOOT/BOOTX64.EFI")
+
+    checks = [
+        ("kernel entry reached", "[kernel] entry reached" in serial),
+        ("page tables + CR3 switched", "[kernel] cr3 switched" in serial),
+        ("local APIC located and enabled", "[kernel] lapic base" in serial),
+        ("IOAPIC routed keyboard to gsi1", "keyboard on gsi1" in serial),
+        ("LAPIC timer calibrated and periodic", "hz, timer now 100 hz via apic" in serial),
+        ("LAPIC timer interrupts firing", "[kernel] lapic timer running" in serial),
+        ("bump allocator returned zeroed pages", "allocated 4 pages, zeroed=1" in serial),
+        ("keyboard IRQ (via IOAPIC) delivered keystrokes", "[typed] hello kernel" in serial),
+        ("AHCI controller found, drive on port 0", "[disk] ahci port 0" in serial),
+        ("AHCI DMA read produced a valid FAT32 BPB", "[disk] fat at" in serial),
+        ("FAT32 root directory parsed in kernel", "EFI/" in serial and "README.MD" in serial),
+        ("VFS read /README.MD byte for byte (size + checksum match host)", vfs_readme),
+        ("VFS resolved nested path /EFI/BOOT/BOOTX64.EFI", vfs_nested),
+        ("preemptive scheduler started 5 threads", "[kernel] scheduler: 5 threads" in serial),
+        ("all three threads made progress", threads_progress),
+        ("context switches observed", switches_seen),
+        ("own GDT + TSS loaded", "ring 3 segments ready" in serial),
+        ("two ring 3 processes ran with distinct CR3 values", cr3_distinct),
+        ("ring 3 task exited through a syscall", "[user] sys_exit" in serial),
+        ("two processes share VA 0x40000000 with different physical pages",
+         "[proc] value 65" in serial and "[proc] value 66" in serial),
+        ("each process got its own CR3", serial.count("[proc] task") >= 2),
+        ("console scrolled instead of clearing", "[console] scrolled" in serial),
+        ("monitor mode read from the firmware: 1920x1080", "[kernel] entry reached, monitor mode 1920x1080" in serial),
+        ("own modeset: 1920x1080x32 through bochs dispi", "[gfx] own modeset 1920x1080x32" in serial),
+        ("backbuffer for the compositor", "[gfx] backbuffer" in serial),
+        ("ps/2 mouse moved the cursor", "[mouse] moved after" in serial),
+        ("framebuffer follows the monitor: 1920x1080", size == (1920, 1080)),
+    ]
+
+    print()
+    for name, ok in checks:
+        print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
+
+    if not all(ok for _, ok in checks):
+        print("\n--- serial ---")
+        print(serial[-1500:])
+        return 1
+
+    print("\nall kernel checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

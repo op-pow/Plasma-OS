@@ -21,16 +21,29 @@ LDFLAGS = /machine:x64 /subsystem:efi_application /entry:efi_main \
           /nodefaultlib /out:$(EFI) /debug:none
 
 HOSTFLAGS = -std=c11 -O1 -g -Wall -Wextra -DPLASMA_HOST -Iinclude
-HOST_SRCS = tests/host_test.c src/lib.c src/format.c src/tokenize.c src/path.c
+HOST_SRCS = tests/host_test.c src/lib.c src/format.c src/tokenize.c src/path.c src/vfs.c src/eightball.c
 HOSTBIN   = $(BUILD)/host_test
 
+# freestanding kernel, embedded into the EFI application as a C array
+KERNEL_BLOB = $(BUILD)/kernel_blob.c
+
 all: $(EFI)
+
+$(KERNEL_BLOB): kernel/kernel.c kernel/ap.S kernel/link.ld scripts/mkkernel.sh scripts/embed.py $(wildcard include/*.h)
+	@mkdir -p $(BUILD)
+	./scripts/mkkernel.sh
+
+$(BUILD)/kernel_blob.obj: $(KERNEL_BLOB)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+OBJS += $(BUILD)/kernel_blob.obj
 
 $(BUILD)/%.obj: src/%.c $(wildcard include/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(EFI): $(OBJS)
+$(EFI): $(OBJS) $(KERNEL_BLOB)
 	$(LD) $(LDFLAGS) $(OBJS)
 	@ls -l $(EFI)
 
@@ -50,10 +63,33 @@ vbox: $(EFI)
 iso: $(EFI)
 	./scripts/mkiso.sh
 
+# Real GPT disk with a standards-compliant ESP: boots on hardware that ignores
+# superfloppy volumes. Writable.
+gpt: $(EFI)
+	./scripts/mkgpt.sh
+
+# CD/DVD image (El Torito). Boots everywhere an optical drive exists, but the
+# medium is read-only, so writes inside the shell fail by design.
+iso: $(EFI)
+	./scripts/mkiso.sh
+
+# boot PlasmaOS in QEMU with a window; ARGS="-nographic" for serial only
+run: $(EFI)
+	./scripts/run-qemu.sh $(ARGS)
+
+# boot the kernel from the CD image: ATAPI + ISO9660 instead of AHCI + FAT32
+iso-test: $(EFI) iso
+	python3 ./scripts/iso-test.py
+
 smoke: $(EFI)
 	./scripts/smoke.sh
+
+# boot the kernel: firmware -> loader -> ExitBootServices -> ring 0
+kernel-test: $(EFI)
+	python3 ./scripts/kernel-test.py
 
 clean:
 	rm -rf $(BUILD)
 
 .PHONY: all test esp vbox iso smoke clean
+.PHONY: all test run esp gpt iso smoke kernel-test iso-test clean

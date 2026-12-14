@@ -144,7 +144,24 @@ static int read_line(CHAR16 *buf, UINTN cap, UINTN col0, UINTN row0, UINTN cols)
     }
 }
 
-static const plasma_cmd *find_command(const CHAR16 *name)
+/* Prompt + read one line, reusing the shell's line editor. Used by commands
+ * that want to run an interactive session (e.g. 8ball). */
+int shell_read_line(const char *prompt, CHAR16 *buf, UINTN cap)
+{
+    UINTN cols = console_cols();
+
+    con_set_color(EFI_LIGHTCYAN, EFI_BLACK);
+    kprintf("%s", prompt ? prompt : "");
+    con_reset_color();
+    con_flush();
+
+    UINTN col0 = (UINTN)g.out->Mode->CursorColumn;
+    UINTN row0 = (UINTN)g.out->Mode->CursorRow;
+
+    return read_line(buf, cap, col0, row0, cols);
+}
+
+const plasma_cmd *shell_find_command(const CHAR16 *name)
 {
     CHAR16 wide[32];
 
@@ -191,7 +208,7 @@ void shell_run(void)
         UINTN argc = plasma_split(line, argv, PLASMA_MAXARGS);
         if (argc == 0) continue;
 
-        const plasma_cmd *cmd = find_command(argv[0]);
+        const plasma_cmd *cmd = shell_find_command(argv[0]);
         if (!cmd) {
             unknown_command(argv[0]);
         } else {
@@ -204,24 +221,38 @@ void shell_run(void)
 }
 
 const plasma_cmd plasma_cmds[] = {
+    { "8ball",   "8ball [question]",            "ask the magic 8 ball a question",    cmd_eightball },
     { "help",    "help",                        "list commands",                      cmd_help    },
     { "ls",      "ls [-l] [-a] [path]",         "list directory contents",            cmd_ls      },
     { "cd",      "cd [path]",                   "change directory ('~' = volume root)", cmd_cd    },
     { "pwd",     "pwd",                         "print working directory",            cmd_pwd     },
     { "cat",     "cat file...",                 "print file contents",                cmd_cat     },
+    { "head",    "head [-n N] file",            "print the first N lines",            cmd_head    },
+    { "tail",    "tail [-n N] file",            "print the last N lines",             cmd_tail    },
+    { "wc",      "wc file...",                  "count lines, words and bytes",       cmd_wc      },
+    { "grep",    "grep [-n] pattern file...",   "search lines for a pattern",         cmd_grep    },
+    { "hexdump", "hexdump file",                "hex + ascii dump of a file",         cmd_hexdump },
     { "echo",    "echo [args...]",              "print arguments",                    cmd_echo    },
     { "mkdir",   "mkdir dir",                   "create a directory",                 cmd_mkdir   },
     { "rm",      "rm path",                     "delete a file or empty directory",   cmd_rm      },
+    { "rmdir",   "rmdir dir",                   "delete an empty directory",          cmd_rmdir   },
     { "cp",      "cp src dst",                  "copy a file",                        cmd_cp      },
     { "mv",      "mv src dst",                  "move a file (copy + delete)",        cmd_mv      },
     { "touch",   "touch file",                  "create an empty file",               cmd_touch   },
     { "tree",    "tree [path] [depth]",         "recursive directory listing",        cmd_tree    },
     { "stat",    "stat path",                   "show size, attributes and time",     cmd_stat    },
-    { "df",      "df",                          "show volume size and free space",    cmd_df      },
-    { "mount",   "mount",                       "list file system volumes",           cmd_mount   },
+    { "df",      "df",                          "free/total space per mount",         cmd_df      },
+    { "mount",   "mount [fsN] [path]",          "list or attach a volume under /mnt", cmd_mount   },
+    { "umount",  "umount <mountpoint>",         "detach a mounted volume",            cmd_umount  },
+    { "lsvol",   "lsvol",                       "list firmware volumes",              cmd_lsvol   },
     { "free",    "free",                        "show firmware memory usage",         cmd_free    },
     { "memmap",  "memmap",                      "dump the firmware memory map",       cmd_memmap  },
     { "date",    "date",                        "show firmware realtime clock",       cmd_date    },
+    { "uptime",  "uptime",                      "show platform uptime",               cmd_uptime  },
+    { "sync",    "sync",                        "flush all mounted volumes",          cmd_sync    },
+    { "gop",     "gop [list|WxH|desktop|text]", "graphics modes + our own desktop",   cmd_gop     },
+    { "gtest",   "gtest", "flash 1000 unique colours through the screen",        cmd_gtest   },
+    { "boot",    "boot",                        "hand the machine to the kernel",     cmd_boot    },
     { "uname",   "uname",                       "show system identification",         cmd_uname   },
     { "whoami",  "whoami",                      "show current user",                  cmd_whoami  },
     { "history", "history",                     "show command history",               cmd_history },

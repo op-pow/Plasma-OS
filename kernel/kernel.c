@@ -1,0 +1,3080 @@
+/* PlasmaOS kernel - our own code in ring 0, no firmware services.
+ *
+ * The UEFI application has already called ExitBootServices by the time _start
+ * runs: every firmware call from here on would be illegal. So this file is
+ * self-contained: own stack, own page tables, own IDT, own interrupt
+ * controllers, own keyboard driver, own allocator, own font.
+ */
+#include "bootinfo.h"
+
+#define ALIGN_UP(x, a)  (((x) + ((UINT64)(a) - 1)) & ~((UINT64)(a) - 1))
+#define MAX_PD          64          /* 64 GiB of 2 MiB pages */
+#define COM1            0x3F8
+#define MARGIN          40
+#define CONSOLE_Y       320
+
+#define MSR_APIC_BASE   0x1B
+
+static BOOT_INFO *bi;
+
+/* ---------------- MSR access (apic base lives here) ---------------- */
+
+static UINT64 read_msr(UINT32 msr)
+{
+    UINT32 lo, hi;
+
+    __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((UINT64)hi << 32) | lo;
+}
+
+static void write_msr(UINT32 msr, UINT64 value)
+{
+    __asm__ __volatile__("wrmsr" : : "c"(msr),
+                         "a"((UINT32)value), "d"((UINT32)(value >> 32)));
+}
+
+/* ---------------- port I/O ---------------- */
+
+static void outb(UINT16 port, UINT8 value)
+{
+    __asm__ __volatile__("outb %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static UINT8 inb(UINT16 port)
+{
+    UINT8 value;
+
+    __asm__ __volatile__("inb %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+/* ---------------- serial: the debug channel after firmware is gone ---------------- */
+
+static void serial_init(void)
+{
+    outb(COM1 + 1, 0x00);
+    outb(COM1 + 3, 0x80);
+    outb(COM1 + 0, 0x01);      /* 115200 baud */
+    outb(COM1 + 1, 0x00);
+    outb(COM1 + 3, 0x03);
+    outb(COM1 + 2, 0xC7);
+    outb(COM1 + 4, 0x0B);
+}
+
+static void serial_putc(char c)
+{
+    while (!(inb(COM1 + 5) & 0x20)) { }
+    outb(COM1, (UINT8)c);
+}
+
+static void slog(const char *s)
+{
+    while (*s) serial_putc(*s++);
+}
+
+static void slog_dec(UINT64 v)
+{
+    char buf[24];
+    int i = 0;
+
+    if (!v) { serial_putc('0'); return; }
+    while (v && i < 23) { buf[i++] = (char)('0' + (v % 10)); v /= 10; }
+    while (i--) serial_putc(buf[i]);
+}
+
+/* ---------------- framebuffer ---------------- */
+
+static volatile int fb_dirty;      /* pixels changed since the last present */
+
+static UINT32 fb_rgb(UINT8 r, UINT8 g, UINT8 b)
+{
+    if (bi->fb_bgr) return ((UINT32)r << 16) | ((UINT32)g << 8) | (UINT32)b;
+    return ((UINT32)b << 16) | ((UINT32)g << 8) | (UINT32)r;
+}
+
+static void fb_rect(UINT32 x, UINT32 y, UINT32 w, UINT32 h, UINT32 color)
+{
+    for (UINT32 j = 0; j < h; j++) {
+        UINT32 py = y + j;
+        UINT32 *row;
+
+        if (py >= bi->fb_height) break;
+        row = (UINT32 *)(UINTN)bi->fb_base + (UINT64)py * bi->fb_stride;
+        for (UINT32 i = 0; i < w; i++) {
+            UINT32 px = x + i;
+            if (px >= bi->fb_width) break;
+            row[px] = color;
+        }
+        fb_dirty = 1;
+    }
+}
+
+static void fb_clear(UINT32 color)
+{
+    fb_rect(0, 0, bi->fb_width, bi->fb_height, color);
+}
+
+/* Move a band of framebuffer rows up by dy pixels and blank the exposed rows,
+ * so the console scrolls instead of being wiped. */
+static void fb_scroll(UINT32 x, UINT32 y, UINT32 w, UINT32 h, UINT32 dy)
+{
+    UINT32 stride = bi->fb_stride;
+    UINT32 *base = (UINT32 *)(UINTN)bi->fb_base;
+
+    if (dy >= h) {
+        fb_rect(x, y, w, h, fb_rgb(10, 10, 20));
+        return;
+    }
+
+    for (UINT32 row = 0; row + dy < h; row++) {
+        UINT32 *src = base + (UINT64)(y + row + dy) * stride + x;
+        UINT32 *dst = base + (UINT64)(y + row) * stride + x;
+
+        for (UINT32 i = 0; i < w; i++) dst[i] = src[i];
+    }
+    fb_rect(x, y + h - dy, w, dy, fb_rgb(10, 10, 20));
+    fb_dirty = 1;
+}
+
+/* ---------------- 5x7 font, bit 0 = top row ---------------- */
+
+static const UINT8 FONT[][5] = {
+    { 0x7E, 0x11, 0x11, 0x11, 0x7E }, /* A */
+    { 0x7F, 0x49, 0x49, 0x49, 0x36 }, /* B */
+    { 0x3E, 0x41, 0x41, 0x41, 0x22 }, /* C */
+    { 0x7F, 0x41, 0x41, 0x22, 0x1C }, /* D */
+    { 0x7F, 0x49, 0x49, 0x49, 0x41 }, /* E */
+    { 0x7F, 0x09, 0x09, 0x09, 0x01 }, /* F */
+    { 0x3E, 0x41, 0x49, 0x49, 0x7A }, /* G */
+    { 0x7F, 0x08, 0x08, 0x08, 0x7F }, /* H */
+    { 0x00, 0x41, 0x7F, 0x41, 0x00 }, /* I */
+    { 0x20, 0x40, 0x41, 0x3F, 0x01 }, /* J */
+    { 0x7F, 0x08, 0x14, 0x22, 0x41 }, /* K */
+    { 0x7F, 0x40, 0x40, 0x40, 0x40 }, /* L */
+    { 0x7F, 0x02, 0x0C, 0x02, 0x7F }, /* M */
+    { 0x7F, 0x04, 0x08, 0x10, 0x7F }, /* N */
+    { 0x3E, 0x41, 0x41, 0x41, 0x3E }, /* O */
+    { 0x7F, 0x09, 0x09, 0x09, 0x06 }, /* P */
+    { 0x3E, 0x41, 0x51, 0x21, 0x5E }, /* Q */
+    { 0x7F, 0x09, 0x19, 0x29, 0x46 }, /* R */
+    { 0x46, 0x49, 0x49, 0x49, 0x31 }, /* S */
+    { 0x01, 0x01, 0x7F, 0x01, 0x01 }, /* T */
+    { 0x3F, 0x40, 0x40, 0x40, 0x3F }, /* U */
+    { 0x1F, 0x20, 0x40, 0x20, 0x1F }, /* V */
+    { 0x3F, 0x40, 0x38, 0x40, 0x3F }, /* W */
+    { 0x63, 0x14, 0x08, 0x14, 0x63 }, /* X */
+    { 0x07, 0x08, 0x70, 0x08, 0x07 }, /* Y */
+    { 0x61, 0x51, 0x49, 0x45, 0x43 }, /* Z */
+    { 0x3E, 0x51, 0x49, 0x45, 0x3E }, /* 0 */
+    { 0x00, 0x42, 0x7F, 0x40, 0x00 }, /* 1 */
+    { 0x42, 0x61, 0x51, 0x49, 0x46 }, /* 2 */
+    { 0x21, 0x41, 0x45, 0x4B, 0x31 }, /* 3 */
+    { 0x18, 0x14, 0x12, 0x7F, 0x10 }, /* 4 */
+    { 0x27, 0x45, 0x45, 0x45, 0x39 }, /* 5 */
+    { 0x3C, 0x4A, 0x49, 0x49, 0x30 }, /* 6 */
+    { 0x01, 0x71, 0x09, 0x05, 0x03 }, /* 7 */
+    { 0x36, 0x49, 0x49, 0x49, 0x36 }, /* 8 */
+    { 0x06, 0x49, 0x49, 0x29, 0x1E }, /* 9 */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* space */
+    { 0x00, 0x03, 0x03, 0x00, 0x00 }, /* . */
+    { 0x08, 0x08, 0x08, 0x08, 0x08 }, /* - */
+    { 0x00, 0x36, 0x00, 0x36, 0x00 }, /* : */
+    { 0x20, 0x10, 0x08, 0x04, 0x02 }, /* / */
+    { 0x00, 0x41, 0x22, 0x14, 0x08 }, /* > */
+    { 0x08, 0x14, 0x22, 0x41, 0x00 }, /* < */
+    { 0x14, 0x14, 0x14, 0x14, 0x14 }, /* = */
+    { 0x00, 0x1C, 0x22, 0x41, 0x00 }, /* ( */
+    { 0x00, 0x41, 0x22, 0x1C, 0x00 }, /* ) */
+    { 0x08, 0x08, 0x3E, 0x08, 0x08 }, /* + */
+    { 0x23, 0x13, 0x08, 0x64, 0x62 }, /* % */
+    { 0x00, 0x00, 0x7F, 0x00, 0x00 }, /* | */
+    { 0x00, 0x50, 0x30, 0x00, 0x00 }, /* ? */
+    { 0x00, 0x07, 0x00, 0x00, 0x00 }, /* ' */
+    { 0x20, 0x50, 0x48, 0x44, 0x20 }, /* ! */
+    { 0x42, 0x25, 0x18, 0x25, 0x42 }, /* * */
+};
+
+#define GLYPH_COUNT ((int)(sizeof FONT / sizeof FONT[0]))
+
+static int glyph_index(char c)
+{
+    if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= '0' && c <= '9') return 26 + (c - '0');
+
+    switch (c) {
+    case ' ': return 36;
+    case '.': return 37;
+    case ',': return 37;
+    case '-': return 38;
+    case ':': return 39;
+    case ';': return 39;
+    case '/': return 40;
+    case '\\': return 40;
+    case '>': return 41;
+    case '<': return 42;
+    case '=': return 43;
+    case '(': return 44;
+    case '[': return 44;
+    case ')': return 45;
+    case ']': return 45;
+    case '+': return 46;
+    case '%': return 47;
+    case '|': return 48;
+    case '?': return 49;
+    case '\'': return 50;
+    case '!': return 51;
+    case '*': return 52;
+    default:  return 36;
+    }
+}
+
+static UINT32 cur_x = MARGIN, cur_y = 24;
+static UINT32 text_color;
+static UINT32 text_scale = 4;
+
+static void put_char(char c)
+{
+    int gi = glyph_index(c);
+
+    if (gi < 0 || gi >= GLYPH_COUNT) gi = 36;
+
+    for (int col = 0; col < 5; col++) {
+        UINT8 bits = FONT[gi][col];
+
+        for (int row = 0; row < 7; row++) {
+            if (!(bits & (1u << row))) continue;
+            fb_rect(cur_x + (UINT32)col * text_scale,
+                    cur_y + (UINT32)row * text_scale,
+                    text_scale, text_scale, text_color);
+        }
+    }
+    cur_x += 6 * text_scale;
+}
+
+static int nthreads;
+static void console_clamp(void);
+
+/* The thread bars sit at the bottom of the screen; the console stops above
+ * them so text never runs underneath. Same numbers render_threads uses. */
+static UINT32 console_bottom(void)
+{
+    UINT32 rows = nthreads > 1 ? (UINT32)nthreads : 1;
+    UINT32 top = CONSOLE_Y + 100;
+    UINT32 avail = bi->fb_height > top + 70 ? bi->fb_height - 70 - top : 1;
+    UINT32 step = avail / rows;
+    UINT32 y0;
+
+    if (step > 60) step = 60;
+    if (step < 40) step = 40;
+    y0 = bi->fb_height > 70 + rows * step ? bi->fb_height - 70 - rows * step : top;
+    return y0 - 10;
+}
+
+static void print(const char *s)
+{
+    while (*s) {
+        if (*s == '\n') {
+            cur_x = MARGIN;
+            cur_y += 7 * text_scale + 10;
+            console_clamp();
+        } else {
+            put_char(*s);
+        }
+        s++;
+    }
+}
+
+static void print_dec(UINT64 v)
+{
+    char buf[24];
+    int i = 0;
+
+    if (!v) { put_char('0'); return; }
+    while (v && i < 23) { buf[i++] = (char)('0' + (v % 10)); v /= 10; }
+    while (i--) put_char(buf[i]);
+}
+
+static void print_dec_pad(UINT64 v, int width)
+{
+    char buf[24];
+    int i = 0;
+
+    while (v && i < 23) { buf[i++] = (char)('0' + (v % 10)); v /= 10; }
+    for (int k = i; k < width; k++) put_char('0');
+    while (i--) put_char(buf[i]);
+}
+
+static void print_hex(UINT64 v)
+{
+    char buf[19];
+    int i = 0;
+
+    print("0x");
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        UINT8 nibble = (UINT8)((v >> shift) & 0xF);
+        buf[i++] = (char)(nibble < 10 ? '0' + nibble : 'A' + (nibble - 10));
+    }
+    buf[i] = 0;
+    print(buf);
+}
+
+/* ---------------- our own page tables ---------------- */
+
+static UINT64 pml4[512] __attribute__((aligned(4096)));
+static UINT64 pdpt[512] __attribute__((aligned(4096)));
+static UINT64 pd[MAX_PD][512] __attribute__((aligned(4096)));
+static int    pd_used;
+
+static void map_2m(UINT64 addr)
+{
+    UINT64 idx = (addr >> 30) & 511;
+    UINT64 *table;
+
+    if (!(pdpt[idx] & 1)) {
+        if (pd_used >= MAX_PD) return;
+        for (int i = 0; i < 512; i++) pd[pd_used][i] = 0;
+        pdpt[idx] = (UINT64)(UINTN)pd[pd_used] | 0x3;
+        pd_used++;
+    }
+
+    table = (UINT64 *)(UINTN)(pdpt[idx] & ~0xFFFULL);
+    table[(addr >> 21) & 511] = (addr & ~0x1FFFFFULL) | 0x83;
+}
+
+static UINT64 paging_init(UINT64 limit)
+{
+    for (UINT64 a = 0; a < limit; a += 0x200000ULL) map_2m(a);
+
+    pml4[0] = (UINT64)(UINTN)pdpt | 0x3;
+    __asm__ __volatile__("mov %0, %%cr3" : : "r"((UINT64)(UINTN)pml4) : "memory");
+    return (UINT64)(UINTN)pml4;
+}
+
+/* ---------------- our own IDT + interrupt stubs ---------------- */
+
+typedef struct {
+    UINT16 off_lo;
+    UINT16 selector;
+    UINT8  ist;
+    UINT8  attributes;
+    UINT16 off_mid;
+    UINT32 off_hi;
+    UINT32 zero;
+} __attribute__((packed)) IDT_GATE;
+
+static IDT_GATE idt[256] __attribute__((aligned(16)));
+
+void kfault(UINT64 vector);
+void kmain(BOOT_INFO *info);
+void timer_irq(void);
+void lapic_timer_irq(void);
+
+extern void isr_div0(void);
+extern void isr_gp(void);
+extern void isr_default(void);
+extern void irq0_stub(void);
+extern void irq1_stub(void);
+extern void lapic_stub(void);
+extern void syscall_stub(void);
+
+void syscall_handler(UINT64 *frame);
+
+/* Entry point. The loader calls us with the Microsoft x64 convention (the UEFI
+ * application is MS ABI), so the boot info arrives in RCX; reload RSP from it,
+ * switch to the SysV convention and jump into C. */
+__asm__(
+".intel_syntax noprefix\n"
+".global _start\n"
+"_start:\n"
+"    mov rbx, rcx\n"
+"    mov rsp, qword ptr [rbx + 8]\n"
+"    and rsp, -16\n"
+"    mov rdi, rbx\n"
+"    call kmain\n"
+"1:  hlt\n"
+"    jmp 1b\n"
+".att_syntax prefix\n"
+);
+
+/* Exception trampolines: report and halt, never return. */
+__asm__(
+".intel_syntax noprefix\n"
+".global isr_div0\n"
+"isr_div0:\n"
+"    and rsp, -16\n"
+"    mov edi, 0\n"
+"    call kfault\n"
+"    hlt\n"
+".global isr_gp\n"
+"isr_gp:\n"
+"    and rsp, -16\n"
+"    mov edi, 13\n"
+"    call kfault\n"
+"    hlt\n"
+".global isr_default\n"
+"isr_default:\n"
+"    and rsp, -16\n"
+"    mov edi, 255\n"
+"    call kfault\n"
+"    hlt\n"
+/* IRQ trampolines: these DO return, so every register has to survive. */
+".global irq0_stub\n"
+"irq0_stub:\n"
+"    push rax\n push rcx\n push rdx\n push rbx\n push rbp\n push rsi\n push rdi\n"
+"    push r8\n  push r9\n  push r10\n push r11\n push r12\n push r13\n push r14\n push r15\n"
+"    mov rbp, rsp\n"
+"    and rsp, -16\n"
+"    call timer_irq\n"
+"    mov rsp, rbp\n"
+"    pop r15\n pop r14\n pop r13\n pop r12\n pop r11\n pop r10\n pop r9\n pop r8\n"
+"    pop rdi\n pop rsi\n pop rbp\n pop rbx\n pop rdx\n pop rcx\n pop rax\n"
+"    iretq\n"
+".global irq1_stub\n"
+"irq1_stub:\n"
+"    push rax\n push rcx\n push rdx\n push rbx\n push rbp\n push rsi\n push rdi\n"
+"    push r8\n  push r9\n  push r10\n push r11\n push r12\n push r13\n push r14\n push r15\n"
+"    mov rbp, rsp\n"
+"    and rsp, -16\n"
+"    call keyboard_irq\n"
+"    mov rsp, rbp\n"
+"    pop r15\n pop r14\n pop r13\n pop r12\n pop r11\n pop r10\n pop r9\n pop r8\n"
+"    pop rdi\n pop rsi\n pop rbp\n pop rbx\n pop rdx\n pop rcx\n pop rax\n"
+"    iretq\n"
+".global lapic_stub\n"
+"lapic_stub:\n"
+"    push rax\n push rcx\n push rdx\n push rbx\n push rbp\n push rsi\n push rdi\n"
+"    push r8\n  push r9\n  push r10\n push r11\n push r12\n push r13\n push r14\n push r15\n"
+"    mov rbp, rsp\n"
+"    and rsp, -16\n"
+"    mov rdi, rbp\n"
+"    call sched_tick\n"
+"    mov rsp, rax\n"
+"    pop r15\n pop r14\n pop r13\n pop r12\n pop r11\n pop r10\n pop r9\n pop r8\n"
+"    pop rdi\n pop rsi\n pop rbp\n pop rbx\n pop rdx\n pop rcx\n pop rax\n"
+"    iretq\n"
+".global syscall_stub\n"
+"syscall_stub:\n"
+"    push rax\n push rcx\n push rdx\n push rbx\n push rbp\n push rsi\n push rdi\n"
+"    push r8\n  push r9\n  push r10\n push r11\n push r12\n push r13\n push r14\n push r15\n"
+"    mov rbp, rsp\n"
+"    and rsp, -16\n"
+"    mov rdi, rbp\n"
+"    call syscall_handler\n"
+"    mov rsp, rbp\n"
+"    pop r15\n pop r14\n pop r13\n pop r12\n pop r11\n pop r10\n pop r9\n pop r8\n"
+"    pop rdi\n pop rsi\n pop rbp\n pop rbx\n pop rdx\n pop rcx\n pop rax\n"
+"    iretq\n"
+".att_syntax prefix\n"
+);
+
+static UINT16 read_cs(void)
+{
+    UINT16 cs;
+
+    __asm__ __volatile__("mov %%cs, %0" : "=r"(cs));
+    return cs;
+}
+
+static UINT16 read_ss(void)
+{
+    UINT16 ss;
+
+    __asm__ __volatile__("mov %%ss, %0" : "=r"(ss));
+    return ss;
+}
+
+static void idt_set_attr(int vector, void (*handler)(void), UINT8 attributes)
+{
+    UINT64 addr = (UINT64)(UINTN)handler;
+
+    idt[vector].off_lo = (UINT16)(addr & 0xFFFF);
+    idt[vector].selector = read_cs();
+    idt[vector].ist = 0;
+    idt[vector].attributes = attributes;
+    idt[vector].off_mid = (UINT16)((addr >> 16) & 0xFFFF);
+    idt[vector].off_hi = (UINT32)((addr >> 32) & 0xFFFFFFFF);
+    idt[vector].zero = 0;
+}
+
+static void idt_set(int vector, void (*handler)(void))
+{
+    idt_set_attr(vector, handler, 0x8E);
+}
+
+static void idt_init(void)
+{
+    struct {
+        UINT16 limit;
+        UINT64 base;
+    } __attribute__((packed)) idtr;
+
+    for (int i = 0; i < 256; i++) idt_set(i, isr_default);
+    idt_set(0, isr_div0);
+    idt_set(13, isr_gp);
+    idt_set(0x20, irq0_stub);       /* PIC: PIT tick during calibration */
+    idt_set(0x21, irq1_stub);       /* IOAPIC: keyboard */
+    idt_set(0x40, lapic_stub);      /* local APIC timer */
+    idt_set_attr(0x80, syscall_stub, 0xEE);   /* ring 3 may call this one */
+
+    idtr.limit = (UINT16)(sizeof idt - 1);
+    idtr.base = (UINT64)(UINTN)idt;
+    __asm__ __volatile__("lidt %0" : : "m"(idtr));
+}
+
+/* ---------------- 8259 PIC + 8254 PIT ---------------- */
+
+static void pic_init(void)
+{
+    outb(0x20, 0x11);      /* ICW1: init, expect ICW4 */
+    outb(0xA0, 0x11);
+    outb(0x21, 0x20);      /* ICW2: master vectors start at 0x20 */
+    outb(0xA1, 0x28);      /*       slave vectors start at 0x28 */
+    outb(0x21, 0x04);      /* ICW3: slave cascaded on IRQ2 */
+    outb(0xA1, 0x02);
+    outb(0x21, 0x01);      /* ICW4: 8086 mode */
+    outb(0xA1, 0x01);
+    outb(0x21, 0xFE);      /* mask all but IRQ0 (timer) for calibration */
+    outb(0xA1, 0xFF);
+}
+
+static void pit_init(void)
+{
+    UINT32 divisor = 1193182u / 100u;    /* 100 Hz */
+
+    outb(0x43, 0x34);                    /* channel 0, lo/hi, mode 2 */
+    outb(0x40, (UINT8)(divisor & 0xFF));
+    outb(0x40, (UINT8)(divisor >> 8));
+}
+
+static void pic_mask_all(void)
+{
+    outb(0x21, 0xFF);
+    outb(0xA1, 0xFF);
+}
+
+/* ---------------- local APIC + IOAPIC ---------------- */
+
+static UINT64 lapic_base;
+static UINT32 lapic_hz;
+
+static UINT32 lapic_read(UINT32 off)
+{
+    return *(volatile UINT32 *)(UINTN)(lapic_base + off);
+}
+
+static void lapic_write(UINT32 off, UINT32 value)
+{
+    *(volatile UINT32 *)(UINTN)(lapic_base + off) = value;
+}
+
+static UINT32 lapic_id(void)
+{
+    return lapic_read(0x20) >> 24;
+}
+
+static void lapic_init(void)
+{
+    UINT64 msr = read_msr(MSR_APIC_BASE);
+
+    lapic_base = msr & 0xFFFFFF000ULL;
+    if (!(msr & (1 << 11))) {
+        write_msr(MSR_APIC_BASE, msr | (1 << 11));
+        slog("[kernel] lapic was disabled in MSR, enabled\n");
+    }
+
+    lapic_write(0xF0, 0x1FF);        /* SVR: enable, spurious vector 0xFF */
+    lapic_write(0x80, 0x00);         /* TPR: accept everything */
+    lapic_write(0xB0, 0x00);         /* EOI */
+
+    slog("[kernel] lapic base ");
+    slog_dec((UINT64)lapic_base >> 20);
+    slog(" MB, id ");
+    slog_dec(lapic_id());
+    slog("\n");
+}
+
+#define IOAPIC_BASE 0xFEC00000u
+
+static UINT32 ioapic_read(UINT32 reg)
+{
+    *(volatile UINT32 *)(UINTN)IOAPIC_BASE = reg;
+    return *(volatile UINT32 *)(UINTN)(IOAPIC_BASE + 0x10);
+}
+
+static void ioapic_write(UINT32 reg, UINT32 value)
+{
+    *(volatile UINT32 *)(UINTN)IOAPIC_BASE = reg;
+    *(volatile UINT32 *)(UINTN)(IOAPIC_BASE + 0x10) = value;
+}
+
+static void ioapic_init(void)
+{
+    UINT32 entries = (ioapic_read(0x01) >> 16) & 0xFF;
+    UINT32 id = ioapic_read(0x00) >> 24;
+
+    for (UINT32 i = 0; i <= entries; i++) ioapic_write(0x10 + i * 2 + 1, 0x00010000);
+
+    /* ISA IRQ1 = keyboard, edge triggered, active high, fixed delivery */
+    ioapic_write(0x10 + 1 * 2 + 1, 0x00000000);        /* dest: BSP apic id 0 */
+    ioapic_write(0x10 + 1 * 2, 0x00000021);            /* vector 0x21, unmasked */
+
+    slog("[kernel] ioapic id ");
+    slog_dec(id);
+    slog(", ");
+    slog_dec(entries + 1);
+    slog(" entries, keyboard on gsi1\n");
+}
+
+/* one-shot with the maximum count so we can measure the bus rate */
+static void lapic_timer_start_calibration(void)
+{
+    lapic_write(0x3E0, 0x03);                  /* divide by 16 */
+    lapic_write(0x320, 0x40);                  /* one-shot, vector 0x40 */
+    lapic_write(0x380, 0xFFFFFFFF);
+}
+
+static void lapic_timer_start_periodic(UINT32 initial)
+{
+    lapic_write(0x320, 0x40 | (1 << 17));      /* periodic, vector 0x40 */
+    lapic_write(0x380, initial);
+}
+
+
+/* One reading of PIT channel 0: latch, then low, then high. */
+static UINT32 pit_latch(void)
+{
+    UINT32 v;
+
+    outb(0x43, 0x00);
+    v = inb(0x40);
+    v |= (UINT32)inb(0x40) << 8;
+    return v;
+}
+
+/* Calibrate the local APIC timer against the PIT's *counter*, not its
+ * interrupts.
+ *
+ * Counting PIT interrupts was wrong: IRQ0 can be delivered again before the
+ * counter has reloaded (the PIC is still in it from not being EOI'd), so the
+ * "100 ticks = 1 s" window came out ~2.6x short and the periodic timer then
+ * ran 2.6x fast - and before that, with a 10 tick window, ~23x fast. The PIT
+ * counter itself is a real 1.193182 MHz clock: divisor 11931 reloads every
+ * 10 ms, and counting reloads needs no interrupts at all. 50 reloads are
+ * exactly 0.5 s, so double the count to get the APIC counter rate per second. */
+static void lapic_timer_calibrate(void)
+{
+    UINT32 prev = pit_latch(), cur, wraps = 0, start, end;
+
+    lapic_timer_start_calibration();        /* one-shot max, read as a counter */
+    start = lapic_read(0x390);
+
+    while (wraps < 50) {
+        cur = pit_latch();
+        if (cur > prev + 6000) wraps++;     /* the counter reloaded */
+        prev = cur;
+    }
+    end = lapic_read(0x390);
+
+    lapic_hz = (UINT32)((UINT64)(start - end) * 2);      /* counts per second */
+
+    lapic_timer_start_periodic(lapic_hz / 100);
+    pic_mask_all();                                      /* PIC is done */
+
+    slog("[kernel] lapic: ");
+    slog_dec(lapic_hz);
+    slog(" hz, timer now 100 hz via apic\n");
+}
+
+/* ---------------- ACPI: enumerate the CPUs (MADT) ---------------- */
+
+static UINT8  cpu_apic_ids[32];
+static int    cpu_count;
+static UINT32 bsp_apic_id;
+
+static UINT8 acpi_sum_ok(const UINT8 *p, UINT32 len)
+{
+    UINT8 sum = 0;
+
+    for (UINT32 i = 0; i < len; i++) sum = (UINT8)(sum + p[i]);
+    return sum == 0;
+}
+
+static const UINT8 *acpi_find_table(const UINT8 *rsdp, const char *sig)
+{
+    UINT64 sdt_addr;
+    const UINT8 *sdt;
+    UINT32 len, entries;
+    int xsdt;
+
+    if (rsdp[15] >= 2) {
+        sdt_addr = *(const UINT64 *)(rsdp + 24);
+        xsdt = 1;
+    } else {
+        sdt_addr = *(const UINT32 *)(rsdp + 16);
+        xsdt = 0;
+    }
+    if (!sdt_addr) return 0;
+
+    sdt = (const UINT8 *)(UINTN)sdt_addr;
+    len = *(const UINT32 *)(sdt + 4);
+    if (len < 36 || !acpi_sum_ok(sdt, len)) {
+        slog("[acpi] bad root table checksum\n");
+        return 0;
+    }
+
+    entries = (len - 36) / (xsdt ? 8 : 4);
+    for (UINT32 i = 0; i < entries; i++) {
+        UINT64 addr = xsdt ? *(const UINT64 *)(sdt + 36 + i * 8)
+                           : *(const UINT32 *)(sdt + 36 + i * 4);
+        const UINT8 *t = (const UINT8 *)(UINTN)addr;
+
+        if (!addr) continue;
+        if (t[0] == sig[0] && t[1] == sig[1] && t[2] == sig[2] && t[3] == sig[3])
+            return t;
+    }
+    return 0;
+}
+
+static void acpi_cpus_init(void)
+{
+    const UINT8 *rsdp = (const UINT8 *)(UINTN)bi->rsdp;
+    const UINT8 *madt;
+    UINT32 len, off;
+
+    bsp_apic_id = lapic_id();
+    cpu_count = 0;
+
+    if (!bi->rsdp || rsdp[0] != 'R' || rsdp[1] != 'S' || rsdp[2] != 'D') {
+        slog("[acpi] no rsdp\n");
+        return;
+    }
+
+    madt = acpi_find_table(rsdp, "APIC");
+    if (!madt) {
+        slog("[acpi] no madt\n");
+        return;
+    }
+
+    len = *(const UINT32 *)(madt + 4);
+    for (off = 44; off + 2 <= len; ) {
+        UINT8 type = madt[off];
+        UINT8 elen = madt[off + 1];
+
+        if (!elen) break;
+        if (type == 0 && elen >= 8) {            /* processor local APIC */
+            UINT8 apic = madt[off + 3];
+            UINT32 flags = *(const UINT32 *)(madt + off + 4);
+
+            if ((flags & 1) && apic != bsp_apic_id && cpu_count < 32)
+                cpu_apic_ids[cpu_count++] = apic;
+        }
+        off += elen;
+    }
+
+    slog("[acpi] cpus: ");
+    slog_dec((UINT64)cpu_count + 1);
+    slog(" (bsp ");
+    slog_dec(bsp_apic_id);
+    slog(", aps:");
+    for (int i = 0; i < cpu_count; i++) {
+        slog(" ");
+        slog_dec(cpu_apic_ids[i]);
+    }
+    slog(")\n");
+}
+
+
+typedef struct {
+    UINT32 type;
+    UINT32 pad;
+    UINT64 phys;
+    UINT64 virt;
+    UINT64 pages;
+    UINT64 attr;
+} MMAP_DESC;
+
+static void *kmalloc_pages(UINT64 pages);   /* defined with the allocator */
+
+/* ---------------- SMP: start the application processors ---------------- */
+
+extern const unsigned char plasma_ap_blob[];
+extern const unsigned long plasma_ap_blob_size;
+
+static volatile UINT64 ap_online;
+static volatile UINT64 ap_ticks;
+static volatile UINT32 ap_last_id;
+
+void ap_main(void)
+{
+    /* Runs on the AP: no locks, no interrupts, just announce and count. */
+    ap_last_id = lapic_id();
+    ap_online++;
+    slog("[smp] ap ");
+    slog_dec(ap_last_id);
+    slog(" online\n");
+
+    for (;;) {
+        ap_ticks++;
+        __asm__ __volatile__("pause");
+    }
+}
+
+static void delay_loops(UINT64 n)
+{
+    for (volatile UINT64 i = 0; i < n; i++) __asm__ __volatile__("pause");
+}
+
+static void smp_boot_ap(UINT8 apic_id, UINT8 vector)
+{
+    lapic_write(0x310, (UINT32)apic_id << 24);
+    lapic_write(0x300, 0x00004500);      /* INIT, level assert */
+    delay_loops(2000000);
+
+    lapic_write(0x300, 0x00008500);      /* INIT, level de-assert */
+    delay_loops(1000000);
+
+    lapic_write(0x310, (UINT32)apic_id << 24);
+    lapic_write(0x300, 0x00004600 | vector);   /* SIPI */
+    delay_loops(1000000);
+}
+
+/* Is the page we want to use actually free? Writing the trampoline over
+ * firmware data would be silent corruption, so check the memory map. */
+static int page_is_conventional(UINT64 addr)
+{
+    UINT8 *base = (UINT8 *)(UINTN)bi->mmap;
+    UINT64 count = bi->mmap_size / bi->mmap_desc_size;
+
+    for (UINT64 i = 0; i < count; i++) {
+        MMAP_DESC *d = (MMAP_DESC *)(base + i * bi->mmap_desc_size);
+
+        if (addr >= d->phys && addr < d->phys + d->pages * 4096)
+            return d->type == 7;
+    }
+    return 0;
+}
+
+static void smp_start_aps(void)
+{
+    UINT8 *tramp = (UINT8 *)(UINTN)0x8000;
+    UINT64 len = (UINT64)plasma_ap_blob_size;
+    UINT64 cr3;
+
+    if (cpu_count <= 0) {
+        slog("[smp] no application processors\n");
+        return;
+    }
+    if (!page_is_conventional(0x8000)) {
+        slog("[smp] 0x8000 is not free, not starting aps\n");
+        return;
+    }
+
+    for (UINT64 i = 0; i < len; i++) tramp[i] = plasma_ap_blob[i];
+
+    __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
+
+    /* slot addresses are fixed by the trampoline layout (see kernel/ap.S) */
+    *(UINT64 *)(tramp + 0x200) = cr3;
+    *(UINT64 *)(tramp + 0x210) = (UINT64)(UINTN)ap_main;
+
+    slog("[smp] trampoline ");
+    slog_dec(len);
+    slog(" bytes at 0x8000, starting ");
+    slog_dec((UINT64)cpu_count);
+    slog(" aps\n");
+
+    for (int i = 0; i < cpu_count; i++) {
+        /* each AP gets its own stack: patch the slot right before its SIPI */
+        UINT8 *ap_stack = (UINT8 *)kmalloc_pages(4);
+
+        if (!ap_stack) break;
+        *(UINT64 *)(tramp + 0x208) = (UINT64)(UINTN)ap_stack + 4 * 4096 - 16;
+        smp_boot_ap(cpu_apic_ids[i], 0x08);
+    }
+
+    delay_loops(20000000);
+
+    slog("[smp] aps online: ");
+    slog_dec(ap_online);
+    slog(" of ");
+    slog_dec((UINT64)cpu_count);
+    slog("\n");
+}
+
+/* ---------------- screen state ---------------- */
+
+static volatile UINT64 ticks;
+static volatile UINT64 irq1_count;
+static int timer_logged;
+static int shift_down, ctrl_down, alt_down, gui_down, gui_prefix;
+
+
+static UINT64 heap_next, heap_end, heap_pages_total, heap_pages_used;
+
+static void status_redraw(void)
+{
+    UINT32 save_x = cur_x, save_y = cur_y, save_c = text_color, save_s = text_scale;
+
+    cur_x = MARGIN;
+    cur_y = 170;
+    text_scale = 2;
+    text_color = fb_rgb(140, 240, 160);
+    fb_rect(0, 160, bi->fb_width, 64, fb_rgb(10, 10, 20));
+
+    print("TICKS ");
+    print_dec_pad(ticks, 6);
+    print("  UPTIME ");
+    print_dec(ticks / 100);
+    print(".");
+    print_dec_pad(ticks % 100, 2);
+    print("S  HEAP ");
+    print_dec(heap_pages_total / 256);
+    print(" MB");
+    print("  USED ");
+    print_dec(heap_pages_used);
+    print("P  IRQ0 ");
+    print_dec_pad(ticks, 6);
+    print("  IRQ1 ");
+    print_dec_pad(irq1_count, 4);
+
+    cur_x = save_x;
+    cur_y = save_y;
+    text_color = save_c;
+    text_scale = save_s;
+}
+
+static void console_clear(void)
+{
+    fb_rect(0, CONSOLE_Y - 16, bi->fb_width, console_bottom() - (CONSOLE_Y - 16),
+            fb_rgb(10, 10, 20));
+    cur_x = MARGIN;
+    cur_y = CONSOLE_Y;
+}
+
+static int scroll_logged;
+
+/* Keep the cursor inside the console band: the band ends where the thread
+ * bars start, which depends on the resolution. */
+static void console_clamp(void)
+{
+    UINT32 line = 7 * text_scale + 12;
+    UINT32 bottom = console_bottom();
+
+    if (bottom <= CONSOLE_Y + line) {
+        cur_y = CONSOLE_Y;
+        return;
+    }
+    while (cur_y + 7 * text_scale > bottom && cur_y > CONSOLE_Y) {
+        fb_scroll(0, CONSOLE_Y - 16, bi->fb_width, bottom - (CONSOLE_Y - 16), line);
+        cur_y -= line;
+        if (!scroll_logged) {
+            scroll_logged = 1;
+            slog("[console] scrolled instead of clearing\n");
+        }
+    }
+}
+
+static void console_putc(char c)
+{
+    if (c == '\n') {
+        UINT32 line = 7 * text_scale + 12;
+
+        cur_x = MARGIN;
+        cur_y += line;
+        console_clamp();
+        return;
+    }
+    if (c == 8) {
+        if (cur_x > MARGIN) {
+            cur_x -= 6 * text_scale;
+            fb_rect(cur_x, cur_y, 6 * text_scale, 7 * text_scale, fb_rgb(10, 10, 20));
+        }
+        return;
+    }
+    console_clamp();
+    put_char(c);
+}
+
+static char typed[120];
+static int  typed_len;
+
+/* ---------------- bump allocator over the firmware memory map ---------------- */
+
+
+static void heap_init(void)
+{
+    UINT8 *base = (UINT8 *)(UINTN)bi->mmap;
+    UINT64 count = bi->mmap_size / bi->mmap_desc_size;
+    UINT64 best_start = 0, best_pages = 0;
+
+    for (UINT64 i = 0; i < count; i++) {
+        MMAP_DESC *d = (MMAP_DESC *)(base + i * bi->mmap_desc_size);
+
+        if (d->type == 7 && d->pages > best_pages) {   /* EfiConventionalMemory */
+            best_pages = d->pages;
+            best_start = d->phys;
+        }
+    }
+
+    heap_next = ALIGN_UP(best_start, 4096);
+    heap_end = best_start + best_pages * 4096;
+    heap_pages_total = (heap_end - heap_next) / 4096;
+    heap_pages_used = 0;
+
+    slog("[kernel] heap ");
+    slog_dec(heap_pages_total / 256);
+    slog(" MB\n");
+}
+
+static void *kmalloc_pages(UINT64 pages)
+{
+    UINT64 bytes = pages * 4096;
+    UINT8 *p;
+
+    if (heap_next + bytes > heap_end) return 0;
+
+    p = (UINT8 *)(UINTN)heap_next;
+    heap_next += bytes;
+    heap_pages_used += pages;
+    for (UINT64 i = 0; i < bytes; i++) p[i] = 0;
+    return p;
+}
+
+/* ---------------- ATA PIO + FAT32: reading our own disk without firmware ---------------- */
+
+static void outw(UINT16 port, UINT16 value)
+{
+    __asm__ __volatile__("outw %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static UINT16 inw(UINT16 port)
+{
+    UINT16 value;
+
+    __asm__ __volatile__("inw %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+static UINT32 inl(UINT16 port)
+{
+    UINT32 value;
+
+    __asm__ __volatile__("inl %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+static void outl(UINT16 port, UINT32 value)
+{
+    __asm__ __volatile__("outl %0, %1" : : "a"(value), "Nd"(port));
+}
+
+/* legacy PIO: one 512-byte sector at a time, LBA28 */
+static int ata_read(UINT32 lba, UINT8 *buf, UINT32 count)
+{
+    for (UINT32 s = 0; s < count; s++, lba++, buf += 512) {
+        UINT32 spins;
+
+        outb(0x1F6, (UINT8)(0xE0 | ((lba >> 24) & 0x0F)));   /* master, LBA */
+        for (int i = 0; i < 4; i++) (void)inb(0x3F6);
+        outb(0x1F2, 1);
+        outb(0x1F3, (UINT8)(lba & 0xFF));
+        outb(0x1F4, (UINT8)((lba >> 8) & 0xFF));
+        outb(0x1F5, (UINT8)((lba >> 16) & 0xFF));
+        outb(0x1F7, 0x20);                                   /* READ SECTORS */
+
+        for (spins = 0; spins < 2000000; spins++) {
+            UINT8 st = inb(0x1F7);
+
+            if (st & 0x01) return 0;                         /* ERR */
+            if (!(st & 0x80) && (st & 0x08)) break;          /* DRQ */
+        }
+        if (spins == 2000000) return 0;
+
+        for (int i = 0; i < 256; i++) ((UINT16 *)buf)[i] = inw(0x1F0);
+    }
+    return 1;
+}
+
+/* ---------------- AHCI: the controller real machines actually ship ---------------- */
+
+typedef struct {
+    volatile UINT32 clb, clbu, fb, fbu, is, ie, cmd, rsv0;
+    volatile UINT32 tfd, sig, ssts, sctl, serr, sact, ci, sntf, fbs;
+} AHCI_PORT;
+
+static AHCI_PORT *ahci_port;      /* SATA disk, if there is one */
+static AHCI_PORT *ahci_cd;        /* ATAPI CD-ROM, if there is one */
+static int ahci_ready, cd_ready;
+
+static UINT8 ahci_cl[1024] __attribute__((aligned(1024)));
+static UINT8 ahci_fis[256] __attribute__((aligned(256)));
+static UINT8 ahci_ct[256] __attribute__((aligned(128)));
+static UINT8 ahci_buf[4096] __attribute__((aligned(4096)));
+
+static UINT32 pci_read32(UINT8 dev, UINT8 fn, UINT8 off)
+{
+    outl(0xCF8, 0x80000000u | ((UINT32)dev << 11) | ((UINT32)fn << 8) | (off & 0xFC));
+    return inl(0xCFC);
+}
+
+static void pci_write32(UINT8 dev, UINT8 fn, UINT8 off, UINT32 value)
+{
+    outl(0xCF8, 0x80000000u | ((UINT32)dev << 11) | ((UINT32)fn << 8) | (off & 0xFC));
+    outl(0xCFC, value);
+}
+
+static int ahci_init(void)
+{
+    UINT32 abar = 0;
+    UINT32 pi, ghc;
+
+    /* function 0 tells us whether the slot is populated at all; the SATA
+     * controller on q35 lives at 0x1f.2, so functions must be scanned too */
+    for (UINT8 dev = 0; dev < 32 && !abar; dev++) {
+        for (UINT8 fn = 0; fn < 8 && !abar; fn++) {
+            UINT32 id = pci_read32(dev, fn, 0x00);
+            UINT32 cls;
+
+            if ((id & 0xFFFF) == 0xFFFF) {
+                if (fn == 0) break;             /* empty slot */
+                continue;
+            }
+
+            cls = pci_read32(dev, fn, 0x08);
+            if (((cls >> 24) & 0xFF) == 0x01 && ((cls >> 16) & 0xFF) == 0x06) {
+                abar = pci_read32(dev, fn, 0x24) & 0xFFFFFFF0u;
+                pci_write32(dev, fn, 0x04, pci_read32(dev, fn, 0x04) | 0x00000006);
+                slog("[disk] ahci controller at pci ");
+                slog_dec(dev);
+                slog(".");
+                slog_dec(fn);
+                slog(", abar ");
+                slog_dec(abar);
+                slog("\n");
+            }
+        }
+    }
+    if (!abar) return 0;
+
+    ghc = *(volatile UINT32 *)(UINTN)(abar + 0x04);
+    *(volatile UINT32 *)(UINTN)(abar + 0x04) = ghc | 0x80000000u;   /* AHCI enable */
+    pi = *(volatile UINT32 *)(UINTN)(abar + 0x0C);
+
+    for (int i = 0; i < 32; i++) {
+        AHCI_PORT *p;
+
+        if (!(pi & (1u << i))) continue;
+        p = (AHCI_PORT *)(UINTN)(abar + 0x100 + (UINT64)i * 0x80);
+        if ((p->ssts & 0x0F) != 3) continue;        /* DET=3: device present */
+
+        /* Take the port over from the firmware: stop the command list, wait
+         * for CR *and* FR to clear, then wipe every error bit. Skipping the FR
+         * wait leaves the device BSY forever (tfd=0x80) with no error set. */
+        p->cmd &= ~1u;                              /* ST = 0 */
+        while (p->cmd & 0x8000) { }                 /* CR = 0 */
+        p->cmd &= ~0x10u;                           /* FRE = 0 */
+        while (p->cmd & 0x4000) { }                 /* FR = 0 */
+        p->serr = 0xFFFFFFFF;
+        p->is = 0xFFFFFFFF;
+
+        p->clb = (UINT32)(UINTN)ahci_cl;
+        p->clbu = 0;
+        p->fb = (UINT32)(UINTN)ahci_fis;
+        p->fbu = 0;
+        p->ie = 0;
+        p->cmd |= 0x10;                             /* FIS receive enable */
+        p->cmd |= 0x01;                             /* start */
+
+        /* sig low half 0x101 = SATA drive, 0xEB14 in the high half = ATAPI.
+         * Both get taken over here; which one we use is up to disk_probe. */
+        if ((p->sig >> 16) == 0xEB14) {
+            /* ATAPI first: its signature ends in 0x0101 too, so testing the
+             * low half first would call a CD-ROM a hard disk */
+            if (!cd_ready) {
+                /* The firmware may have stopped in the middle of an ATAPI
+                 * transfer, leaving BSY/DRQ set; a PACKET then comes back
+                 * ABRT. COMRESET the link and let it settle. */
+                UINT32 old_sctl = p->sctl, spins;
+
+                p->sctl = (old_sctl & ~0xFu) | 1u;      /* DET=1 comreset */
+                for (spins = 0; spins < 1000000; spins++) { __asm__ __volatile__("pause"); }
+                p->sctl = old_sctl & ~0xFu;
+                for (spins = 0; spins < 1000000; spins++)
+                    if ((p->ssts & 0x0F) == 3) break;
+                p->is = 0xFFFFFFFF;
+                p->serr = 0xFFFFFFFF;
+
+                ahci_cd = p;
+                cd_ready = 1;
+                slog("[disk] ahci port ");
+                slog_dec(i);
+                slog(" sig ");
+                slog_dec(p->sig);
+                slog(" atapi cd\n");
+            }
+        } else if ((p->sig & 0xFFFF) == 0x0101) {
+            if (!ahci_ready) {
+                ahci_port = p;
+                ahci_ready = 1;
+                slog("[disk] ahci port ");
+                slog_dec(i);
+                slog(" sig ");
+                slog_dec(p->sig);
+                slog(" sata\n");
+            }
+        }
+    }
+    return ahci_ready || cd_ready;
+}
+
+static int ahci_read_one(UINT32 lba)
+{
+    AHCI_PORT *p = ahci_port;
+    UINT32 *hdr = (UINT32 *)ahci_cl;
+    UINT8 *cfis = ahci_ct;
+    volatile UINT32 *prdt = (volatile UINT32 *)(ahci_ct + 0x80);
+    UINT32 spins;
+
+    for (int i = 0; i < 256; i++) hdr[i] = 0;
+    for (int i = 0; i < 64; i++) ((UINT32 *)ahci_ct)[i] = 0;
+
+    /* Command header layout (AHCI 1.3, 3.2.2):
+     *   dw0  bits 0-4 CFL, bit 6 W, bits 16-31 PRDTL
+     *   dw1  PRDBC (written by the HBA)
+     *   dw2  CTBA low
+     *   dw3  CTBA high  <- not dw1/dw2, getting this wrong means the HBA
+     *                       finds no command table and the device stays BSY */
+    hdr[0] = 5u | (1u << 16);                /* 5 dword FIS, one PRDT entry */
+    hdr[1] = 0;
+    hdr[2] = (UINT32)(UINTN)ahci_ct;
+    hdr[3] = 0;
+    hdr[4] = 0;
+
+    cfis[0] = 0x27;                          /* host to device FIS */
+    cfis[1] = 0x80;                          /* 'C' bit: update command */
+    cfis[2] = 0x25;                          /* READ DMA EXT */
+    cfis[3] = 0;
+    cfis[4] = (UINT8)(lba & 0xFF);
+    cfis[5] = (UINT8)((lba >> 8) & 0xFF);
+    cfis[6] = (UINT8)((lba >> 16) & 0xFF);
+    cfis[7] = 0x40;                          /* LBA mode */
+    cfis[8] = (UINT8)((lba >> 24) & 0xFF);
+    cfis[9] = 0;
+    cfis[10] = 0;
+    cfis[11] = 0;
+    cfis[12] = 1;                            /* sector count low */
+    cfis[13] = 0;
+
+    prdt[0] = (UINT32)(UINTN)ahci_buf;
+    prdt[1] = 0;
+    prdt[2] = 0;
+    prdt[3] = 511;                           /* byte count - 1 */
+
+    p->is = 0xFFFFFFFF;
+    p->serr = 0xFFFFFFFF;
+    p->ci = 1;
+
+    for (spins = 0; spins < 3000000; spins++) {
+        if (!(p->ci & 1)) break;
+    }
+    if (spins == 3000000) {
+        slog("[disk] ahci ci never cleared, is=");
+        slog_dec(p->is);
+        slog(" tfd=");
+        slog_dec(p->tfd);
+        slog(" cmd=");
+        slog_dec(p->cmd);
+        slog("\n");
+        return 0;
+    }
+    if (p->is & 0x40000000) {                /* task file error */
+        slog("[disk] ahci task file error, tfd=");
+        slog_dec(p->tfd);
+        slog(" is=");
+        slog_dec(p->is);
+        slog("\n");
+        p->is = 0xFFFFFFFF;
+        return 0;
+    }
+    p->is = 0xFFFFFFFF;
+    return 1;
+}
+
+static int ahci_read(UINT32 lba, UINT8 *buf, UINT32 count)
+{
+    for (UINT32 s = 0; s < count; s++, lba++, buf += 512) {
+        if (!ahci_read_one(lba)) return 0;
+        for (int i = 0; i < 512; i++) buf[i] = ahci_buf[i];
+    }
+    return 1;
+}
+
+/* Read 2048-byte CD sectors through an AHCI PACKET command with an ATAPI
+ * READ(10). The CDB goes in the command table at offset 0x40 (the FIS owns
+ * 0x00-0x3F), and the FIS "features" word is the byte-count limit. */
+static int cd_read(UINT32 lba, UINT8 *buf, UINT32 count)
+{
+    AHCI_PORT *p = ahci_cd;
+    UINT32 *hdr = (UINT32 *)ahci_cl;
+    UINT8 *cfis = ahci_ct;
+    UINT8 *acmd = ahci_ct + 0x40;
+    volatile UINT32 *prdt = (volatile UINT32 *)(ahci_ct + 0x80);
+    UINT32 bytes, spins;
+
+    if (!cd_ready || count == 0 || count > 2) return 0;
+    bytes = count * 2048;
+
+    for (int i = 0; i < 256; i++) hdr[i] = 0;
+    for (int i = 0; i < 64; i++) ((UINT32 *)ahci_ct)[i] = 0;
+
+    hdr[0] = 5u | (1u << 5) | (1u << 16);    /* 5 dw FIS, ATAPI bit, 1 PRDT */
+    hdr[2] = (UINT32)(UINTN)ahci_ct;
+
+    cfis[0] = 0x27;
+    cfis[1] = 0x80;
+    cfis[2] = 0xA0;                          /* PACKET */
+    cfis[3] = 0x01;                          /* features: bit0 = DMA. Bit1 is
+     * "overlapping command" and the device answers that one with ABRT before
+     * it even looks at the packet */
+    cfis[5] = 0xFF;                          /* byte count limit, low  */
+    cfis[6] = 0xFF;                          /* byte count limit, high (lcyl/hcyl) */
+
+    acmd[0] = 0x28;                          /* READ(10) */
+    acmd[2] = (UINT8)(lba >> 24);            /* ATAPI CDBs are big endian */
+    acmd[3] = (UINT8)(lba >> 16);
+    acmd[4] = (UINT8)((lba >> 8) & 0xFF);
+    acmd[5] = (UINT8)lba;
+    acmd[7] = (UINT8)((count >> 8) & 0xFF);
+    acmd[8] = (UINT8)count;
+
+    prdt[0] = (UINT32)(UINTN)ahci_buf;
+    prdt[1] = 0;
+    prdt[2] = 0;
+    prdt[3] = bytes - 1;
+
+    p->is = 0xFFFFFFFF;
+    p->serr = 0xFFFFFFFF;
+    p->ci = 1;
+
+    for (spins = 0; spins < 3000000; spins++) if (!(p->ci & 1)) break;
+    if (spins == 3000000) {
+        slog("[cd] packet timed out is=");
+        slog_dec(p->is);
+        slog(" tfd=");
+        slog_dec(p->tfd);
+        slog("\n");
+        return 0;
+    }
+    if (p->is & 0x40000000) {
+        slog("[cd] packet error tfd=");
+        slog_dec(p->tfd);
+        slog(" is=");
+        slog_dec(p->is);
+        slog("\n");
+        p->is = 0xFFFFFFFF;
+        return 0;
+    }
+    p->is = 0xFFFFFFFF;
+    for (UINT32 i = 0; i < bytes; i++) buf[i] = ahci_buf[i];
+    return 1;
+}
+
+/* one entry point for the FAT code: AHCI if we found one, else legacy PIO */
+static int disk_read(UINT32 lba, UINT8 *buf, UINT32 count)
+{
+    if (ahci_ready) return ahci_read(lba, buf, count);
+    return ata_read(lba, buf, count);
+}
+
+typedef struct {
+    UINT32 fat_lba;
+    UINT32 data_lba;
+    UINT32 cluster_bytes;
+    UINT32 root_cluster;
+} FAT32;
+
+static int fat32_init(FAT32 *fs, const UINT8 *boot, UINT32 part_lba)
+{
+    UINT16 bps = (UINT16)(boot[11] | (boot[12] << 8));
+    const UINT8 spc = boot[13];
+    UINT16 reserved = (UINT16)(boot[14] | (boot[15] << 8));
+    const UINT8 fats = boot[16];
+    UINT32 fatsz = (UINT32)boot[36] | ((UINT32)boot[37] << 8) |
+                   ((UINT32)boot[38] << 16) | ((UINT32)boot[39] << 24);
+
+    if (bps != 512 || !spc || !fatsz || !reserved) return 0;
+    if (boot[82] != 'F' || boot[83] != 'A' || boot[84] != 'T') return 0;
+
+    fs->fat_lba = part_lba + reserved;
+    fs->data_lba = part_lba + reserved + fats * fatsz;
+    fs->cluster_bytes = (UINT32)spc * 512;
+    fs->root_cluster = (UINT32)boot[44] | ((UINT32)boot[45] << 8) |
+                       ((UINT32)boot[46] << 16) | ((UINT32)boot[47] << 24);
+    return 1;
+}
+
+static UINT32 fat_next(FAT32 *fs, UINT32 cluster)
+{
+    UINT8 sec[512];
+    UINT32 off = cluster * 4;
+
+    if (!disk_read(fs->fat_lba + off / 512, sec, 1)) return 0x0FFFFFFF;
+    return ((UINT32)sec[off % 512] | ((UINT32)sec[(off % 512) + 1] << 8) |
+            ((UINT32)sec[(off % 512) + 2] << 16) | ((UINT32)sec[(off % 512) + 3] << 24))
+           & 0x0FFFFFFF;
+}
+
+static void fat_list(FAT32 *fs, int *files_out)
+{
+    UINT8 sec[512];
+    UINT32 cluster = fs->root_cluster;
+    int files = 0;
+    int guard = 0;
+
+    while (cluster < 0x0FFFFFF8 && guard++ < 16) {
+        UINT32 per_cluster = fs->cluster_bytes / 512;
+
+        for (UINT32 s = 0; s < per_cluster; s++) {
+            if (!disk_read(fs->data_lba + (cluster - 2) * per_cluster + s, sec, 1)) return;
+
+            for (int off = 0; off < 512; off += 32) {
+                UINT8 *e = sec + off;
+                char name[13];
+                int n = 0;
+
+                if (e[0] == 0x00) goto done;
+                if (e[0] == 0xE5 || e[11] == 0x0F) continue;   /* deleted / LFN */
+                if (e[11] & 0x08) continue;                    /* volume label */
+
+                for (int i = 0; i < 8 && e[i] != ' '; i++) name[n++] = (char)e[i];
+                if (!(e[11] & 0x10)) {
+                    name[n++] = '.';
+                    for (int i = 8; i < 11 && e[i] != ' '; i++) name[n++] = (char)e[i];
+                }
+                if (e[11] & 0x10) name[n++] = '/';
+                name[n] = 0;
+
+                slog("[disk] ");
+                slog(name);
+                slog(" ");
+                slog_dec(((UINT32)e[28] | ((UINT32)e[29] << 8) |
+                          ((UINT32)e[30] << 16) | ((UINT32)e[31] << 24)));
+                slog(" bytes\n");
+                files++;
+            }
+        }
+        cluster = fat_next(fs, cluster);
+    }
+done:
+    *files_out = files;
+}
+
+static FAT32 g_fs;
+static int g_fs_ok;
+
+static int iso_init(void);          /* defined with the ISO9660 reader below */
+
+static int disk_probe(void)
+{
+    UINT8 boot[512];
+    UINT32 part_lba = 0;
+    FAT32 fs;
+    int files = 0;
+
+    ahci_init();
+
+    /* no SATA disk but a CD in the drive: the ISO is the root filesystem */
+    if (!ahci_ready && cd_ready) {
+        if (iso_init()) return 1;
+        return 0;
+    }
+
+    if (!disk_read(0, boot, 1)) {
+        slog("[disk] no usable disk\n");
+        return 0;
+    }
+
+    if (boot[510] == 0x55 && boot[511] == 0xAA && boot[446 + 4] != 0 &&
+        (boot[446 + 8] | boot[446 + 9] | boot[446 + 10] | boot[446 + 11]) != 0) {
+        part_lba = (UINT32)boot[446 + 8] | ((UINT32)boot[446 + 9] << 8) |
+                   ((UINT32)boot[446 + 10] << 16) | ((UINT32)boot[446 + 11] << 24);
+        if (!disk_read(part_lba, boot, 1)) return 0;
+        slog("[disk] MBR, partition starts at lba ");
+        slog_dec(part_lba);
+        slog("\n");
+    } else {
+        slog("[disk] superfloppy at lba 0\n");
+    }
+
+    if (!fat32_init(&fs, boot, part_lba)) {
+        slog("[disk] not FAT32: bps=");
+        slog_dec((UINT64)(boot[11] | (boot[12] << 8)));
+        slog(" spc=");
+        slog_dec(boot[13]);
+        slog(" reserved=");
+        slog_dec((UINT64)(boot[14] | (boot[15] << 8)));
+        slog(" fats=");
+        slog_dec(boot[16]);
+        slog(" fatsz=");
+        slog_dec((UINT64)((UINT32)boot[36] | ((UINT32)boot[37] << 8) |
+                          ((UINT32)boot[38] << 16) | ((UINT32)boot[39] << 24)));
+        slog(" type=");
+        for (int i = 82; i < 90; i++) serial_putc((char)(boot[i] ? boot[i] : '.'));
+        slog("\n");
+        return 0;
+    }
+
+    g_fs = fs;
+    g_fs_ok = 1;
+
+    slog("[disk] fat at ");
+    slog_dec(fs.fat_lba);
+    slog(", data at ");
+    slog_dec(fs.data_lba);
+    slog(", root cluster ");
+    slog_dec(fs.root_cluster);
+    slog("\n");
+
+    fat_list(&fs, &files);
+    slog("[disk] ");
+    slog_dec((UINT64)files);
+    slog(" entries in the root\n");
+    return files;
+}
+
+
+/* ---------------- VFS: open/read files by path over FAT32 ---------------- */
+
+typedef struct {
+    UINT32 start_cluster;
+    UINT32 cluster;
+    UINT32 size;
+    UINT32 pos;
+    UINT32 cluster_bytes;
+    UINT32 data_lba;
+    UINT32 fat_lba;
+    int iso;                 /* 1 = file lives on the ISO9660 volume */
+    UINT32 iso_lba;
+    int valid;
+} KFILE;
+
+static char upper(char c)
+{
+    return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+}
+
+/* compare a directory entry against a component like "README.MD" or "EFI" */
+static int name_matches(const UINT8 *e, const char *name)
+{
+    char want[11];
+
+    for (int i = 0; i < 11; i++) want[i] = ' ';
+
+    int i = 0, j = 0;
+    while (name[i] && name[i] != '.' && j < 8) want[j++] = upper(name[i++]);
+    if (name[i] == '.') {
+        i++;
+        j = 8;
+        while (name[i] && j < 11) want[j++] = upper(name[i++]);
+    }
+    if (name[i] != 0) return 0;
+
+    for (i = 0; i < 11; i++) if ((char)e[i] != want[i]) return 0;
+    return 1;
+}
+
+static int dir_find(FAT32 *fs, UINT32 dir_cluster, const char *name,
+                    UINT32 *cluster_out, UINT32 *size_out, int *is_dir)
+{
+    UINT8 sec[512];
+    UINT32 cluster = dir_cluster;
+    int guard = 0;
+
+    while (cluster >= 2 && cluster < 0x0FFFFFF8 && guard++ < 64) {
+        UINT32 per = fs->cluster_bytes / 512;
+
+        for (UINT32 s = 0; s < per; s++) {
+            if (!disk_read(fs->data_lba + (cluster - 2) * per + s, sec, 1)) return 0;
+
+            for (int off = 0; off < 512; off += 32) {
+                UINT8 *e = sec + off;
+
+                if (e[0] == 0x00) return 0;                  /* end of directory */
+                if (e[0] == 0xE5 || e[11] == 0x0F) continue;  /* deleted / LFN */
+                if (e[11] & 0x08) continue;                   /* volume label */
+                if (!name_matches(e, name)) continue;
+
+                *cluster_out = ((UINT32)e[26] | ((UINT32)e[27] << 8)) |
+                               (((UINT32)e[20] | ((UINT32)e[21] << 8)) << 16);
+                *size_out = (UINT32)e[28] | ((UINT32)e[29] << 8) |
+                            ((UINT32)e[30] << 16) | ((UINT32)e[31] << 24);
+                *is_dir = (e[11] & 0x10) ? 1 : 0;
+                return 1;
+            }
+        }
+        cluster = fat_next(fs, cluster);
+    }
+    return 0;
+}
+
+/* ---------------- ISO9660: the CD-ROM as a read-only root ---------------- */
+
+static int g_iso_ok;
+static UINT32 iso_root_lba, iso_root_size;
+static UINT8 iso_sec[2048] __attribute__((aligned(16)));
+
+static UINT32 le32(const UINT8 *p)
+{
+    return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) | ((UINT32)p[3] << 24);
+}
+
+/* ISO names are uppercase with a ";1" version suffix, and "README.;1" for a
+ * file with no extension. Compare the way a user would type it. */
+static int iso_name_eq(const UINT8 *nm, int nlen, const char *want)
+{
+    int i;
+
+    for (i = 0; i < nlen; i++) if (nm[i] == ';') { nlen = i; break; }
+    while (nlen > 0 && (nm[nlen - 1] == '.' || nm[nlen - 1] == ' ')) nlen--;
+
+    for (i = 0; i < nlen && want[i]; i++) {
+        char c = (char)nm[i], w = want[i];
+
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        if (w >= 'a' && w <= 'z') w = (char)(w - 32);
+        if (c != w) return 0;
+    }
+    return i == nlen && want[i] == 0;
+}
+
+static int iso_lookup(UINT32 dir_lba, UINT32 dir_size, const char *name,
+                      UINT32 *lba_out, UINT32 *size_out, int *is_dir)
+{
+    UINT32 nsec = (dir_size + 2047) / 2048;
+
+    for (UINT32 s = 0; s < nsec && s < 128; s++) {
+        if (!cd_read(dir_lba + s, iso_sec, 1)) return 0;
+
+        for (UINT32 off = 0; off < 2048;) {
+            UINT8 len = iso_sec[off];
+            UINT8 *e;
+
+            if (len == 0) break;                    /* padding to sector end */
+            if (off + len > 2048) break;
+            e = iso_sec + off;
+
+            /* skip "." and ".." (name length 1, byte 0 or 1) */
+            if (!(e[32] == 1 && (e[33] == 0 || e[33] == 1)) && e[32] > 0) {
+                if (iso_name_eq(e + 33, e[32], name)) {
+                    *lba_out = le32(e + 2);
+                    *size_out = le32(e + 10);
+                    *is_dir = (e[25] & 0x02) ? 1 : 0;
+                    return 1;
+                }
+            }
+            off += len;
+        }
+    }
+    return 0;
+}
+
+static int iso_init(void)
+{
+    UINT8 pvd[2048];
+
+    if (!cd_ready) return 0;
+    if (!cd_read(16, pvd, 1)) {
+        slog("[iso] cannot read the volume descriptor\n");
+        return 0;
+    }
+    if (pvd[0] != 1 || pvd[1] != 'C' || pvd[2] != 'D' || pvd[3] != '0' ||
+        pvd[4] != '0' || pvd[5] != '1') {
+        slog("[iso] no CD001 at lba 16, first bytes: ");
+        for (int i = 0; i < 8; i++) {
+            static const char hex[] = "0123456789abcdef";
+            char c = (char)pvd[i];
+            if (c >= 32 && c < 127) serial_putc(c);
+            else serial_putc('.');
+            serial_putc(hex[(pvd[i] >> 4) & 0xF]);
+            serial_putc(hex[pvd[i] & 0xF]);
+            serial_putc(' ');
+        }
+        slog("\n");
+        return 0;
+    }
+
+    iso_root_lba = le32(pvd + 156 + 2);
+    iso_root_size = le32(pvd + 156 + 10);
+    g_iso_ok = 1;
+    slog("[iso] CD001, root at lba ");
+    slog_dec(iso_root_lba);
+    slog(" size ");
+    slog_dec(iso_root_size);
+    slog("\n");
+    return 1;
+}
+
+static int iso_open(const char *path, KFILE *f)
+{
+    UINT32 dir_lba = iso_root_lba, dir_size = iso_root_size;
+    const char *p = path;
+
+    while (*p == '/') p++;
+
+    for (;;) {
+        char comp[32];
+        int n = 0;
+        UINT32 lba = 0, size = 0;
+        int is_dir = 0;
+
+        while (p[n] && p[n] != '/' && n < 31) { comp[n] = p[n]; n++; }
+        comp[n] = 0;
+        p += n;
+        while (*p == '/') p++;
+
+        if (n == 0) return 0;
+        if (!iso_lookup(dir_lba, dir_size, comp, &lba, &size, &is_dir)) return 0;
+
+        if (*p == 0) {
+            if (is_dir) return 0;
+            f->iso = 1;
+            f->iso_lba = lba;
+            f->size = size;
+            f->pos = 0;
+            f->valid = 1;
+            return 1;
+        }
+        if (!is_dir) return 0;
+        dir_lba = lba;
+        dir_size = size;
+    }
+}
+
+static int fat_open(FAT32 *fs, const char *path, KFILE *f)
+{
+    UINT32 dir = fs->root_cluster;
+    const char *p = path;
+
+    while (*p == '/') p++;
+
+    for (;;) {
+        char comp[13];
+        int n = 0;
+        UINT32 cluster = 0, size = 0;
+        int is_dir = 0;
+
+        while (p[n] && p[n] != '/' && n < 12) { comp[n] = p[n]; n++; }
+        comp[n] = 0;
+        p += n;
+        while (*p == '/') p++;
+
+        if (n == 0) return 0;
+        if (!dir_find(fs, dir, comp, &cluster, &size, &is_dir)) return 0;
+
+        if (*p == 0) {
+            if (is_dir) return 0;
+            f->start_cluster = cluster;
+            f->cluster = cluster;
+            f->size = size;
+            f->pos = 0;
+            f->cluster_bytes = fs->cluster_bytes;
+            f->data_lba = fs->data_lba;
+            f->fat_lba = fs->fat_lba;
+            f->iso = 0;              /* not on the CD: the struct is a stack
+                                      * local, so this has to be set */
+            f->valid = 1;
+            return 1;
+        }
+        if (!is_dir) return 0;
+        dir = cluster;
+    }
+}
+
+static UINT32 vfs_read(KFILE *f, void *buf, UINT32 len)
+{
+    UINT8 *out = (UINT8 *)buf;
+    UINT8 sec[512];
+    UINT32 done = 0;
+
+    if (f->iso) {
+        while (done < len && f->pos < f->size) {
+            UINT32 secno = f->pos / 2048, in = f->pos % 2048;
+            UINT32 n = 2048 - in;
+
+            if (n > f->size - f->pos) n = f->size - f->pos;
+            if (n > len - done) n = len - done;
+            if (!cd_read(f->iso_lba + secno, iso_sec, 1)) break;
+            for (UINT32 i = 0; i < n; i++) out[done + i] = iso_sec[in + i];
+            done += n;
+            f->pos += n;
+        }
+        return done;
+    }
+
+    while (done < len && f->pos < f->size && f->cluster < 0x0FFFFFF8) {
+        UINT32 per = f->cluster_bytes / 512;
+        UINT32 in_cluster = f->pos % f->cluster_bytes;
+        UINT32 lba = f->data_lba + (f->cluster - 2) * per + in_cluster / 512;
+        UINT32 in_sector = in_cluster % 512;
+        UINT32 n = 512 - in_sector;
+
+        if (n > f->size - f->pos) n = f->size - f->pos;
+        if (n > len - done) n = len - done;
+
+        if (!disk_read(lba, sec, 1)) break;
+        for (UINT32 i = 0; i < n; i++) out[done + i] = sec[in_sector + i];
+        done += n;
+        f->pos += n;
+
+        if (f->pos < f->size && (f->pos % f->cluster_bytes) == 0) {
+            UINT8 fatsec[512];
+            UINT32 off = f->cluster * 4;
+
+            if (!disk_read(f->fat_lba + off / 512, fatsec, 1)) break;
+            f->cluster = ((UINT32)fatsec[off % 512] |
+                          ((UINT32)fatsec[(off % 512) + 1] << 8) |
+                          ((UINT32)fatsec[(off % 512) + 2] << 16) |
+                          ((UINT32)fatsec[(off % 512) + 3] << 24)) & 0x0FFFFFFF;
+        }
+    }
+    return done;
+}
+
+/* one open() for both filesystems: FAT32 first, then the CD */
+static int vfs_open(const char *path, KFILE *f)
+{
+    if (g_fs_ok && fat_open(&g_fs, path, f)) return 1;
+    if (g_iso_ok && iso_open(path, f)) return 1;
+    return 0;
+}
+
+/* checksum a whole file through the VFS and report it, so the host can verify
+ * the kernel read exactly what is on the disk */
+/* NOTE: the path is passed as a literal at each call site on purpose. A table
+ * of string pointers in .data needs absolute addresses, and this image is
+ * position independent at base 0: the loader could not apply those, so the
+ * pointers would silently point into low memory. */
+static void vfs_dump(const char *path)
+{
+    UINT8 buf[256];
+    KFILE f;
+    UINT32 sum = 0, total = 0, n;
+    UINT8 head[24];
+    int head_len = 0;
+
+    if (!g_fs_ok && !g_iso_ok) return;
+
+    {
+        if (!vfs_open(path, &f)) {
+            slog("[vfs] cannot open ");
+            slog(path);
+            slog("\n");
+            return;
+        }
+
+        while ((n = vfs_read(&f, buf, sizeof buf)) > 0) {
+            for (UINT32 i = 0; i < n; i++) {
+                sum = (sum + buf[i]) & 0xFFFFFFFFu;
+                if (head_len < (int)sizeof head) head[head_len++] = buf[i];
+            }
+            total += n;
+        }
+
+        slog("[vfs] ");
+        slog(path);
+        slog(" size=");
+        slog_dec(total);
+        slog(" sum=");
+        slog_dec(sum);
+        slog(" head=");
+        for (int i = 0; i < head_len; i++) {
+            char c = (char)head[i];
+            serial_putc(c >= 32 && c < 127 ? c : '.');
+        }
+        slog("\n");
+    }
+}
+
+static void vfs_demo(void)
+{
+    vfs_dump("/README.MD");
+    vfs_dump("/EFI/BOOT/BOOTX64.EFI");
+}
+
+/* ---------------- own graphics: VBE mode set, backbuffer, desktop ---------------- */
+
+/* Bochs/VBE dispi registers. The firmware hands us a framebuffer pointer; we
+ * prefer to program the mode ourselves so the display is ours, not GOP's. */
+#define VBE_INDEX 0x01CE
+#define VBE_DATA  0x01CF
+
+static UINT64 gfx_lfb;          /* linear framebuffer BAR, 0 if we could not find one */
+static UINT32 *gfx_vram;
+static UINT32 *gfx_bb;
+static int mouse_x, mouse_y;
+static volatile int mouse_moved;
+static volatile UINT64 mouse_packets;
+static volatile int mouse_logged;
+
+static UINT16 vbe_read(UINT16 idx)
+{
+    outw(VBE_INDEX, idx);
+    return inw(VBE_DATA);
+}
+
+static void vbe_write(UINT16 idx, UINT16 value)
+{
+    outw(VBE_INDEX, idx);
+    outw(VBE_DATA, value);
+}
+
+/* the VGA adapter's linear framebuffer BAR (PCI class 0x03) */
+static UINT64 vga_lfb(void)
+{
+    for (UINT8 dev = 0; dev < 32; dev++) {
+        for (UINT8 fn = 0; fn < 8; fn++) {
+            UINT32 id = pci_read32(dev, fn, 0x00);
+            UINT32 cls, bar0;
+
+            if ((id & 0xFFFF) == 0xFFFF) {
+                if (fn == 0) break;
+                continue;
+            }
+            cls = pci_read32(dev, fn, 0x08);
+            if (((cls >> 24) & 0xFF) != 0x03) continue;
+
+            bar0 = pci_read32(dev, fn, 0x10);
+            pci_write32(dev, fn, 0x04, pci_read32(dev, fn, 0x04) | 0x00000002);
+            if ((bar0 & 0x6) == 0x6) {
+                UINT32 bar1 = pci_read32(dev, fn, 0x14);
+                return ((UINT64)bar1 << 32) | (bar0 & ~0xFu);
+            }
+            return (UINT64)(bar0 & ~0xFu);
+        }
+    }
+    return 0;
+}
+
+static int gfx_modeset(UINT32 w, UINT32 h)
+{
+    UINT16 id = vbe_read(0);
+    UINT64 lfb;
+
+    if (id < 0xB0C0 || id > 0xB0C5) {
+        slog("[gfx] no bochs dispi, keeping the firmware framebuffer\n");
+        return 0;
+    }
+
+    vbe_write(1, (UINT16)w);        /* xres */
+    vbe_write(2, (UINT16)h);        /* yres */
+    vbe_write(3, 32);               /* bpp  */
+    vbe_write(4, 0x41);             /* enable + linear framebuffer */
+
+    /* trust the read-back, not the write */
+    if (vbe_read(1) != (UINT16)w || vbe_read(2) != (UINT16)h || vbe_read(3) != 32) {
+        slog("[gfx] modeset refused: ");
+        slog_dec(vbe_read(1));
+        slog("x");
+        slog_dec(vbe_read(2));
+        slog("x");
+        slog_dec(vbe_read(3));
+        slog("\n");
+        return 0;
+    }
+
+    lfb = vga_lfb();
+    if (!lfb) {
+        slog("[gfx] no linear framebuffer BAR\n");
+        return 0;
+    }
+
+    gfx_lfb = lfb;
+    bi->fb_base = lfb;              /* BGRX in memory for 32bpp bochs modes */
+    bi->fb_bgr = 1;
+    bi->fb_width = w;
+    bi->fb_height = h;
+    bi->fb_stride = w;
+
+    slog("[gfx] own modeset ");
+    slog_dec(w);
+    slog("x");
+    slog_dec(h);
+    slog("x32 via bochs dispi, lfb ");
+    slog_dec(lfb);
+    slog("\n");
+    return 1;
+}
+
+/* Dynamic mode: the monitor decides, not a constant.
+ *
+ * The firmware already put the card into the attached monitor's preferred
+ * mode (OVMF reads the monitor's EDID, and BOOT_INFO carries the GOP size), so
+ * that is the first thing we try. The bochs dispi has no EDID register of its
+ * own, so this is the only resolution hint the kernel has; below it is a list
+ * of sane fallbacks, largest first, and each candidate is only tried if the
+ * adapter's video memory can hold a 32bpp frame for it. Whatever takes is
+ * verified by the read-back inside gfx_modeset. */
+static const UINT16 gfx_try[][2] = {
+    { 2560, 1440 }, { 1920, 1080 }, { 1600, 900 }, { 1366, 768 },
+    { 1280, 720 }, { 1024, 768 }, { 800, 600 },
+};
+
+static void gfx_modeset_dynamic(void)
+{
+    UINT32 vram = (UINT32)vbe_read(0x0A) * 65536u;    /* read-only index, 64K units */
+
+    if (bi->fb_width >= 640 && bi->fb_height >= 480 &&
+        (UINT64)bi->fb_width * bi->fb_height * 4 <= vram) {
+        if (gfx_modeset((UINT16)bi->fb_width, (UINT16)bi->fb_height)) return;
+    }
+
+    for (UINT32 i = 0; i < sizeof gfx_try / sizeof gfx_try[0]; i++) {
+        UINT16 w = gfx_try[i][0], h = gfx_try[i][1];
+
+        if ((UINT64)w * h * 4 > vram) continue;
+        if (w == (UINT16)bi->fb_width && h == (UINT16)bi->fb_height) continue;
+        if (gfx_modeset(w, h)) return;
+    }
+
+    slog("[gfx] no mode took, staying on the firmware framebuffer\n");
+}
+
+/* all drawing goes to a RAM backbuffer so a frame is never half-painted */
+static void gfx_init(void)
+{
+    UINT64 bytes = (UINT64)bi->fb_width * bi->fb_height * 4;
+
+    gfx_vram = (UINT32 *)(UINTN)(gfx_lfb ? gfx_lfb : bi->fb_base);
+    gfx_bb = (UINT32 *)kmalloc_pages((bytes + 4095) / 4096);
+    if (!gfx_bb) {
+        slog("[gfx] no memory for a backbuffer, drawing straight to vram\n");
+        return;
+    }
+
+    bi->fb_base = (UINT64)(UINTN)gfx_bb;
+    slog("[gfx] backbuffer ");
+    slog_dec(bytes >> 20);
+    slog(" MB at ");
+    slog_dec((UINT64)(UINTN)gfx_bb);
+    slog("\n");
+}
+
+static void gfx_present(void)
+{
+    UINT32 w = bi->fb_width, h = bi->fb_height, stride = bi->fb_stride;
+
+    fb_dirty = 0;
+    if (!gfx_bb || !gfx_vram) return;
+
+    for (UINT32 y = 0; y < h; y++) {
+        UINT32 *src = gfx_bb + (UINT64)y * w;
+        UINT32 *dst = gfx_vram + (UINT64)y * stride;
+
+        for (UINT32 x = 0; x < w; x++) dst[x] = src[x];
+    }
+}
+
+/* Copy one rectangle from the backbuffer to scanout. A cursor move dirties two
+ * 12x18 squares; copying the whole 4-8 MB frame at 100 Hz is what made the
+ * pointer crawl. */
+static void gfx_present_rect(UINT32 x, UINT32 y, UINT32 w, UINT32 h)
+{
+    if (!gfx_bb || !gfx_vram) return;
+    if (x > bi->fb_width) return;
+    if (y > bi->fb_height) return;
+    if (x + w > bi->fb_width) w = bi->fb_width - x;
+    if (y + h > bi->fb_height) h = bi->fb_height - y;
+
+    for (UINT32 row = 0; row < h; row++) {
+        UINT32 *src = gfx_bb + (UINT64)(y + row) * bi->fb_width + x;
+        UINT32 *dst = gfx_vram + (UINT64)(y + row) * bi->fb_stride + x;
+
+        for (UINT32 col = 0; col < w; col++) dst[col] = src[col];
+    }
+}
+
+/* ---- desktop ---- */
+
+static void desktop_draw(void)
+{
+    UINT32 w = bi->fb_width, h = bi->fb_height;
+    UINT32 wx = 20, wy = 236, ww = w - 40, wh = h - 236 - 70;
+    UINT32 sx = cur_x, sy = cur_y, sc = text_color, ss = text_scale;
+
+    /* wallpaper: a vertical gradient, band by band */
+    for (UINT32 y = 0; y < h; y++) {
+        UINT8 r = (UINT8)(8 + (UINT64)y * 14 / h);
+        UINT8 g = (UINT8)(10 + (UINT64)y * 10 / h);
+        UINT8 b = (UINT8)(26 + (UINT64)y * 34 / h);
+
+        fb_rect(0, y, w, 1, fb_rgb(r, g, b));
+    }
+
+    /* the terminal window: title bar, accent line, frame */
+    fb_rect(wx, wy, ww, 34, fb_rgb(28, 28, 62));
+    fb_rect(wx, wy + 34, ww, 2, fb_rgb(0, 190, 255));
+    fb_rect(wx, wy + 36, 2, wh - 36, fb_rgb(46, 46, 92));
+    fb_rect(wx + ww - 2, wy + 36, 2, wh - 36, fb_rgb(46, 46, 92));
+    fb_rect(wx, wy + wh - 2, ww, 2, fb_rgb(46, 46, 92));
+
+    cur_x = wx + 14;
+    cur_y = wy + 10;
+    text_scale = 2;
+    text_color = fb_rgb(200, 220, 255);
+    print("TERMINAL - RING 0 - NO FIRMWARE SERVICES");
+    cur_x = wx + ww - 14 - 13 * 12;      /* 13 chars at scale 2, inside the frame */
+    text_color = fb_rgb(0, 190, 255);
+    print("PLASMA OS 1.0");
+
+    /* bottom panel */
+    fb_rect(0, h - 58, w, 2, fb_rgb(0, 190, 255));
+    fb_rect(0, h - 56, w, 56, fb_rgb(16, 16, 38));
+
+    cur_x = sx; cur_y = sy; text_color = sc; text_scale = ss;
+}
+
+static void panel_text(void)
+{
+    UINT32 sx = cur_x, sy = cur_y, sc = text_color, ss = text_scale;
+    UINT32 h = bi->fb_height;
+    int mx = mouse_x, my = mouse_y;
+
+    fb_rect(0, h - 54, bi->fb_width, 50, fb_rgb(16, 16, 38));
+    cur_x = MARGIN;
+    cur_y = h - 50;
+    text_scale = 3;
+    text_color = fb_rgb(190, 220, 255);
+    print("PLASMA OS");
+    text_color = fb_rgb(130, 150, 190);
+    print("   CPUS ");
+    print_dec((UINT64)cpu_count + 1);
+    print("   TICKS ");
+    print_dec(ticks);
+    print("   MOUSE ");
+    print_dec((UINT64)mx);
+    print(",");
+    print_dec((UINT64)my);
+
+    cur_x = MARGIN;
+    cur_y = h - 22;
+    text_scale = 2;
+    text_color = fb_rgb(90, 110, 150);
+    print("ESC HALT   CTRL+R REBOOT   CTRL+D FAULT DEMO");
+    if (bi->fb_width >= 1200) print("   CTRL+SHIFT+ALT+WIN+J SHUTDOWN");
+
+    cur_x = sx; cur_y = sy; text_color = sc; text_scale = ss;
+}
+
+/* ---- software cursor ---- */
+
+#define CUR_W 12
+#define CUR_H 18
+
+static const char CURSOR[CUR_H][CUR_W + 1] = {
+    "oo..........",
+    "o#o.........",
+    "o##o........",
+    "o###o.......",
+    "o####o......",
+    "o#####o.....",
+    "o######o....",
+    "o#######o...",
+    "o########o..",
+    "o#########o.",
+    "o##########o",
+    "o#####oooooo",
+    "o##o##o.....",
+    "o#o.o##o....",
+    "oo...o##o...",
+    "......o##o..",
+    ".......o##o.",
+    "........oo..",
+};
+
+static int cur_drawn, cur_px, cur_py;
+static UINT32 cursor_save[CUR_H][CUR_W];
+
+static void cursor_restore(void)
+{
+    UINT32 *base = (UINT32 *)(UINTN)bi->fb_base;
+    UINT32 stride = bi->fb_stride;
+
+    if (!cur_drawn) return;
+    for (int r = 0; r < CUR_H; r++) {
+        for (int c = 0; c < CUR_W; c++) {
+            int px = cur_px + c, py = cur_py + r;
+
+            base[(UINT64)py * stride + px] = cursor_save[r][c];
+        }
+    }
+    cur_drawn = 0;
+}
+
+static void cursor_draw(void)
+{
+    UINT32 *base = (UINT32 *)(UINTN)bi->fb_base;
+    UINT32 stride = bi->fb_stride;
+    int mx = mouse_x, my = mouse_y;
+
+    cursor_restore();
+
+    if (mx > (int)bi->fb_width - CUR_W) mx = (int)bi->fb_width - CUR_W;
+    if (my > (int)bi->fb_height - CUR_H) my = (int)bi->fb_height - CUR_H;
+    if (mx < 0) mx = 0;
+    if (my < 0) my = 0;
+
+    for (int r = 0; r < CUR_H; r++) {
+        for (int c = 0; c < CUR_W; c++) {
+            char ch = CURSOR[r][c];
+            int px = mx + c, py = my + r;
+            UINT32 *p = &base[(UINT64)py * stride + px];
+
+            cursor_save[r][c] = *p;
+            if (ch == 'o') *p = 0x00000000;
+            else if (ch == '#') *p = 0x00FFFFFF;
+        }
+    }
+    cur_px = mx;
+    cur_py = my;
+    cur_drawn = 1;
+}
+
+/* ---- PS/2 mouse (IRQ12) ---- */
+
+static UINT8 mouse_byte[3];
+static int mouse_idx;
+
+static void mouse_wait_write(void)
+{
+    for (UINT64 i = 0; i < 1000000; i++)
+        if (!(inb(0x64) & 0x02)) return;
+}
+
+static UINT8 mouse_read(void)
+{
+    for (UINT64 i = 0; i < 1000000; i++)
+        if (inb(0x64) & 0x01) return inb(0x60);
+    return 0;
+}
+
+static void mouse_cmd(UINT8 cmd)
+{
+    UINT8 ack;
+
+    mouse_wait_write(); outb(0x64, 0xD4);
+    mouse_wait_write(); outb(0x60, cmd);
+    ack = mouse_read();                  /* ACK */
+    if (ack != 0xFA) {
+        slog("[mouse] command ");
+        slog_dec(cmd);
+        slog(" answered ");
+        slog_dec(ack);
+        slog("\n");
+    }
+    (void)ack;
+}
+
+static void mouse_init(void)
+{
+    UINT8 cfg;
+
+    mouse_x = (int)bi->fb_width / 2;
+    mouse_y = (int)bi->fb_height / 2;
+
+    outb(0x64, 0xA8);                            /* enable the aux port */
+    mouse_wait_write(); outb(0x64, 0x20);        /* read config */
+    cfg = mouse_read();
+    cfg |= 0x02;                                 /* IRQ12 on */
+    cfg &= (UINT8)~0x20;                         /* aux clock on */
+    mouse_wait_write(); outb(0x64, 0x60);
+    mouse_wait_write(); outb(0x60, cfg);
+
+    mouse_wait_write(); outb(0x64, 0x20);
+    cfg = mouse_read();
+    (void)cfg;
+    mouse_cmd(0xF6);                             /* set defaults */
+    mouse_cmd(0xF4);                             /* enable reporting */
+    slog("[mouse] ps/2 mouse streaming, polled from the main loop\n");
+}
+
+/* One byte of a 3-byte ps/2 packet. The controller holds the byte in its
+ * shared output buffer, so while one is pending the keyboard queue is
+ * blocked too - something has to drain it, which is why we poll. */
+static void mouse_feed(UINT8 b)
+{
+    if (mouse_idx == 0 && !(b & 0x08)) return;           /* resync on a stray byte */
+    mouse_byte[mouse_idx++] = b;
+
+    if (mouse_idx == 3) {
+        UINT8 f = mouse_byte[0];
+        int dx = (int)mouse_byte[1] - ((f & 0x10) ? 256 : 0);
+        int dy = (int)mouse_byte[2] - ((f & 0x20) ? 256 : 0);
+
+        mouse_idx = 0;
+        mouse_x += dx;                               /* 0xF6 left it at 1:1 */
+        mouse_y -= dy;                               /* ps/2 y grows upwards */
+        if (mouse_x < 0) mouse_x = 0;
+        if (mouse_y < 0) mouse_y = 0;
+        if (mouse_x > (int)bi->fb_width - CUR_W) mouse_x = (int)bi->fb_width - CUR_W;
+        if (mouse_y > (int)bi->fb_height - CUR_H) mouse_y = (int)bi->fb_height - CUR_H;
+        mouse_packets++;
+        mouse_moved = 1;
+    }
+}
+
+/* Called from the main loop (it wakes on the 100 Hz timer). Only aux bytes are
+ * consumed here: a keyboard byte stays put for the keyboard IRQ. */
+static void mouse_poll(void)
+{
+    for (int i = 0; i < 8; i++) {
+        UINT8 st = inb(0x64);
+
+        if (!(st & 0x01) || !(st & 0x20)) break;
+        mouse_feed(inb(0x60));
+    }
+}
+
+/* ---- gtest: flash 1000 distinct colours through the real scanout ---- */
+
+static volatile int gtest_requested;
+static UINT32 gtest_seen[1000];
+
+static int gtest_same(const char *a, const char *b)
+{
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+/* Distinct by construction: multiplying by an odd constant is a bijection on
+ * the low 24 bits, so i = 0..999 can never collide. */
+static UINT32 gtest_colour(UINT32 i)
+{
+    UINT32 v = (i * 0x9E3779B1u) & 0xFFFFFFu;
+
+    return fb_rgb((UINT8)((v >> 16) & 0xFF), (UINT8)((v >> 8) & 0xFF), (UINT8)(v & 0xFF));
+}
+
+static void gtest_run(void)
+{
+    UINT32 w = bi->fb_width, h = bi->fb_height;
+    UINT64 pixels = (UINT64)w * h, bytes = pixels * 4;
+    UINT32 *save = (UINT32 *)kmalloc_pages((bytes + 4095) / 4096);
+    UINT32 unique = 0, readback = 0;
+    UINT64 t0 = ticks;
+
+    if (save) for (UINT64 i = 0; i < pixels; i++) save[i] = gfx_bb[i];
+
+    for (UINT32 i = 0; i < 1000; i++) {
+        UINT32 c = gtest_colour(i);
+        int dup = 0;
+
+        for (UINT32 j = 0; j < unique; j++) if (gtest_seen[j] == c) { dup = 1; break; }
+        if (!dup) gtest_seen[unique++] = c;
+
+        fb_rect(0, 0, w, h, c);
+        gfx_present();
+
+        /* one sample straight out of scanout memory, not out of our backbuffer */
+        if (gfx_vram[(UINT64)(h / 2) * bi->fb_stride + w / 2] == c) readback++;
+
+        if ((i & 3) == 3) {
+            UINT64 t = ticks;
+            while (ticks == t) __asm__ __volatile__("pause");
+        }
+    }
+
+    if (save) {
+        for (UINT64 i = 0; i < pixels; i++) gfx_bb[i] = save[i];
+        fb_dirty = 1;
+        gfx_present();
+    }
+
+    slog("[gtest] flashed 1000 colours, ");
+    slog_dec((UINT64)unique);
+    slog(" unique, scanout read back ");
+    slog_dec((UINT64)readback);
+    slog("/1000 in ");
+    slog_dec(ticks - t0);
+    slog(" ticks\n");
+}
+
+/* ---------------- user mode: our own GDT, TSS, ring 3 and int 0x80 ---------------- */
+
+static UINT64 gdt[8] __attribute__((aligned(16)));
+static UINT8 tss[104] __attribute__((aligned(16)));
+
+static volatile int user_exited;
+
+static void gdt_entry(int i, UINT32 base, UINT32 limit, UINT8 access, UINT8 flags)
+{
+    /* byte 6 (bits 48..55) = limit high nibble | G, D/B, L, AVL
+     * byte 7 (bits 56..63) = base bits 24..31 */
+    gdt[i] = ((UINT64)(limit & 0xFFFF)) |
+             ((UINT64)(base & 0xFFFF) << 16) |
+             ((UINT64)((base >> 16) & 0xFF) << 32) |
+             ((UINT64)access << 40) |
+             ((UINT64)((limit >> 16) & 0x0F) << 48) |
+             ((UINT64)(flags & 0x0F) << 52) |
+             ((UINT64)((base >> 24) & 0xFF) << 56);
+}
+
+static void gdt_reload(void)
+{
+    struct {
+        UINT16 limit;
+        UINT64 base;
+    } __attribute__((packed)) gdtr;
+
+    gdtr.limit = (UINT16)(sizeof gdt - 1);
+    gdtr.base = (UINT64)(UINTN)gdt;
+
+    __asm__ __volatile__(
+        "lgdt %0\n"
+        "mov $0x10, %%ax\n"
+        "mov %%ax, %%ds\n"
+        "mov %%ax, %%es\n"
+        "mov %%ax, %%ss\n"
+        "mov %%ax, %%fs\n"
+        "mov %%ax, %%gs\n"
+        "pushq $0x08\n"
+        "lea 1f(%%rip), %%rax\n"
+        "pushq %%rax\n"
+        "lretq\n"
+        "1:\n"
+        "mov $0x28, %%ax\n"
+        "ltr %%ax\n"
+        : : "m"(gdtr) : "rax", "memory");
+}
+
+static void gdt_init(UINT64 kernel_stack_top)
+{
+    for (int i = 0; i < 8; i++) gdt[i] = 0;
+
+    gdt_entry(1, 0, 0xFFFFF, 0x9A, 0x0A);     /* 0x08 kernel code, long mode */
+    gdt_entry(2, 0, 0xFFFFF, 0x92, 0x0C);     /* 0x10 kernel data */
+    gdt_entry(3, 0, 0xFFFFF, 0xFA, 0x0A);     /* 0x18 user code, DPL 3 */
+    gdt_entry(4, 0, 0xFFFFF, 0xF2, 0x0C);     /* 0x20 user data, DPL 3 */
+
+    /* 64-bit TSS: one extra descriptor slot for the high base */
+    for (int i = 0; i < 104; i++) tss[i] = 0;
+    *(UINT32 *)(tss + 4) = 0;                 /* rsp0 low, set below */
+    *(UINT32 *)(tss + 12) = 0;                /* rsp1/2 */
+    *(UINT16 *)(tss + 102) = 104;             /* iomap base: none */
+
+    gdt_entry(5, (UINT32)(UINTN)tss, 0x67, 0x89, 0x00);
+    gdt[6] = ((UINT64)(UINTN)tss) >> 32;
+
+    *(UINT64 *)(tss + 4) = kernel_stack_top;
+
+
+    gdt_reload();
+}
+
+/* Build a private address space: every kernel mapping is shared by copying the
+ * PDPT, but the 1 GiB chunk that holds USER_VA gets a fresh PD + PT so the same
+ * virtual address can point at different physical frames in different
+ * processes. Returns a physical CR3 value. */
+#define USER_VA 0x40000000ULL
+
+static UINT64 proc_cr3(UINT64 phys_frame)
+{
+    UINT64 *pml4n = (UINT64 *)kmalloc_pages(1);
+    UINT64 *pdptn = (UINT64 *)kmalloc_pages(1);
+    UINT64 *pdn = (UINT64 *)kmalloc_pages(1);
+    UINT64 *ptn = (UINT64 *)kmalloc_pages(1);
+    UINT64 pdx = (USER_VA >> 30) & 511;
+    UINT64 pddx = (USER_VA >> 21) & 511;
+
+    if (!pml4n || !pdptn || !pdn || !ptn) return 0;
+
+    for (int i = 0; i < 512; i++) pdptn[i] = pdpt[i];      /* share kernel identity map */
+    pml4n[0] = (UINT64)(UINTN)pdptn | 0x7;
+
+    pdptn[pdx] = (UINT64)(UINTN)pdn | 0x7;
+    pdn[pddx] = (UINT64)(UINTN)ptn | 0x7;                  /* PS=0: a real 4 KiB page table */
+
+    ptn[(USER_VA >> 12) & 511] = phys_frame | 0x7;                 /* code */
+    ptn[((USER_VA + 0x1000) >> 12) & 511] = (phys_frame + 0x1000) | 0x7;  /* stack */
+
+    return (UINT64)(UINTN)pml4n;
+}
+
+static void enter_user(UINT64 rip, UINT64 rsp)
+{
+    __asm__ __volatile__(
+        "mov $0x23, %%ax\n"        /* user data | 3 */
+        "mov %%ax, %%ds\n"
+        "mov %%ax, %%es\n"
+        "pushq $0x23\n"            /* SS */
+        "pushq %1\n"               /* RSP */
+        "pushq $0x202\n"           /* RFLAGS */
+        "pushq $0x1B\n"            /* CS: user code | 3 */
+        "pushq %0\n"               /* RIP */
+        "iretq\n"
+        : : "r"(rip), "r"(rsp) : "rax", "memory");
+}
+
+/* Syscall frame: [0]=r15 ... [8]=rdi, [14]=rax */
+void syscall_handler(UINT64 *f)
+{
+    UINT64 nr = f[14];
+
+    if (nr == 1) {
+        char c = (char)(f[8] & 0xFF);
+
+        slog("[user] sys_write ");
+        serial_putc(c);
+        slog("\n");
+        console_putc(c);
+    } else if (nr == 2) {
+        slog("[user] sys_exit\n");
+        user_exited = 1;
+        {
+            UINT32 y = console_bottom() > 110 ? console_bottom() - 80 : CONSOLE_Y;
+
+            fb_rect(0, y, bi->fb_width, 60, fb_rgb(10, 10, 20));
+            cur_y = y + 10;
+        }
+        text_color = fb_rgb(255, 190, 120);
+        cur_x = MARGIN;
+        text_scale = 3;
+        print("USER TASK EXITED FROM RING 3\n");
+        /* park this thread; interrupts stay enabled so the scheduler keeps
+         * rotating and the rest of the system survives a well behaved exit */
+        __asm__ __volatile__("sti");
+        for (;;) __asm__ __volatile__("hlt");
+    } else if (nr == 3) {
+        slog("[proc] value ");
+        slog_dec(f[8] & 0xFF);
+        slog(" read back from 0x40000000\n");
+    } else {
+        slog("[user] unknown syscall\n");
+    }
+}
+
+#define MAX_THREADS 7
+
+typedef struct {
+    UINT64 rsp;                 /* saved stack pointer while descheduled */
+    UINT64 stack_top;
+    UINT64 cr3;                 /* 0 = share the kernel address space */
+    volatile UINT64 counter;
+    int used;
+    int user;                   /* needs TSS.rsp0 updated when scheduled */
+} THREAD;
+
+static THREAD threads[MAX_THREADS];
+static int current;
+static volatile UINT64 switches;
+
+static void user_task(UINT8 value, const char *name)
+{
+    /* ring 3 program: write a byte to the SAME virtual address in every
+     * process, read it back, report it, exit */
+    UINT8 program[] = {
+        0xC6, 0x04, 0x25, 0x00, 0x00, 0x00, 0x40, 0x00,   /* mov byte [0x40000000], imm8 */
+        0x8B, 0x3C, 0x25, 0x00, 0x00, 0x00, 0x40,         /* mov edi, [0x40000000] */
+        0xB8, 0x03, 0x00, 0x00, 0x00,                     /* mov eax, 3 (report) */
+        0xCD, 0x80,                                       /* int 0x80 */
+        0xB8, 0x02, 0x00, 0x00, 0x00,                     /* mov eax, 2 (exit) */
+        0xCD, 0x80,                                       /* int 0x80 */
+        0xF4,
+    };
+    UINT8 *frames = (UINT8 *)kmalloc_pages(1);   /* code page + stack page */
+    UINT64 cr3;
+
+    if (!frames) return;
+
+    program[7] = value;
+    for (UINT64 i = 0; i < sizeof program; i++) frames[i] = program[i];
+
+    cr3 = proc_cr3((UINT64)(UINTN)frames);
+    if (!cr3) return;
+
+    threads[current].cr3 = cr3;                  /* this thread owns the space */
+    threads[current].user = 1;
+    /* the switch into this thread happened before it was marked as a user
+     * thread, so TSS.rsp0 still points at the previous stack: fix it here or
+     * the first interrupt taken from ring 3 lands on the wrong stack */
+    *(UINT64 *)(tss + 4) = threads[current].stack_top;
+
+    /* switch to the process's own page tables *before* dropping to ring 3;
+     * waiting for the next context switch means ring 3 runs in the kernel's
+     * address space and faults on its first store */
+    __asm__ __volatile__("mov %0, %%cr3" : : "r"(cr3) : "memory");
+
+    /* atomic: a timer tick mid-message interleaves the two processes' lines */
+    __asm__ __volatile__("cli");
+    slog("[proc] ");
+    slog(name);
+    slog(" loading ring 3 at 0x40000000, cr3 ");
+    slog_dec(cr3);
+    slog("\n");
+    __asm__ __volatile__("sti");
+
+    enter_user(USER_VA, USER_VA + 0x1000 + 0x1000 - 16);
+    for (;;) __asm__ __volatile__("hlt");
+}
+
+static void user_task_a(void) { user_task(65, "task A"); }
+static void user_task_b(void) { user_task(66, "task B"); }
+
+/* ---------------- preemptive round-robin scheduler ---------------- */
+
+
+
+UINT64 sched_tick(UINT64 rsp);   /* entered from lapic_stub */
+
+static void worker_a(void);
+static void worker_b(void);
+static void worker_c(void);
+static void user_task_a(void);
+static void user_task_b(void);
+
+static void thread_create(THREAD *t, void (*entry)(void))
+{
+    const UINT64 stack_pages = 4;
+    UINT8 *stack = kmalloc_pages(stack_pages);
+    UINT64 top;
+    UINT64 *frame;
+
+    if (!stack) return;
+
+    top = ((UINT64)(UINTN)stack + stack_pages * 4096) & ~0xFULL;
+    frame = (UINT64 *)(UINTN)(top - (15 + 5) * 8);
+
+    /* The stub pops 15 general registers then iretq's. In long mode an
+     * interrupt frame is always 5 qwords - RIP, CS, RFLAGS, RSP, SS - even at
+     * the same privilege, and IRETQ pops all five. Get RSP/SS wrong and the
+     * thread starts with a stack pointer of 0. */
+    for (int i = 0; i < 15; i++) frame[i] = 0;
+    frame[15] = (UINT64)(UINTN)entry;      /* RIP */
+    frame[16] = (UINT64)read_cs();         /* CS */
+    frame[17] = 0x202;                     /* RFLAGS: IF set */
+    frame[18] = top;                       /* RSP */
+    frame[19] = (UINT64)read_ss();         /* SS */
+
+    t->rsp = (UINT64)(UINTN)frame;
+    t->stack_top = top;
+    t->used = 1;
+}
+
+UINT64 sched_tick(UINT64 rsp)
+{
+    int next;
+
+    if (nthreads <= 1) {
+        lapic_timer_irq();
+        return rsp;
+    }
+
+    threads[current].rsp = rsp;
+    lapic_timer_irq();                     /* bookkeeping: ticks, status line */
+
+    next = (current + 1) % nthreads;
+
+    if (threads[next].cr3 && threads[next].cr3 != threads[current].cr3) {
+        __asm__ __volatile__("mov %0, %%cr3" : : "r"(threads[next].cr3) : "memory");
+    }
+    if (threads[next].user) *(UINT64 *)(tss + 4) = threads[next].stack_top;
+
+    current = next;
+    switches++;
+    return threads[next].rsp;
+}
+
+static void worker_a(void) { slog("[worker] a\n"); for (;;) threads[1].counter++; }
+static void worker_b(void) { slog("[worker] b\n"); for (;;) threads[2].counter++; }
+static void worker_c(void) { slog("[worker] c\n"); for (;;) threads[3].counter++; }
+
+static void render_threads(void)
+{
+    UINT32 save_x = cur_x, save_y = cur_y, save_c = text_color, save_s = text_scale;
+    UINT32 rows = (UINT32)nthreads;             /* one row per thread + switches */
+    UINT32 top = CONSOLE_Y + 100;
+    UINT32 avail = bi->fb_height > top + 70 ? bi->fb_height - 70 - top : 1;
+    UINT32 step = avail / rows;                 /* 60 px on 1080p, tighter below */
+    UINT32 y0;
+
+    if (step > 60) step = 60;
+    if (step < 40) step = 40;
+    y0 = bi->fb_height > 70 + rows * step ? bi->fb_height - 70 - rows * step : top;
+
+    for (int i = 1; i < nthreads; i++) {
+        UINT32 y = y0 + (UINT32)(i - 1) * step;
+        UINT64 c = threads[i].counter;
+        UINT32 bar = (UINT32)((c / 4096) % 600);
+
+        fb_rect(MARGIN, y - 8, bi->fb_width - 2 * MARGIN, step - 8, fb_rgb(10, 10, 20));
+        text_color = fb_rgb(150, 200, 255);
+        cur_x = MARGIN;
+        cur_y = y;
+        text_scale = 2;
+        print("THREAD ");
+        print_dec(i);
+        print("  ");
+        print_dec_pad(c, 9);
+        fb_rect(MARGIN, y + 24, bar, 8, fb_rgb(120, 90, 220));
+    }
+
+    text_color = fb_rgb(150, 200, 255);
+    cur_x = MARGIN;
+    cur_y = y0 + (UINT32)(nthreads - 1) * step;
+    text_scale = 2;
+    print("CONTEXT SWITCHES ");
+    print_dec_pad(switches, 7);
+
+    cur_x = save_x;
+    cur_y = save_y;
+    text_color = save_c;
+    text_scale = save_s;
+}
+
+/* ---------------- handlers ---------------- */
+
+void kfault(UINT64 vector)
+{
+    slog("[kernel] exception vector ");
+    slog_dec(vector);
+    slog(" caught by our handler\n");
+
+    fb_rect(0, bi->fb_height - 120, bi->fb_width, 120, fb_rgb(40, 0, 0));
+    text_color = fb_rgb(255, 140, 140);
+    cur_x = MARGIN;
+    cur_y = bi->fb_height - 96;
+    text_scale = 3;
+    print("EXCEPTION ");
+    print_dec(vector);
+    print(" CAUGHT IN RING 0 - HALTED");
+
+    for (;;) __asm__ __volatile__("hlt");
+}
+
+void timer_irq(void)
+{
+    outb(0x20, 0x20);                       /* EOI: the PIC has nothing left
+                                             * to do once the APIC timer is up */
+}
+
+void lapic_timer_irq(void)
+{
+    lapic_write(0xB0, 0);                   /* EOI to the local APIC */
+    ticks++;
+
+    if (!timer_logged && ticks >= 50) {
+        timer_logged = 1;
+        slog("[kernel] lapic timer running\n");
+    }
+    if ((ticks % 10) == 0) status_redraw();
+}
+
+/* scancode set 1 */
+static const char KBD_MAP[128] = {
+    [0x02]='1',[0x03]='2',[0x04]='3',[0x05]='4',[0x06]='5',[0x07]='6',
+    [0x08]='7',[0x09]='8',[0x0A]='9',[0x0B]='0',[0x0C]='-',[0x0D]='=',
+    [0x10]='q',[0x11]='w',[0x12]='e',[0x13]='r',[0x14]='t',[0x15]='y',
+    [0x16]='u',[0x17]='i',[0x18]='o',[0x19]='p',[0x1A]='[',[0x1B]=']',
+    [0x1C]='\n',
+    [0x1E]='a',[0x1F]='s',[0x20]='d',[0x21]='f',[0x22]='g',[0x23]='h',
+    [0x24]='j',[0x25]='k',[0x26]='l',[0x27]=';',[0x28]='\'',[0x29]='`',
+    [0x2B]='\\',
+    [0x2C]='z',[0x2D]='x',[0x2E]='c',[0x2F]='v',[0x30]='b',[0x31]='n',
+    [0x32]='m',[0x33]=',',[0x34]='.',[0x35]='/',
+    [0x39]=' ',
+};
+
+static const char KBD_SHIFT[128] = {
+    [0x02]='!',[0x03]='@',[0x04]='#',[0x05]='$',[0x06]='%',[0x07]='^',
+    [0x08]='&',[0x09]='*',[0x0A]='(',[0x0B]=')',[0x0C]='_',[0x0D]='+',
+    [0x1A]='{',[0x1B]='}',[0x27]=':',[0x28]='"',[0x29]='~',[0x2B]='|',
+    [0x33]='<',[0x34]='>',[0x35]='?',
+};
+
+/* Hard shutdown: ACPI S5 through the PM1a control block the FADT names
+ * (SLP_TYP 0 with SLP_EN set), so the machine really powers off instead of
+ * resetting. Falls back to stopping the CPU if the firmware gave us no FADT. */
+static void poweroff(void)
+{
+    const UINT8 *rsdp = (const UINT8 *)(UINTN)bi->rsdp;
+    const UINT8 *fadt = 0;
+
+    if (rsdp && rsdp[0] == 'R' && rsdp[1] == 'S' && rsdp[2] == 'D')
+        fadt = acpi_find_table(rsdp, "FACP");
+
+    if (fadt) {
+        /* FADT: PM1a_CNT_BLK is at 0x40, PM1b_CNT_BLK at 0x44 (the 64-bit
+         * FirmwareCtrl/Dsdt fields push them 0x0C further than ACPI 1.0) */
+        UINT16 pm1a = (UINT16)(*(const UINT32 *)(fadt + 0x40) & 0xFFFF);
+        UINT16 pm1b = (UINT16)(*(const UINT32 *)(fadt + 0x44) & 0xFFFF);
+
+        slog("[acpi] pm1a_cnt "); slog_dec(pm1a);
+        slog(", pm1b_cnt "); slog_dec(pm1b);
+        slog("\n");
+        if (pm1a) outw(pm1a, 0x2000);        /* SLP_TYP 0 | SLP_EN */
+        if (pm1b) outw(pm1b, 0x2000);
+    }
+    if (!fadt) outw(0x604, 0x2000);          /* q35 default PM1a_CNT, as a last try */
+
+    slog("[kernel] power off did not take - halting the CPU\n");
+    for (;;) __asm__ __volatile__("cli; hlt");
+}
+
+void keyboard_irq(void)
+{
+    UINT8 sc = inb(0x60);
+    char c;
+
+    irq1_count++;
+    lapic_write(0xB0, 0);                   /* EOI goes to the LAPIC now, not the PIC */
+
+    if (sc == 0xE0) { gui_prefix = 1; return; }
+    if (gui_prefix) {
+        gui_prefix = 0;
+        if (sc == 0x38) { alt_down = 1; return; }            /* right alt */
+        if (sc == 0xB8) { alt_down = 0; return; }
+        if (sc == 0x5B || sc == 0x5C) { gui_down = 1; return; }   /* win keys */
+        if (sc == 0xDB || sc == 0xDC) { gui_down = 0; return; }
+        return;                                             /* other extended */
+    }
+
+    if (sc == 0x2A || sc == 0x36) { shift_down = 1; return; }
+    if (sc == 0xAA || sc == 0xB6) { shift_down = 0; return; }
+    if (sc == 0x1D) { ctrl_down = 1; return; }
+    if (sc == 0x9D) { ctrl_down = 0; return; }
+    if (sc == 0x38) { alt_down = 1; return; }                /* left alt */
+    if (sc == 0xB8) { alt_down = 0; return; }
+    if (sc & 0x80) return;                  /* key release */
+
+    /* CTRL+SHIFT+ALT+WIN+J: hard shutdown, not a reboot */
+    if (sc == 0x24 && shift_down && ctrl_down && alt_down && gui_down) {
+        slog("[kernel] ctrl+shift+alt+win+j -> power off\n");
+        poweroff();
+    }
+
+    if (sc == 0x01) {                       /* ESC halts */
+        slog("[kernel] halted by ESC\n");
+        fb_rect(0, bi->fb_height - 90, bi->fb_width, 90, fb_rgb(50, 40, 0));
+        text_color = fb_rgb(255, 210, 130);
+        cur_x = MARGIN;
+        cur_y = bi->fb_height - 70;
+        text_scale = 3;
+        print("HALTED BY ESC - POWER CYCLE TO RESTART");
+        for (;;) __asm__ __volatile__("hlt");
+    }
+
+    c = shift_down ? KBD_SHIFT[sc] : KBD_MAP[sc];
+
+    if (ctrl_down && (c == 'r' || c == 'R')) {
+        slog("[kernel] ctrl+r reboot\n");
+        outb(0x64, 0xFE);                   /* keyboard controller reset */
+        for (;;) __asm__ __volatile__("hlt");
+    }
+
+    if (sc == 0x20 && ctrl_down) {          /* ctrl+D: prove the IDT again */
+        slog("[kernel] ctrl+d -> divide by zero\n");
+        __asm__ __volatile__(
+            "xor %%rcx, %%rcx\n"
+            "mov $1, %%rax\n"
+            "xor %%rdx, %%rdx\n"
+            "div %%rcx\n"
+            : : : "rax", "rcx", "rdx", "cc");
+    }
+
+    if (shift_down && c >= 'a' && c <= 'z') c = (char)(c - 32);
+    if (!c) return;
+
+    if (c == '\n') {
+        if (typed_len > 0) {
+            typed[typed_len] = 0;
+            slog("[typed] ");
+            slog(typed);
+            slog("\n");
+            if (gtest_same(typed, "gtest")) gtest_requested = 1;
+            typed_len = 0;
+        }
+    } else if (typed_len < (int)sizeof typed - 1) {
+        typed[typed_len++] = c;
+    }
+
+    console_putc(c);
+}
+
+/* ---------------- kernel main ---------------- */
+
+void kmain(BOOT_INFO *info)
+{
+    UINT64 limit, cr3, cs;
+    void *probe;
+
+    bi = info;
+
+    serial_init();
+    slog("[kernel] entry reached, monitor mode ");
+    slog_dec(info->fb_width);
+    slog("x");
+    slog_dec(info->fb_height);
+    slog("\n");
+
+    /* take the display over: the monitor's own mode if we can set it */
+    gfx_modeset_dynamic();
+    fb_clear(fb_rgb(10, 10, 20));
+
+    /* page tables */
+    limit = 4ULL << 30;
+    if (bi->fb_base + (UINT64)bi->fb_stride * bi->fb_height * 4 > limit)
+        limit = bi->fb_base + (UINT64)bi->fb_stride * bi->fb_height * 4;
+    if (bi->stack_top > limit) limit = bi->stack_top;
+    if ((UINT64)(UINTN)bi > limit) limit = (UINT64)(UINTN)bi;
+    if (bi->kernel_base + bi->kernel_size > limit) limit = bi->kernel_base + bi->kernel_size;
+    limit = ALIGN_UP(limit, 1ULL << 30);
+
+    cr3 = paging_init(limit);
+    cs = read_cs();
+    slog("[kernel] cr3 switched\n");
+
+    /* allocator over the firmware memory map */
+    heap_init();
+
+    /* pixels go to a backbuffer from here on, and the desktop is drawn once */
+    gfx_init();
+    desktop_draw();
+
+    text_color = fb_rgb(120, 220, 255);
+    cur_x = MARGIN;
+    cur_y = 30;
+    text_scale = 6;
+    print("PLASMA KERNEL\n");
+    text_scale = 3;
+    text_color = fb_rgb(150, 150, 180);
+    print("RING 0 - NO FIRMWARE SERVICES\n");
+
+    /* the firmware's storage stack is gone; drive the controller ourselves */
+    disk_probe();
+    vfs_demo();
+
+
+    /* our own GDT + TSS must be live before the IDT refers to its selector */
+    gdt_init(bi->stack_top);
+    slog("[kernel] gdt + tss loaded, ring 3 segments ready\n");
+
+    /* interrupts */
+    idt_init();
+    pic_init();
+    pit_init();
+    lapic_init();
+    ioapic_init();
+    acpi_cpus_init();
+
+    /* bring the other cores up on our page tables */
+    smp_start_aps();
+    lapic_timer_calibrate();
+
+    /* state block */
+    text_color = fb_rgb(140, 240, 160);
+    cur_x = MARGIN;
+    cur_y = 110;
+    text_scale = 2;
+    print("PAGING ");
+    print_dec(limit >> 30);
+    print(" GIB IDENTITY MAPPED   CR3 ");
+    print_hex(cr3);
+    print("   CPL ");
+    print_dec(cs & 3);
+    print("\nHEAP AT ");
+    print_hex(heap_next);
+    print("   RSDP ");
+    print_hex(bi->rsdp);
+
+    probe = kmalloc_pages(4);
+    if (probe) {
+        UINT8 *q = (UINT8 *)probe;
+        int clean = 1;
+
+        for (int i = 0; i < 16 * 1024; i++) if (q[i]) { clean = 0; break; }
+        q[0] = 0xAB;
+        slog("[kernel] allocated 4 pages, zeroed=");
+        serial_putc(clean ? '1' : '0');
+        slog("\n");
+        print("\nALLOC 4 PAGES AT ");
+        print_hex((UINT64)(UINTN)probe);
+        print(clean ? " - ZEROED" : " - DIRTY");
+    }
+
+    status_redraw();
+
+    console_clear();
+    text_color = fb_rgb(235, 235, 245);
+    text_scale = 3;
+
+    /* this code is thread 0; three workers never yield, so any progress they
+     * make is proof the timer preempted them */
+    threads[0].used = 1;
+    nthreads = 1;
+    thread_create(&threads[1], worker_a); if (threads[1].used) nthreads = 2;
+    thread_create(&threads[2], worker_b); if (threads[2].used) nthreads = 3;
+    thread_create(&threads[3], worker_c); if (threads[3].used) nthreads = 4;
+    thread_create(&threads[4], user_task_a); if (threads[4].used) nthreads = 5;
+    thread_create(&threads[5], user_task_b); if (threads[5].used) nthreads = 6;
+    threads[0].cr3 = (UINT64)(UINTN)pml4;        /* the kernel's own space */
+
+    slog("[kernel] scheduler: ");
+    slog_dec((UINT64)(nthreads - 1));
+    slog(" threads\n");
+
+    mouse_init();
+
+    __asm__ __volatile__("sti");
+    slog("[kernel] interrupts enabled\n");
+
+    {
+        UINT64 last_log = 0;
+
+        for (;;) {
+            __asm__ __volatile__("hlt");
+
+            mouse_poll();
+            if (gtest_requested) {
+                gtest_requested = 0;
+                gtest_run();
+            }
+            if (mouse_moved) {
+                int ox = cur_px, oy = cur_py, had = cur_drawn;
+
+                mouse_moved = 0;
+                cursor_draw();
+                if (had) gfx_present_rect((UINT32)ox, (UINT32)oy, CUR_W, CUR_H);
+                gfx_present_rect((UINT32)cur_px, (UINT32)cur_py, CUR_W, CUR_H);
+                if (!mouse_logged) {
+                    mouse_logged = 1;
+                    slog("[mouse] moved after ");
+                    slog_dec(mouse_packets);
+                    slog(" packets, at ");
+                    slog_dec((UINT64)mouse_x);
+                    slog(",");
+                    slog_dec((UINT64)mouse_y);
+                    slog("\n");
+                }
+            }
+            if (fb_dirty) gfx_present();
+
+            if (ticks - last_log >= 100) {
+                last_log = ticks;
+                render_threads();
+                cursor_restore();            /* lift the cursor before the repaint */
+                panel_text();
+                cursor_draw();
+                gfx_present();
+                slog("[threads] ");
+                slog_dec(threads[1].counter);
+                slog(" ");
+                slog_dec(threads[2].counter);
+                slog(" ");
+                slog_dec(threads[3].counter);
+                slog(" sw=");
+                slog_dec(switches);
+                slog("\n");
+            }
+        }
+    }
+}
