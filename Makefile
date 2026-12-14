@@ -71,6 +71,10 @@ iso: $(EFI)
 run: $(EFI)
 	./scripts/run-qemu.sh $(ARGS)
 
+# boot the kernel from the CD image: ATAPI + ISO9660 instead of AHCI + FAT32
+iso-test: $(EFI) iso
+	python3 ./scripts/iso-test.py
+
 smoke: $(EFI)
 	./scripts/smoke.sh
 
@@ -81,4 +85,4 @@ kernel-test: $(EFI)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all test run esp gpt iso smoke kernel-test clean
+.PHONY: all test run esp gpt iso smoke kernel-test iso-test clean

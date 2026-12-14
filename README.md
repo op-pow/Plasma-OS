@@ -284,10 +284,21 @@ Closed since the first kernel version:
   calls `ap_main`. All three secondary cores report in:
   `[smp] aps online: 3 of 3`.
 
+- **ATAPI + ISO9660** — the CD image is a real root, not just a boot medium.
+  An AHCI port whose signature reads 0xEB14xxxx is an ATAPI drive, so the kernel
+  sends PACKET (0xA0) with the CDB in the command table at 0x40, bit 5 of the
+  command header set, features = 0x01 (DMA, *not* bit 1, which means "overlapping
+  command" and gets an immediate ABRT) and the byte-count limit in lcyl/hcyl.
+  READ(10) then returns 2048-byte sectors, the ISO9660 primary volume descriptor
+  is parsed from LBA 16, and directory records are walked with the ";1" version
+  suffix stripped. `make iso` + `make iso-test` verify `/README.MD` off the CD
+  byte for byte against the host file, plus SMP and ring 3 still running.
+
 Still missing: NVMe, a consolidated syscall ABI (three calls, no argument
 marshalling), actual work on the APs (they come up, take a stack and run kernel
-code, but then spin in `ap_main` — no per-CPU scheduler queue yet), and a
-scheduler policy beyond plain round robin.
+code, but then spin in `ap_main` — no per-CPU scheduler queue yet), a scheduler
+policy beyond plain round robin, and writes on the CD (ISO9660 is read-only, so
+the writable paths stay the FAT/GPT images).
 
 ## Magic 8 ball
 

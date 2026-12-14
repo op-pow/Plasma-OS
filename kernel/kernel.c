@@ -1022,8 +1022,9 @@ typedef struct {
     volatile UINT32 tfd, sig, ssts, sctl, serr, sact, ci, sntf, fbs;
 } AHCI_PORT;
 
-static AHCI_PORT *ahci_port;
-static int ahci_ready;
+static AHCI_PORT *ahci_port;      /* SATA disk, if there is one */
+static AHCI_PORT *ahci_cd;        /* ATAPI CD-ROM, if there is one */
+static int ahci_ready, cd_ready;
 
 static UINT8 ahci_cl[1024] __attribute__((aligned(1024)));
 static UINT8 ahci_fis[256] __attribute__((aligned(256)));
@@ -1104,16 +1105,46 @@ static int ahci_init(void)
         p->cmd |= 0x10;                             /* FIS receive enable */
         p->cmd |= 0x01;                             /* start */
 
-        ahci_port = p;
-        ahci_ready = 1;
-        slog("[disk] ahci port ");
-        slog_dec(i);
-        slog(" sig ");
-        slog_dec(p->sig);
-        slog("\n");
-        return 1;
+        /* sig low half 0x101 = SATA drive, 0xEB14 in the high half = ATAPI.
+         * Both get taken over here; which one we use is up to disk_probe. */
+        if ((p->sig >> 16) == 0xEB14) {
+            /* ATAPI first: its signature ends in 0x0101 too, so testing the
+             * low half first would call a CD-ROM a hard disk */
+            if (!cd_ready) {
+                /* The firmware may have stopped in the middle of an ATAPI
+                 * transfer, leaving BSY/DRQ set; a PACKET then comes back
+                 * ABRT. COMRESET the link and let it settle. */
+                UINT32 old_sctl = p->sctl, spins;
+
+                p->sctl = (old_sctl & ~0xFu) | 1u;      /* DET=1 comreset */
+                for (spins = 0; spins < 1000000; spins++) { __asm__ __volatile__("pause"); }
+                p->sctl = old_sctl & ~0xFu;
+                for (spins = 0; spins < 1000000; spins++)
+                    if ((p->ssts & 0x0F) == 3) break;
+                p->is = 0xFFFFFFFF;
+                p->serr = 0xFFFFFFFF;
+
+                ahci_cd = p;
+                cd_ready = 1;
+                slog("[disk] ahci port ");
+                slog_dec(i);
+                slog(" sig ");
+                slog_dec(p->sig);
+                slog(" atapi cd\n");
+            }
+        } else if ((p->sig & 0xFFFF) == 0x0101) {
+            if (!ahci_ready) {
+                ahci_port = p;
+                ahci_ready = 1;
+                slog("[disk] ahci port ");
+                slog_dec(i);
+                slog(" sig ");
+                slog_dec(p->sig);
+                slog(" sata\n");
+            }
+        }
     }
-    return 0;
+    return ahci_ready || cd_ready;
 }
 
 static int ahci_read_one(UINT32 lba)
@@ -1195,6 +1226,76 @@ static int ahci_read(UINT32 lba, UINT8 *buf, UINT32 count)
         if (!ahci_read_one(lba)) return 0;
         for (int i = 0; i < 512; i++) buf[i] = ahci_buf[i];
     }
+    return 1;
+}
+
+/* Read 2048-byte CD sectors through an AHCI PACKET command with an ATAPI
+ * READ(10). The CDB goes in the command table at offset 0x40 (the FIS owns
+ * 0x00-0x3F), and the FIS "features" word is the byte-count limit. */
+static int cd_read(UINT32 lba, UINT8 *buf, UINT32 count)
+{
+    AHCI_PORT *p = ahci_cd;
+    UINT32 *hdr = (UINT32 *)ahci_cl;
+    UINT8 *cfis = ahci_ct;
+    UINT8 *acmd = ahci_ct + 0x40;
+    volatile UINT32 *prdt = (volatile UINT32 *)(ahci_ct + 0x80);
+    UINT32 bytes, spins;
+
+    if (!cd_ready || count == 0 || count > 2) return 0;
+    bytes = count * 2048;
+
+    for (int i = 0; i < 256; i++) hdr[i] = 0;
+    for (int i = 0; i < 64; i++) ((UINT32 *)ahci_ct)[i] = 0;
+
+    hdr[0] = 5u | (1u << 5) | (1u << 16);    /* 5 dw FIS, ATAPI bit, 1 PRDT */
+    hdr[2] = (UINT32)(UINTN)ahci_ct;
+
+    cfis[0] = 0x27;
+    cfis[1] = 0x80;
+    cfis[2] = 0xA0;                          /* PACKET */
+    cfis[3] = 0x01;                          /* features: bit0 = DMA. Bit1 is
+     * "overlapping command" and the device answers that one with ABRT before
+     * it even looks at the packet */
+    cfis[5] = 0xFF;                          /* byte count limit, low  */
+    cfis[6] = 0xFF;                          /* byte count limit, high (lcyl/hcyl) */
+
+    acmd[0] = 0x28;                          /* READ(10) */
+    acmd[2] = (UINT8)(lba >> 24);            /* ATAPI CDBs are big endian */
+    acmd[3] = (UINT8)(lba >> 16);
+    acmd[4] = (UINT8)((lba >> 8) & 0xFF);
+    acmd[5] = (UINT8)lba;
+    acmd[7] = (UINT8)((count >> 8) & 0xFF);
+    acmd[8] = (UINT8)count;
+
+    prdt[0] = (UINT32)(UINTN)ahci_buf;
+    prdt[1] = 0;
+    prdt[2] = 0;
+    prdt[3] = bytes - 1;
+
+    p->is = 0xFFFFFFFF;
+    p->serr = 0xFFFFFFFF;
+    p->ci = 1;
+
+    for (spins = 0; spins < 3000000; spins++) if (!(p->ci & 1)) break;
+    if (spins == 3000000) {
+        slog("[cd] packet timed out is=");
+        slog_dec(p->is);
+        slog(" tfd=");
+        slog_dec(p->tfd);
+        slog("\n");
+        return 0;
+    }
+    if (p->is & 0x40000000) {
+        slog("[cd] packet error tfd=");
+        slog_dec(p->tfd);
+        slog(" is=");
+        slog_dec(p->is);
+        slog("\n");
+        p->is = 0xFFFFFFFF;
+        return 0;
+    }
+    p->is = 0xFFFFFFFF;
+    for (UINT32 i = 0; i < bytes; i++) buf[i] = ahci_buf[i];
     return 1;
 }
 
@@ -1291,6 +1392,8 @@ done:
 static FAT32 g_fs;
 static int g_fs_ok;
 
+static int iso_init(void);          /* defined with the ISO9660 reader below */
+
 static int disk_probe(void)
 {
     UINT8 boot[512];
@@ -1299,6 +1402,12 @@ static int disk_probe(void)
     int files = 0;
 
     ahci_init();
+
+    /* no SATA disk but a CD in the drive: the ISO is the root filesystem */
+    if (!ahci_ready && cd_ready) {
+        if (iso_init()) return 1;
+        return 0;
+    }
 
     if (!disk_read(0, boot, 1)) {
         slog("[disk] no usable disk\n");
@@ -1364,6 +1473,8 @@ typedef struct {
     UINT32 cluster_bytes;
     UINT32 data_lba;
     UINT32 fat_lba;
+    int iso;                 /* 1 = file lives on the ISO9660 volume */
+    UINT32 iso_lba;
     int valid;
 } KFILE;
 
@@ -1426,7 +1537,140 @@ static int dir_find(FAT32 *fs, UINT32 dir_cluster, const char *name,
     return 0;
 }
 
-static int vfs_open(FAT32 *fs, const char *path, KFILE *f)
+/* ---------------- ISO9660: the CD-ROM as a read-only root ---------------- */
+
+static int g_iso_ok;
+static UINT32 iso_root_lba, iso_root_size;
+static UINT8 iso_sec[2048] __attribute__((aligned(16)));
+
+static UINT32 le32(const UINT8 *p)
+{
+    return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) | ((UINT32)p[3] << 24);
+}
+
+/* ISO names are uppercase with a ";1" version suffix, and "README.;1" for a
+ * file with no extension. Compare the way a user would type it. */
+static int iso_name_eq(const UINT8 *nm, int nlen, const char *want)
+{
+    int i;
+
+    for (i = 0; i < nlen; i++) if (nm[i] == ';') { nlen = i; break; }
+    while (nlen > 0 && (nm[nlen - 1] == '.' || nm[nlen - 1] == ' ')) nlen--;
+
+    for (i = 0; i < nlen && want[i]; i++) {
+        char c = (char)nm[i], w = want[i];
+
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        if (w >= 'a' && w <= 'z') w = (char)(w - 32);
+        if (c != w) return 0;
+    }
+    return i == nlen && want[i] == 0;
+}
+
+static int iso_lookup(UINT32 dir_lba, UINT32 dir_size, const char *name,
+                      UINT32 *lba_out, UINT32 *size_out, int *is_dir)
+{
+    UINT32 nsec = (dir_size + 2047) / 2048;
+
+    for (UINT32 s = 0; s < nsec && s < 128; s++) {
+        if (!cd_read(dir_lba + s, iso_sec, 1)) return 0;
+
+        for (UINT32 off = 0; off < 2048;) {
+            UINT8 len = iso_sec[off];
+            UINT8 *e;
+
+            if (len == 0) break;                    /* padding to sector end */
+            if (off + len > 2048) break;
+            e = iso_sec + off;
+
+            /* skip "." and ".." (name length 1, byte 0 or 1) */
+            if (!(e[32] == 1 && (e[33] == 0 || e[33] == 1)) && e[32] > 0) {
+                if (iso_name_eq(e + 33, e[32], name)) {
+                    *lba_out = le32(e + 2);
+                    *size_out = le32(e + 10);
+                    *is_dir = (e[25] & 0x02) ? 1 : 0;
+                    return 1;
+                }
+            }
+            off += len;
+        }
+    }
+    return 0;
+}
+
+static int iso_init(void)
+{
+    UINT8 pvd[2048];
+
+    if (!cd_ready) return 0;
+    if (!cd_read(16, pvd, 1)) {
+        slog("[iso] cannot read the volume descriptor\n");
+        return 0;
+    }
+    if (pvd[0] != 1 || pvd[1] != 'C' || pvd[2] != 'D' || pvd[3] != '0' ||
+        pvd[4] != '0' || pvd[5] != '1') {
+        slog("[iso] no CD001 at lba 16, first bytes: ");
+        for (int i = 0; i < 8; i++) {
+            static const char hex[] = "0123456789abcdef";
+            char c = (char)pvd[i];
+            if (c >= 32 && c < 127) serial_putc(c);
+            else serial_putc('.');
+            serial_putc(hex[(pvd[i] >> 4) & 0xF]);
+            serial_putc(hex[pvd[i] & 0xF]);
+            serial_putc(' ');
+        }
+        slog("\n");
+        return 0;
+    }
+
+    iso_root_lba = le32(pvd + 156 + 2);
+    iso_root_size = le32(pvd + 156 + 10);
+    g_iso_ok = 1;
+    slog("[iso] CD001, root at lba ");
+    slog_dec(iso_root_lba);
+    slog(" size ");
+    slog_dec(iso_root_size);
+    slog("\n");
+    return 1;
+}
+
+static int iso_open(const char *path, KFILE *f)
+{
+    UINT32 dir_lba = iso_root_lba, dir_size = iso_root_size;
+    const char *p = path;
+
+    while (*p == '/') p++;
+
+    for (;;) {
+        char comp[32];
+        int n = 0;
+        UINT32 lba = 0, size = 0;
+        int is_dir = 0;
+
+        while (p[n] && p[n] != '/' && n < 31) { comp[n] = p[n]; n++; }
+        comp[n] = 0;
+        p += n;
+        while (*p == '/') p++;
+
+        if (n == 0) return 0;
+        if (!iso_lookup(dir_lba, dir_size, comp, &lba, &size, &is_dir)) return 0;
+
+        if (*p == 0) {
+            if (is_dir) return 0;
+            f->iso = 1;
+            f->iso_lba = lba;
+            f->size = size;
+            f->pos = 0;
+            f->valid = 1;
+            return 1;
+        }
+        if (!is_dir) return 0;
+        dir_lba = lba;
+        dir_size = size;
+    }
+}
+
+static int fat_open(FAT32 *fs, const char *path, KFILE *f)
 {
     UINT32 dir = fs->root_cluster;
     const char *p = path;
@@ -1456,6 +1700,8 @@ static int vfs_open(FAT32 *fs, const char *path, KFILE *f)
             f->cluster_bytes = fs->cluster_bytes;
             f->data_lba = fs->data_lba;
             f->fat_lba = fs->fat_lba;
+            f->iso = 0;              /* not on the CD: the struct is a stack
+                                      * local, so this has to be set */
             f->valid = 1;
             return 1;
         }
@@ -1469,6 +1715,21 @@ static UINT32 vfs_read(KFILE *f, void *buf, UINT32 len)
     UINT8 *out = (UINT8 *)buf;
     UINT8 sec[512];
     UINT32 done = 0;
+
+    if (f->iso) {
+        while (done < len && f->pos < f->size) {
+            UINT32 secno = f->pos / 2048, in = f->pos % 2048;
+            UINT32 n = 2048 - in;
+
+            if (n > f->size - f->pos) n = f->size - f->pos;
+            if (n > len - done) n = len - done;
+            if (!cd_read(f->iso_lba + secno, iso_sec, 1)) break;
+            for (UINT32 i = 0; i < n; i++) out[done + i] = iso_sec[in + i];
+            done += n;
+            f->pos += n;
+        }
+        return done;
+    }
 
     while (done < len && f->pos < f->size && f->cluster < 0x0FFFFFF8) {
         UINT32 per = f->cluster_bytes / 512;
@@ -1499,6 +1760,14 @@ static UINT32 vfs_read(KFILE *f, void *buf, UINT32 len)
     return done;
 }
 
+/* one open() for both filesystems: FAT32 first, then the CD */
+static int vfs_open(const char *path, KFILE *f)
+{
+    if (g_fs_ok && fat_open(&g_fs, path, f)) return 1;
+    if (g_iso_ok && iso_open(path, f)) return 1;
+    return 0;
+}
+
 /* checksum a whole file through the VFS and report it, so the host can verify
  * the kernel read exactly what is on the disk */
 /* NOTE: the path is passed as a literal at each call site on purpose. A table
@@ -1513,10 +1782,10 @@ static void vfs_dump(const char *path)
     UINT8 head[24];
     int head_len = 0;
 
-    if (!g_fs_ok) return;
+    if (!g_fs_ok && !g_iso_ok) return;
 
     {
-        if (!vfs_open(&g_fs, path, &f)) {
+        if (!vfs_open(path, &f)) {
             slog("[vfs] cannot open ");
             slog(path);
             slog("\n");
