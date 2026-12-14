@@ -67,6 +67,10 @@ gpt: $(EFI)
 iso: $(EFI)
 	./scripts/mkiso.sh
 
+# boot PlasmaOS in QEMU with a window; ARGS="-nographic" for serial only
+run: $(EFI)
+	./scripts/run-qemu.sh $(ARGS)
+
 smoke: $(EFI)
 	./scripts/smoke.sh
 
@@ -77,4 +81,4 @@ kernel-test: $(EFI)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all test esp gpt iso smoke kernel-test clean
+.PHONY: all test run esp gpt iso smoke kernel-test clean
