@@ -52,10 +52,10 @@ def main():
 
     accel = ["-accel", "kvm"] if pathlib.Path("/dev/kvm").exists() else ["-accel", "tcg"]
     cmd = [
-        "qemu-system-x86_64", "-machine", "q35", *accel, "-m", "512",
+        "qemu-system-x86_64", "-machine", "pc", *accel, "-m", "512",
         "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
         "-drive", f"if=pflash,format=raw,file={VARS}",
-        "-drive", f"format=raw,file=fat:rw:{ESP}",
+        "-drive", f"format=raw,file={BUILD / 'plasma-esp.img'}",
         "-net", "none", "-vga", "std", "-display", "none",
         "-serial", f"file:{SERIAL}",
         "-qmp", f"unix:{SOCK},server=on,wait=off",
@@ -122,6 +122,8 @@ def main():
         ("LAPIC timer interrupts firing", "[kernel] lapic timer running" in serial),
         ("bump allocator returned zeroed pages", "allocated 4 pages, zeroed=1" in serial),
         ("keyboard IRQ (via IOAPIC) delivered keystrokes", "[typed] hello kernel" in serial),
+        ("ATA disk read with our own driver", "[disk] fat at" in serial),
+        ("FAT32 root directory parsed in kernel", "EFI/" in serial and "README.MD" in serial),
         ("preemptive scheduler started 3 threads", "[kernel] scheduler: 3 threads" in serial),
         ("all three threads made progress", threads_progress),
         ("context switches observed", switches_seen),

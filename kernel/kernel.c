@@ -701,6 +701,182 @@ static void *kmalloc_pages(UINT64 pages)
     return p;
 }
 
+/* ---------------- ATA PIO + FAT32: reading our own disk without firmware ---------------- */
+
+static UINT16 inw(UINT16 port)
+{
+    UINT16 value;
+
+    __asm__ __volatile__("inw %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+static int ata_read(UINT32 lba, UINT8 *buf, UINT32 count)
+{
+    for (UINT32 s = 0; s < count; s++, lba++, buf += 512) {
+        UINT32 spins;
+
+        outb(0x1F6, (UINT8)(0xE0 | ((lba >> 24) & 0x0F)));   /* master, LBA */
+        for (int i = 0; i < 4; i++) (void)inb(0x3F6);
+        outb(0x1F2, 1);
+        outb(0x1F3, (UINT8)(lba & 0xFF));
+        outb(0x1F4, (UINT8)((lba >> 8) & 0xFF));
+        outb(0x1F5, (UINT8)((lba >> 16) & 0xFF));
+        outb(0x1F7, 0x20);                                   /* READ SECTORS */
+
+        for (spins = 0; spins < 2000000; spins++) {
+            UINT8 st = inb(0x1F7);
+
+            if (st & 0x01) return 0;                         /* ERR */
+            if (!(st & 0x80) && (st & 0x08)) break;          /* DRQ */
+        }
+        if (spins == 2000000) return 0;
+
+        for (int i = 0; i < 256; i++) ((UINT16 *)buf)[i] = inw(0x1F0);
+    }
+    return 1;
+}
+
+typedef struct {
+    UINT32 fat_lba;
+    UINT32 data_lba;
+    UINT32 cluster_bytes;
+    UINT32 root_cluster;
+} FAT32;
+
+static int fat32_init(FAT32 *fs, const UINT8 *boot, UINT32 part_lba)
+{
+    UINT16 bps = (UINT16)(boot[11] | (boot[12] << 8));
+    const UINT8 spc = boot[13];
+    UINT16 reserved = (UINT16)(boot[14] | (boot[15] << 8));
+    const UINT8 fats = boot[16];
+    UINT32 fatsz = (UINT32)boot[36] | ((UINT32)boot[37] << 8) |
+                   ((UINT32)boot[38] << 16) | ((UINT32)boot[39] << 24);
+
+    if (bps != 512 || !spc || !fatsz || !reserved) return 0;
+    if (boot[82] != 'F' || boot[83] != 'A' || boot[84] != 'T') return 0;
+
+    fs->fat_lba = part_lba + reserved;
+    fs->data_lba = part_lba + reserved + fats * fatsz;
+    fs->cluster_bytes = (UINT32)spc * 512;
+    fs->root_cluster = (UINT32)boot[44] | ((UINT32)boot[45] << 8) |
+                       ((UINT32)boot[46] << 16) | ((UINT32)boot[47] << 24);
+    return 1;
+}
+
+static UINT32 fat_next(FAT32 *fs, UINT32 cluster)
+{
+    UINT8 sec[512];
+    UINT32 off = cluster * 4;
+
+    if (!ata_read(fs->fat_lba + off / 512, sec, 1)) return 0x0FFFFFFF;
+    return ((UINT32)sec[off % 512] | ((UINT32)sec[(off % 512) + 1] << 8) |
+            ((UINT32)sec[(off % 512) + 2] << 16) | ((UINT32)sec[(off % 512) + 3] << 24))
+           & 0x0FFFFFFF;
+}
+
+static void fat_list(FAT32 *fs, int *files_out)
+{
+    UINT8 sec[512];
+    UINT32 cluster = fs->root_cluster;
+    int files = 0;
+    int guard = 0;
+
+    while (cluster < 0x0FFFFFF8 && guard++ < 16) {
+        UINT32 per_cluster = fs->cluster_bytes / 512;
+
+        for (UINT32 s = 0; s < per_cluster; s++) {
+            if (!ata_read(fs->data_lba + (cluster - 2) * per_cluster + s, sec, 1)) return;
+
+            for (int off = 0; off < 512; off += 32) {
+                UINT8 *e = sec + off;
+                char name[13];
+                int n = 0;
+
+                if (e[0] == 0x00) goto done;
+                if (e[0] == 0xE5 || e[11] == 0x0F) continue;   /* deleted / LFN */
+                if (e[11] & 0x08) continue;                    /* volume label */
+
+                for (int i = 0; i < 8 && e[i] != ' '; i++) name[n++] = (char)e[i];
+                if (!(e[11] & 0x10)) {
+                    name[n++] = '.';
+                    for (int i = 8; i < 11 && e[i] != ' '; i++) name[n++] = (char)e[i];
+                }
+                if (e[11] & 0x10) name[n++] = '/';
+                name[n] = 0;
+
+                slog("[disk] ");
+                slog(name);
+                slog(" ");
+                slog_dec(((UINT32)e[28] | ((UINT32)e[29] << 8) |
+                          ((UINT32)e[30] << 16) | ((UINT32)e[31] << 24)));
+                slog(" bytes\n");
+                files++;
+            }
+        }
+        cluster = fat_next(fs, cluster);
+    }
+done:
+    *files_out = files;
+}
+
+static int disk_probe(void)
+{
+    UINT8 boot[512];
+    UINT32 part_lba = 0;
+    FAT32 fs;
+    int files = 0;
+
+    if (!ata_read(0, boot, 1)) {
+        slog("[disk] no ATA device\n");
+        return 0;
+    }
+
+    if (boot[510] == 0x55 && boot[511] == 0xAA && boot[446 + 4] != 0 &&
+        (boot[446 + 8] | boot[446 + 9] | boot[446 + 10] | boot[446 + 11]) != 0) {
+        part_lba = (UINT32)boot[446 + 8] | ((UINT32)boot[446 + 9] << 8) |
+                   ((UINT32)boot[446 + 10] << 16) | ((UINT32)boot[446 + 11] << 24);
+        if (!ata_read(part_lba, boot, 1)) return 0;
+        slog("[disk] MBR, partition starts at lba ");
+        slog_dec(part_lba);
+        slog("\n");
+    } else {
+        slog("[disk] superfloppy at lba 0\n");
+    }
+
+    if (!fat32_init(&fs, boot, part_lba)) {
+        slog("[disk] not FAT32: bps=");
+        slog_dec((UINT64)(boot[11] | (boot[12] << 8)));
+        slog(" spc=");
+        slog_dec(boot[13]);
+        slog(" reserved=");
+        slog_dec((UINT64)(boot[14] | (boot[15] << 8)));
+        slog(" fats=");
+        slog_dec(boot[16]);
+        slog(" fatsz=");
+        slog_dec((UINT64)((UINT32)boot[36] | ((UINT32)boot[37] << 8) |
+                          ((UINT32)boot[38] << 16) | ((UINT32)boot[39] << 24)));
+        slog(" type=");
+        for (int i = 82; i < 90; i++) serial_putc((char)(boot[i] ? boot[i] : '.'));
+        slog("\n");
+        return 0;
+    }
+
+    slog("[disk] fat at ");
+    slog_dec(fs.fat_lba);
+    slog(", data at ");
+    slog_dec(fs.data_lba);
+    slog(", root cluster ");
+    slog_dec(fs.root_cluster);
+    slog("\n");
+
+    fat_list(&fs, &files);
+    slog("[disk] ");
+    slog_dec((UINT64)files);
+    slog(" entries in the root\n");
+    return files;
+}
+
 /* ---------------- preemptive round-robin scheduler ---------------- */
 
 #define MAX_THREADS 4
@@ -986,6 +1162,9 @@ void kmain(BOOT_INFO *info)
 
     /* allocator over the firmware memory map */
     heap_init();
+
+    /* the firmware's storage stack is gone; drive the controller ourselves */
+    disk_probe();
 
     /* interrupts */
     idt_init();
