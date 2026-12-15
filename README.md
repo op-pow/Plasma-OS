@@ -464,6 +464,12 @@ Closed since the first kernel version:
     page width and 720 px high), transparent alpha blending, and logs
     `[browser] img url -> 200, N bytes (png WxH)`. Up to 12 images / 48 MB
     decoded pool per page. JPEG/GIF/WebP are not decoded yet.
+  - **Centered columns/flow**: block elements with a numeric/percent `width` or
+    `max-width` plus `margin: 0 auto` (or margin-left/right auto) are centred
+    with their line wrapping constrained to that column; flex-ish containers
+    with `justify-content/align-items: center` centre their inline content,
+    and `margin: 0 auto` centres images. The wrap width now respects block
+    padding/centering insets.
   - **Buttons + positioned boxes**: `<button>` and `<input type=button|submit>`
     render as proper bordered button boxes with padded clickable areas (the
     whole box hit-tests to the node, inline flow preserved); CSS
@@ -538,7 +544,8 @@ Closed since the first kernel version:
   `Settings`, `Plasma OS`), and the browser draws the same glyphs.
 - **Terminal shell** - the window is a real terminal emulator for the kernel's
   own shell, prompt `plasma> `, with line editing (backspace), a 16-entry
-  history and built-ins: `help`, `clear`, `echo`, `uname`, `whoami`, `date`
+  history (Up/Down arrows recall history and restore the line you were typing)
+  and built-ins: `help`, `clear`, `echo`, `uname`, `whoami`, `date`
   (full RTC date + time), `uptime`, `free` (heap), `pwd`, `ls [path]`,
   `cd [path]`, `cat <file>`, `history`, `8ball`, `gtest`, `mode WxH`,
   `poweroff`, `reboot`. Characters are echoed from the keyboard IRQ into the

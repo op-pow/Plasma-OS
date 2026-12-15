@@ -4614,6 +4614,9 @@ static void input_wheel(int wheel)
 static char sh_cwd[96] = "/";
 static char sh_hist[16][120];
 static int sh_hist_n, sh_hist_next;
+static int sh_hist_pos;              /* 0 = editing new line, 1 = newest ... */
+static char sh_hist_saved[256];
+static int sh_hist_saved_len;
 static volatile int sh_ready;
 static char sh_line[256];
 
@@ -5044,6 +5047,56 @@ static void sh_execute(const char *line)
     }
 }
 
+static void sh_hist_show(void)
+{
+    while (typed_len > 0) { console_putc(8); typed_len--; }
+    int n = 0;
+
+    while (typed[n] && n < (int)sizeof typed - 1) {
+        console_putc(typed[n]);
+        n++;
+    }
+    typed_len = n;
+    console_dirty = 1;
+    fb_dirty = 1;
+}
+
+static void sh_hist_load(int pos)
+{
+    if (pos <= 0) {
+        int n = sh_hist_saved_len;
+        for (int i = 0; i < n; i++) typed[i] = sh_hist_saved[i];
+        typed[n] = 0;
+        sh_hist_pos = 0;
+    } else {
+        int idx = (sh_hist_next - pos + 16) % 16;
+        int n = 0;
+        while (sh_hist[idx][n] && n < (int)sizeof typed - 1) {
+            typed[n] = sh_hist[idx][n];
+            n++;
+        }
+        typed[n] = 0;
+        sh_hist_pos = pos;
+    }
+    sh_hist_show();
+}
+
+static void sh_hist_step(int dir)
+{
+    if (sh_hist_n <= 0) return;
+    if (dir < 0) {                   /* Up arrow */
+        if (sh_hist_pos == 0) {
+            int n = typed_len;
+            for (int i = 0; i < n; i++) sh_hist_saved[i] = typed[i];
+            sh_hist_saved[n] = 0;
+            sh_hist_saved_len = n;
+        }
+        if (sh_hist_pos < sh_hist_n) sh_hist_load(sh_hist_pos + 1);
+    } else {                         /* Down arrow */
+        if (sh_hist_pos > 0) sh_hist_load(sh_hist_pos - 1);
+    }
+}
+
 /* run a submitted line outside the keyboard IRQ, then show the prompt */
 static void shell_poll(void)
 {
@@ -5081,7 +5134,11 @@ static void kbd_key(UINT8 sc)
             return;
         }
         gui_tap = 0;                 /* any other extended key breaks the tap */
-        if (launcher_open) (void)launcher_ext_key(sc);
+        if (launcher_open) { (void)launcher_ext_key(sc); return; }
+        if (focused == APP_TERM && !gui_down && !ctrl_down && !alt_down) {
+            if (sc == 0x48) { sh_hist_step(-1); return; }      /* Up */
+            if (sc == 0x50) { sh_hist_step(1); return; }       /* Down */
+        }
         return;                                               /* other extended */
     }
 
@@ -5178,6 +5235,8 @@ static void kbd_key(UINT8 sc)
         for (i = 0; i <= typed_len && i < (int)sizeof sh_line - 1; i++) sh_line[i] = typed[i];
         sh_line[i] = 0;
         typed_len = 0;
+        sh_hist_pos = 0;
+        sh_hist_saved_len = 0;
         sh_ready = 1;
         return;
     }

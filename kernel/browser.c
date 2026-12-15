@@ -41,6 +41,7 @@ typedef struct BStyle {
     UINT8 pos;                   /* 0 static, 1 relative, 2 absolute, 3 fixed */
     UINT8 has_x, has_y, x_right, y_bottom, has_w, has_h;
     UINT8 x_pct, y_pct, w_pct, h_pct, x_center;
+    UINT8 mx_auto;
     UINT16 pos_x, pos_y, box_w, box_h;
 } BStyle;
 
@@ -291,7 +292,10 @@ static void lay_raw_char(LAY *lw, BCTX *c, BStyle *st, BNode *src, char ch)
     BR_LINE *L = &lw->lines[lw->cur];
     UINT32 cw = 6u * st->scale;
 
-    if (L->len > 0 && lw->line_w + cw > lw->maxw) {
+    UINT32 wrap_w = lw->maxw;
+    if (c && wrap_w > c->pad_left + c->pad_right + 32)
+        wrap_w -= c->pad_left + c->pad_right;
+    if (L->len > 0 && lw->line_w + cw > wrap_w) {
         int cut = L->last_space != 0xFFFF ? L->last_space : -1;
 
         if (cut > 0 && cut < L->len - 1) {
@@ -440,6 +444,8 @@ static int layout_img_node(LAY *lw, BCTX *ctx, BNode *n, BStyle *st)
 
     UINT32 dw = img_dim_attr(n, "width");
     UINT32 dh = img_dim_attr(n, "height");
+    if (!dw && st->has_w && !st->w_pct) dw = st->box_w;
+    if (!dh && st->has_h && !st->h_pct) dh = st->box_h;
     if (dw && !dh) dh = (UINT32)((UINT64)im->h * dw / im->w);
     else if (dh && !dw) dw = (UINT32)((UINT64)im->w * dh / im->h);
     else if (!dw) { dw = im->w; dh = im->h; }
@@ -458,6 +464,7 @@ static int layout_img_node(LAY *lw, BCTX *ctx, BNode *n, BStyle *st)
     if (st->margin_top > lw->pending_margin) lw->pending_margin = st->margin_top;
     BCTX cc = *ctx;
     cc.align = st->align;
+    if (st->mx_auto) cc.align = 1;
     lay_open_line(lw, &cc, st);
     if (lw->cur < 0) return 1;
     BR_LINE *L = &lw->lines[lw->cur];
@@ -519,6 +526,16 @@ static void layout_node(LAY *lw, BCTX *ctx, BNode *n)
         cc.pad_right = ctx->pad_right + st->pad_right;
         cc.pre = (UINT8)(st->pre || ctx->pre);
         if (st->has_bg) { cc.has_bg = 1; cc.bg = st->bg; }
+        if (st->mx_auto && st->has_w) {
+            UINT32 cw = st->w_pct ? lw->maxw * st->box_w / 100 : st->box_w;
+            UINT32 outer = lw->maxw > ctx->pad_left + ctx->pad_right
+                           ? lw->maxw - ctx->pad_left - ctx->pad_right : 0;
+            if (cw > 0 && cw + 16 < outer) {
+                UINT32 inset = (outer - cw) / 2;
+                cc.pad_left += inset;
+                cc.pad_right += inset;
+            }
+        }
 
         if (b_streq(t, "hr")) {
             BStyle hs = *st;

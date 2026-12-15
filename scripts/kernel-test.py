@@ -365,6 +365,27 @@ def main():
         time.sleep(1.0)
         type_text(qmp, "uname\n", delay=0.08)
         time.sleep(0.8)
+        uname_before = SERIAL.read_text(errors="replace").count("[shell] uname\n")
+
+        print("terminal history: Up recalls uname, Down restores the typed line")
+        type_text(qmp, "par", delay=0.08)
+        time.sleep(0.25)
+        qmp.hmp("sendkey up")
+        time.sleep(0.35)
+        qmp.hmp("sendkey ret")
+        time.sleep(0.7)
+        uname_after = SERIAL.read_text(errors="replace").count("[shell] uname\n")
+        type_text(qmp, "par", delay=0.08)
+        time.sleep(0.25)
+        qmp.hmp("sendkey up")
+        time.sleep(0.35)
+        qmp.hmp("sendkey down")
+        time.sleep(0.35)
+        qmp.hmp("sendkey ret")
+        time.sleep(0.7)
+        hist_ok = (uname_after == uname_before + 1 and
+                   "[typed] par\n" in SERIAL.read_text(errors="replace") and
+                   "[shell] par\n" in SERIAL.read_text(errors="replace"))
 
         def click_px(px, py, w=1920, h=1080):
             ax = round(px * 32767 / (w - 1))
@@ -696,8 +717,12 @@ def main():
         m1_ppm = BUILD / "kernel-multi1.ppm"
         qmp.screendump(m1_ppm)
         Image.open(m1_ppm).save(BUILD / "kernel-multi1.png")
-        click_px(178, 400)           # terminal strip visible behind browser+wifi
-        time.sleep(0.6)
+        ft_before = SERIAL.read_text(errors="replace").count("[wm] focus terminal")
+        for _ in range(3):
+            click_px(178, 400)       # terminal strip visible behind browser+wifi
+            time.sleep(0.5)
+            if SERIAL.read_text(errors="replace").count("[wm] focus terminal") > ft_before:
+                break
         m2_ppm = BUILD / "kernel-multi2.ppm"
         qmp.screendump(m2_ppm)
         Image.open(m2_ppm).save(BUILD / "kernel-multi2.png")
@@ -1108,6 +1133,7 @@ def main():
         ("tablet abs event moved the cursor", "[tablet] moved to" in serial),
         ("terminal window dragged by its title bar", "[wm] window dropped at" in serial),
         ("shell runs commands (uname)", "[shell] uname" in serial),
+        ("terminal Up/Down arrows browse history and restore typed text", hist_ok),
         ("minimize button hides the window", "[wm] terminal minimize" in serial),
         ("taskbar restores minimized window", "[wm] terminal restore" in serial),
         ("taskbar click ignored while normal", "[wm] terminal -> ignored" in serial),

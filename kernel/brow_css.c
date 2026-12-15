@@ -342,9 +342,13 @@ static void css_apply_decl(BStyle *st, const char *prop, const char *val, UINT32
             else st->align = 0;
             prio[P_ALIGN] = pri;
         }
-    } else if (b_streq(p, "margin-top") || b_streq(p, "margin-bottom") || b_streq(p, "margin")) {
+    } else if (b_streq(p, "margin-top") || b_streq(p, "margin-bottom") || b_streq(p, "margin") ||
+               b_streq(p, "margin-left") || b_streq(p, "margin-right")) {
         int v = css_parse_len(val, 0);
 
+        if (b_streq(p, "margin") && css_has_word(val, "auto")) st->mx_auto = 1;
+        if ((b_streq(p, "margin-left") || b_streq(p, "margin-right")) && css_has_word(val, "auto"))
+            st->mx_auto = 1;
         if (v < 0) v = 0;
         if (v > 400) v = 400;
         if (b_streq(p, "margin-top") || b_streq(p, "margin")) {
@@ -352,6 +356,11 @@ static void css_apply_decl(BStyle *st, const char *prop, const char *val, UINT32
         }
         if (b_streq(p, "margin-bottom") || b_streq(p, "margin")) {
             if (pri >= prio[P_MARGIN_BOTTOM]) { st->margin_bottom = (UINT16)v; prio[P_MARGIN_BOTTOM] = pri; }
+        }
+    } else if (b_streq(p, "justify-content") || b_streq(p, "align-items") || b_streq(p, "place-items")) {
+        if (pri >= prio[P_ALIGN]) {
+            if (css_has_word(val, "center")) st->align = 1;
+            prio[P_ALIGN] = pri;
         }
     } else if (b_streq(p, "padding-left") || b_streq(p, "padding-right") || b_streq(p, "padding")) {
         int v = css_parse_len(val, 0);
@@ -403,7 +412,7 @@ static void css_apply_decl(BStyle *st, const char *prop, const char *val, UINT32
                 st->y_pct = (UINT8)pct; st->pos_y = (UINT16)v; prio[P_POS_Y] = pri;
             }
         }
-    } else if (b_streq(p, "width") || b_streq(p, "height")) {
+    } else if (b_streq(p, "width") || b_streq(p, "height") || b_streq(p, "max-width")) {
         int pct = 0, v = 0;
         const char *q = val;
         while (*q == ' ' || *q == '\t') q++;
@@ -412,7 +421,7 @@ static void css_apply_decl(BStyle *st, const char *prop, const char *val, UINT32
         else v = css_parse_len(val, st->scale);
         if (v < 0) v = 0;
         if (v > 2000) v = 2000;
-        if (b_streq(p, "width")) {
+        if (b_streq(p, "width") || b_streq(p, "max-width")) {
             if (pri >= prio[P_WIDTH] && v > 0) {
                 st->has_w = 1; st->w_pct = (UINT8)pct; st->box_w = (UINT16)v; prio[P_WIDTH] = pri;
             }
@@ -785,6 +794,7 @@ static void css_ua_defaults(BNode *n, BStyle *st)
     st->has_w = st->has_h = 0;
     st->x_pct = st->y_pct = st->w_pct = st->h_pct = 0;
     st->x_center = 0;
+    st->mx_auto = 0;
     st->pos_x = st->pos_y = st->box_w = st->box_h = 0;
     if (dom_is_skip_render(n)) { st->display = 2; return; }
     if (dom_attr(n, "hidden")) st->display = 2;
