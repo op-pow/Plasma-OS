@@ -62,6 +62,15 @@ BROWSER_LONG = b"""<!doctype html><html><body>
 
 class BrowserHandler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path.startswith("/redir"):
+            host = self.headers.get("Host", "10.0.2.2")
+            body = b"redirecting"
+            self.send_response(302)
+            self.send_header("Location", f"http://{host}/page2.html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path.startswith("/long"):
             body = BROWSER_LONG
         else:
@@ -323,6 +332,17 @@ def main():
         type_text(qmp, "browse https://example.com/\n", delay=0.05)
         time.sleep(1.5)
 
+        print("http redirect from the shell browse command")
+        click_px(266, 1052)          # taskbar TERMINAL
+        time.sleep(0.6)
+        type_text(qmp, f"browse {burl}/redir\n", delay=0.05)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if f"[browser] GET {burl}/page2.html -> 200" in SERIAL.read_text(errors="replace"):
+                break
+            time.sleep(0.2)
+        time.sleep(0.8)
+
         print("wifi app: scan, open join, wpa2 dialog, enterprise dialog, persistence")
         click_px(560, 1052)          # taskbar WIFI
         time.sleep(1.0)
@@ -473,6 +493,8 @@ def main():
     browser_scrolled = ("[browser] scroll -> " in after_scroll and after_scroll != before_scroll)
     browser_switch = ("[wm] taskbar -> terminal" in serial and "[wm] browser close" in serial)
     browser_https_err = "https://example.com/ -> error 2" in serial
+    browser_redirect = (f"[net] redirect -> {burl}/page2.html" in serial and
+                        f"[browser] GET {burl}/page2.html -> 200, {len(BROWSER_PAGE)} bytes" in serial)
 
     wifi_scanned = scans_b > scans_a and scans_a >= 1
     wifi_open_join = '[wifi] connect "PlasmaGuest" (open) -> connected' in serial
@@ -610,6 +632,7 @@ def main():
         ("browser wheel scrolled the long page", browser_scrolled),
         ("taskbar switched apps and browser close returned to terminal", browser_switch),
         ("browser reports https as unsupported (no TLS)", browser_https_err),
+        ("shell browse follows an absolute HTTP redirect without URL corruption", browser_redirect),
         ("wifi app scans continuously and flags 2.4 GHz networks with a warning",
          wifi_scanned and wifi_warning_pixels()),
         ("wifi joins an open 5 GHz network on click", wifi_open_join),

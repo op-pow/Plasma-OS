@@ -665,12 +665,28 @@ static int url_parse(const char *url, char *host, int hcap, UINT16 *port,
     const char *p = url, *slash, *colon;
     int hn = 0, pn = 0;
 
-    if (p[0] == 'h' && p[1] == 't' && p[2] == 't' && p[3] == 'p' && p[4] == 's' &&
-        p[5] == ':' && p[6] == '/' && p[7] == '/')
-        return -2;
-    if (p[0] == 'h' && p[1] == 't' && p[2] == 't' && p[3] == 'p' && p[4] == ':' &&
-        p[5] == '/' && p[6] == '/')
-        p += 7;
+    /* scheme is case-insensitive (hostnames are not uppercased by the UI font) */
+    {
+        char s0 = p[0], s1 = p[1], s2 = p[2], s3 = p[3], s4 = p[4];
+
+        if (s0 >= 'A' && s0 <= 'Z') s0 = (char)(s0 + 32);
+        if (s1 >= 'A' && s1 <= 'Z') s1 = (char)(s1 + 32);
+        if (s2 >= 'A' && s2 <= 'Z') s2 = (char)(s2 + 32);
+        if (s3 >= 'A' && s3 <= 'Z') s3 = (char)(s3 + 32);
+        if (s4 >= 'A' && s4 <= 'Z') s4 = (char)(s4 + 32);
+        if (s0 == 'h' && s1 == 't' && s2 == 't' && s3 == 'p' && s4 == 's' &&
+            p[5] == ':' && p[6] == '/' && p[7] == '/')
+            return -2;
+        if (s0 == 'h' && s1 == 't' && s2 == 't' && s3 == 'p' && s4 == ':' &&
+            p[5] == '/' && p[6] == '/')
+            p += 7;
+    }
+    /* reject control bytes or spaces anywhere in the remainder */
+    for (const char *q = p; *q; q++) {
+        UINT8 b = (UINT8)*q;
+
+        if (b < 32 || b >= 127 || b == ' ') return -1;
+    }
     slash = p;
     while (*slash && *slash != '/') slash++;
     colon = p;
@@ -805,6 +821,8 @@ static int http_get(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_len,
     if (status_out) *status_out = 0;
     if (redirect && redirect_cap > 0) redirect[0] = 0;
 
+    host[0] = 0;
+    path[0] = 0;
     rc = url_parse(url, host, sizeof host, &port, path, sizeof path);
     if (rc) return rc;
     if (!net_ready) return -10;
@@ -876,6 +894,16 @@ static int http_get(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_len,
         for (int i = 0; path[i] && req_len < sizeof req - 1; i++) req[req_len++] = (UINT8)path[i];
         while (*b && req_len < sizeof req - 1) req[req_len++] = (UINT8)*b++;
         for (int i = 0; host[i] && req_len < sizeof req - 1; i++) req[req_len++] = (UINT8)host[i];
+        if (port != 80 && req_len < sizeof req - 6) {
+            char tmp[6];
+            int t = 0;
+
+            req[req_len++] = ':';
+            UINT16 v = port;
+
+            while (v) { tmp[t++] = (char)('0' + v % 10); v = (UINT16)(v / 10); }
+            while (t--) req[req_len++] = (UINT8)tmp[t];
+        }
         while (*c && req_len < sizeof req - 1) req[req_len++] = (UINT8)*c++;
     }
     net_send_tcp(mac, ip, sport, port, snd_nxt, rcv_nxt, 0x18, 8192, req, req_len);
@@ -1141,8 +1169,10 @@ static int net_http_fetch(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_l
         if (rc) break;
         if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && loc[0]) {
             /* absolute Location only; https redirects report unsupported */
-            for (int i = 0; i < (int)sizeof next - 1 && loc[i]; i++) next[i] = loc[i];
-            next[sizeof next - 1] = 0;
+            int ni = 0;
+
+            for (int i = 0; loc[i] && ni < (int)sizeof next - 1; i++) next[ni++] = loc[i];
+            next[ni] = 0;
             if (next[0] == '/') {
                 /* relative redirect: reuse the old scheme+host */
                 char host[64], path[256];
@@ -1175,8 +1205,12 @@ static int net_http_fetch(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_l
             slog("[net] redirect -> ");
             slog(next);
             slog("\n");
-            for (int i = 0; i < (int)sizeof cur - 1 && next[i]; i++) cur[i] = next[i];
-            cur[sizeof cur - 1] = 0;
+            {
+                int ci = 0;
+
+                for (int i = 0; next[i] && ci < (int)sizeof cur - 1; i++) cur[ci++] = next[i];
+                cur[ci] = 0;
+            }
             continue;
         }
         break;

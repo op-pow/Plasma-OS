@@ -662,30 +662,57 @@ static void browser_navigate(const char *url)
     if (!brow_inited) browser_open();
     if (!brow_html || !brow_lines) return;
 
-    /* default scheme: bare host/path means http:// */
+    /* copy printable ASCII only; trim surrounding whitespace/control bytes */
     {
+        char clean[BROW_URL_MAX];
+        int cn = 0, lead = 1, last = -1;
+
+        for (int i = 0; url[i] && cn < (int)sizeof clean - 1; i++) {
+            UINT8 b = (UINT8)url[i];
+
+            if (b < 32 || b >= 127) continue;
+            if (lead && b == ' ') continue;
+            clean[cn] = (char)b;
+            if (b != ' ') last = cn;
+            cn++;
+            lead = 0;
+        }
+        if (last < 0) clean[0] = 0;
+        else clean[last + 1] = 0;
+
+        /* default scheme: bare host/path means http://; lowercase the scheme */
         int has_scheme = 0;
-        char c0 = url[0], c1 = url[1], c2 = url[2], c3 = url[3];
+        char c0 = clean[0], c1 = clean[1], c2 = clean[2], c3 = clean[3], c4 = clean[4];
 
         if (c0 >= 'A' && c0 <= 'Z') c0 = (char)(c0 + 32);
         if (c1 >= 'A' && c1 <= 'Z') c1 = (char)(c1 + 32);
         if (c2 >= 'A' && c2 <= 'Z') c2 = (char)(c2 + 32);
         if (c3 >= 'A' && c3 <= 'Z') c3 = (char)(c3 + 32);
-        if (c0 == 'h' && c1 == 't' && c2 == 't' && c3 == 'p' &&
-            (url[4] == ':' || (url[4] == 's' && url[5] == ':') ||
-             (url[4] == 'S' && url[5] == ':')))
+        if (c4 >= 'A' && c4 <= 'Z') c4 = (char)(c4 + 32);
+        int skip = 0;
+
+        if (c0 == 'h' && c1 == 't' && c2 == 't' && c3 == 'p' && c4 == ':' &&
+            clean[5] == '/' && clean[6] == '/') {
             has_scheme = 1;
-        if (has_scheme) {
-            for (int i = 0; url[i] && n < (int)sizeof norm - 1; i++) norm[n++] = url[i];
-            norm[n] = 0;
+            skip = 7;
+        } else if (c0 == 'h' && c1 == 't' && c2 == 't' && c3 == 'p' && c4 == 's' &&
+                   clean[5] == ':' && clean[6] == '/' && clean[7] == '/') {
+            has_scheme = 1;
+            skip = 8;
+            norm[n++] = 'h'; norm[n++] = 't'; norm[n++] = 't'; norm[n++] = 'p';
+            norm[n++] = 's'; norm[n++] = ':'; norm[n++] = '/'; norm[n++] = '/';
         } else {
             const char *pre = "http://";
-            int p = 0;
 
-            while (*pre && p < (int)sizeof norm - 1) norm[p++] = *pre++;
-            for (int i = 0; url[i] && p < (int)sizeof norm - 1; i++) norm[p++] = url[i];
-            norm[p] = 0;
+            while (*pre && n < (int)sizeof norm - 1) norm[n++] = *pre++;
         }
+        if (has_scheme && skip == 7) {
+            const char *pre = "http://";
+
+            while (*pre && n < (int)sizeof norm - 1) norm[n++] = *pre++;
+        }
+        for (int i = skip; clean[i] && n < (int)sizeof norm - 1; i++) norm[n++] = clean[i];
+        norm[n] = 0;
     }
 
     slog("[browser] GET ");
@@ -807,7 +834,7 @@ static void browser_kbd(UINT8 sc, char c)
         }
         return;
     }
-    if (!c || (UINT8)c < 32) return;
+    if (!c || (UINT8)c < 32 || (UINT8)c >= 127) return;
     if (brow_fresh) {
         brow_edit_len = 0;
         brow_edit[0] = 0;
