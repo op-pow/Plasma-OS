@@ -476,7 +476,15 @@ Closed since the first kernel version:
     `position:absolute|fixed` with `left/top/right/bottom/width/height` and
     `background-color` paints overlay boxes with wrapped text on top of the
     page viewport.
-  - **Limits**: HTTP only (no TLS/HTTPS), JPEG/GIF/WebP images are not
+  - **HTTPS**: TLS 1.3 client in `kernel/tls.c` — X25519 ECDHE, AES-128-GCM-
+    SHA256, SHA-256/HMAC/HKDF key schedule, encrypted ClientHello/ServerHello
+    handshake, server Finished verification, HTTP/1.0 inside encrypted records
+    and HTTPS redirects (relative redirects keep the scheme). Logs `[tls] ...`
+    and `[net] https status ...`. Certificate chains are parsed/logged but
+    **signature/CA validation is not implemented yet** (encrypted transport,
+    not authenticated against a trust store); browser page/script/CSS/image
+    fetches all follow https://.
+  - **Limits**: HTTPS has no certificate validation yet, JPEG/GIF/WebP images are not
     decoded, CSS flex/grid/position:relative/inline-block/float/animations/
     @media are limited or ignored, JS numbers are 64-bit integers (no floats),
     no `eval`/`async`/`await`/classes/modules/fetch/XHR/localStorage, and

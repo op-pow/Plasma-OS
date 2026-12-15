@@ -666,6 +666,7 @@ static int url_parse(const char *url, char *host, int hcap, UINT16 *port,
     int hn = 0, pn = 0;
 
     /* scheme is case-insensitive (hostnames are not uppercased by the UI font) */
+    int https = 0;
     {
         char s0 = p[0], s1 = p[1], s2 = p[2], s3 = p[3], s4 = p[4];
 
@@ -675,11 +676,12 @@ static int url_parse(const char *url, char *host, int hcap, UINT16 *port,
         if (s3 >= 'A' && s3 <= 'Z') s3 = (char)(s3 + 32);
         if (s4 >= 'A' && s4 <= 'Z') s4 = (char)(s4 + 32);
         if (s0 == 'h' && s1 == 't' && s2 == 't' && s3 == 'p' && s4 == 's' &&
-            p[5] == ':' && p[6] == '/' && p[7] == '/')
-            return -2;
-        if (s0 == 'h' && s1 == 't' && s2 == 't' && s3 == 'p' && s4 == ':' &&
-            p[5] == '/' && p[6] == '/')
+            p[5] == ':' && p[6] == '/' && p[7] == '/') {
+            https = 1; p += 8;
+        } else if (s0 == 'h' && s1 == 't' && s2 == 't' && s3 == 'p' && s4 == ':' &&
+                   p[5] == '/' && p[6] == '/') {
             p += 7;
+        }
     }
     /* reject control bytes or spaces anywhere in the remainder */
     for (const char *q = p; *q; q++) {
@@ -695,7 +697,7 @@ static int url_parse(const char *url, char *host, int hcap, UINT16 *port,
     if (hn <= 0 || hn >= hcap) return -1;
     for (int i = 0; i < hn; i++) host[i] = p[i];
     host[hn] = 0;
-    *port = 80;
+    *port = https ? 443 : 80;
     if (colon < slash) {
         UINT32 v = 0;
         int d = 0;
@@ -800,6 +802,8 @@ static int net_chunked_done(const UINT8 *b, UINT32 len)
     }
     return 0;
 }
+
+#include "tls.c"
 
 /* GET an HTTP URL into out (body only). Returns 0 ok, <0 error.
  * status_out receives the HTTP status code; redirect receives Location if any. */
@@ -1165,7 +1169,9 @@ static int net_http_fetch(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_l
     cur[n1] = 0;
 
     for (int hop = 0; hop < 4; hop++) {
-        rc = http_get(cur, out, cap, &n, &status, loc, sizeof loc);
+        int cur_https = cur[0]=='h' && cur[1]=='t' && cur[2]=='t' && cur[3]=='p' && cur[4]=='s' && cur[5]==':';
+        rc = cur_https ? tls_https_get(cur, out, cap, &n, &status, loc, sizeof loc)
+                       : http_get(cur, out, cap, &n, &status, loc, sizeof loc);
         if (rc) break;
         if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && loc[0]) {
             /* absolute Location only; https redirects report unsupported */
@@ -1180,11 +1186,11 @@ static int net_http_fetch(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_l
                 int p = 0;
 
                 if (url_parse(cur, host, sizeof host, &port, path, sizeof path) == 0) {
-                    const char *pre = "http://";
+                    const char *pre = cur_https ? "https://" : "http://";
                     p = 0;
                     while (*pre && p < (int)sizeof next - 1) next[p++] = *pre++;
                     for (int i = 0; host[i] && p < (int)sizeof next - 1; i++) next[p++] = host[i];
-                    if (port != 80) {
+                    if (port != (cur_https ? 443 : 80)) {
                         char pb[8];
                         int pd = 0;
                         UINT16 v = port;

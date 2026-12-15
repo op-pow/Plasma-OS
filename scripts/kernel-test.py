@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import threading
+import ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -286,10 +287,29 @@ def start_browser_server():
     return srv, srv.server_address[1]
 
 
+def start_tls_server():
+    key = BUILD / "tls-test.key"
+    crt = BUILD / "tls-test.crt"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", str(key), "-out", str(crt), "-days", "2",
+                    "-subj", "/CN=10.0.2.2"], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    srv = ThreadingHTTPServer(("0.0.0.0", 0), BrowserHandler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(str(crt), str(key))
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, srv.server_address[1]
+
+
 def main():
     if not (BUILD / "BOOTX64.EFI").exists():
         sys.exit("build/BOOTX64.EFI missing - run make")
     browser_srv, bport = start_browser_server()
+    tls_srv, tls_port = start_tls_server()
     burl = f"http://10.0.2.2:{bport}"
 
     subprocess.run([str(ROOT / "scripts" / "mkesp.sh")], check=True,
@@ -615,10 +635,6 @@ def main():
         time.sleep(0.6)
         click_px(1778, 137)          # browser close box -> terminal
         time.sleep(0.6)
-        print("https error path")
-        type_text(qmp, "browse https://example.com/\n", delay=0.05)
-        time.sleep(1.5)
-
         print("http redirect from the shell browse command")
         click_px(266, 1052)          # taskbar TERMINAL
         time.sleep(0.6)
@@ -674,6 +690,15 @@ def main():
         pos_ppm = BUILD / "kernel-pos.ppm"
         qmp.screendump(pos_ppm)
         Image.open(pos_ppm).save(BUILD / "kernel-pos.png")
+
+        print("HTTPS page over TLS 1.3")
+        type_text(qmp, f"https://10.0.2.2:{tls_port}/page2.html\n", delay=0.05)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if f"[browser] GET https://10.0.2.2:{tls_port}/page2.html -> 200" in SERIAL.read_text(errors="replace"):
+                break
+            time.sleep(0.2)
+        time.sleep(0.8)
 
         print("wifi app: scan, open join, wpa2 dialog, enterprise dialog, persistence")
         launcher_launch("wifi")
@@ -853,6 +878,7 @@ def main():
 
         qmp.cmd("quit")
         browser_srv.shutdown()
+        tls_srv.shutdown()
     finally:
         try:
             qemu.wait(timeout=15)
@@ -887,7 +913,6 @@ def main():
     browser_nav = (f"[browser] enter {burl}/long" in serial and bool(m_bl))
     browser_scrolled = ("[browser] scroll -> " in after_scroll and after_scroll != before_scroll)
     browser_switch = ("[wm] terminal -> front" in serial and "[wm] browser close" in serial)
-    browser_https_err = "https://example.com/ -> error 2" in serial
     browser_redirect = (f"[net] redirect -> {burl}/page2.html" in serial and
                         f"[browser] GET {burl}/page2.html -> 200, {len(BROWSER_PAGE)} bytes" in serial)
 
@@ -928,6 +953,8 @@ def main():
             yellow = sum(n for col, n in counts.items() if col[0] > 190 and col[1] > 170 and col[2] < 110)
             return red > 500 and green > 500 and blue > 500 and yellow > 500
 
+    https_ok = (f"[browser] GET https://10.0.2.2:{tls_port}/page2.html -> 200" in serial and
+                "[tls] handshake ok (TLS 1.3 AES-128-GCM-SHA256)" in serial)
     image_png_ok = (f"[browser] img {burl}/pic.png -> 200" in serial and
                     "(png 1280x720)" in serial and image_colors_ok())
 
@@ -1109,7 +1136,6 @@ def main():
         ("browser address bar navigated to a second page", browser_nav),
         ("browser wheel scrolled the long page", browser_scrolled),
         ("taskbar switched apps and browser close returned to terminal", browser_switch),
-        ("browser reports https as unsupported (no TLS)", browser_https_err),
         ("shell browse follows an absolute HTTP redirect without URL corruption", browser_redirect),
         ("CSS rules, selectors, colors, backgrounds and inline styles render", eng_css_ok),
         ("external JS, inline JS, setTimeout and DOM updates run without errors", eng_js_ok),
@@ -1142,6 +1168,7 @@ def main():
         ("Windows key opens/closes launcher; Esc closes it without halting", launcher_ok and launcher_esc_ok),
         ("Win+letter combo does not open launcher or type into apps", win_combo_ok),
         ("taskbar only has buttons for open apps, sorted by open order", taskbar_only_open_ok and taskbar_order_ok),
+        ("HTTPS TLS 1.3 handshake + fetch", https_ok),
         ("PNG HD image fetched, decoded and drawn", image_png_ok),
         ("CSS absolute/fixed boxes positioned correctly", position_boxes_ok()),
         ("settings app changes wallpaper and toggles resolution 1920/1280", settings_ok),

@@ -3,7 +3,7 @@
  * brow_css.c and brow_js.c (all included here). The renderer lays the DOM
  * out into styled, word-wrapped text cells and paints them with the kernel's
  * 5x7 font (bold/italic/underline/colors/backgrounds/CSS font sizes).
- * HTTP/1.0 only - no TLS; PNG images decode and draw; JS numbers are integers.
+ * HTTP/1.0 and HTTPS (TLS 1.3); PNG images decode and draw; JS numbers are integers.
  */
 
 #define BROW_MAX_LINES 650
@@ -752,7 +752,7 @@ static void msg_layout(void)
     lay_blank_line(&brow_lw, &ctx);
     b_zero(&h, sizeof h);
     h.scale = 2; h.has_color = 1; h.color = fb_rgb(90, 96, 112);
-    lay_emit_str(&brow_lw, &ctx, &h, 0, "HTML + CSS + JS SUPPORTED - HTTP:// ONLY (NO HTTPS). TRY HTTP://INFO.CERN.CH/ OR HTTP://10.0.2.2:8000/");
+    lay_emit_str(&brow_lw, &ctx, &h, 0, "HTML + CSS + JS SUPPORTED - HTTP:// AND HTTPS:// (TLS 1.3, NO CERT VALIDATION YET).");
     lay_flush(&brow_lw);
     brow_nlines = brow_lw.n;
     if (brow_nlines > BROW_MAX_LINES) brow_nlines = BROW_MAX_LINES;
@@ -787,31 +787,36 @@ static void url_resolve(const char *base, const char *href, char *out, UINT32 ca
         out[n] = 0;
         return;
     }
+    const char *p = base;
+    const char *auth_end = 0;
+    const char *scheme = "http:";
+
+    if (p && b_strieq_n(p, "https://", 8)) {
+        p += 8; scheme = "https:"; auth_end = p;
+        while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') auth_end++;
+    } else if (p && b_strieq_n(p, "http://", 7)) {
+        p += 7; auth_end = p;
+        while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') auth_end++;
+    }
     if (href[0] == '/' && href[1] == '/') {
         int n = 0;
-        const char *pre = "http:";
-
-        while (*pre && n < (int)cap - 1) out[n++] = *pre++;
+        while (*scheme && n < (int)cap - 1) out[n++] = *scheme++;
         for (int i = 0; href[i] && n < (int)cap - 1; i++) out[n++] = href[i];
         out[n] = 0;
         return;
     }
-    const char *p = base;
-    const char *auth_end = 0;
-
-    if (p && b_strieq_n(p, "http://", 7)) {
-        p += 7;
-        auth_end = p;
-        while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') auth_end++;
-    }
     if (href[0] == '/' && href[1] != '/') {
         int n = 0;
-        const char *pre = "http://";
-
+        const char *pre = scheme;
+        const char *sbase = base;
+        if (b_strieq_n(sbase, "https://", 8)) sbase += 8;
+        else if (b_strieq_n(sbase, "http://", 7)) sbase += 7;
+        else sbase = "";
         while (*pre && n < (int)cap - 1) out[n++] = *pre++;
-        if (auth_end) {
-            for (const char *q = p; q < auth_end && n < (int)cap - 1; q++) out[n++] = *q;
-        }
+        while (*pre == 0 && 0) {}
+        out[n++] = '/'; out[n++] = '/';
+        if (n > (int)cap - 1) n = (int)cap - 1;
+        for (const char *q = sbase; q < auth_end && n < (int)cap - 1; q++) out[n++] = *q;
         for (int i = 0; href[i] && n < (int)cap - 1; i++) out[n++] = href[i];
         out[n] = 0;
         return;
@@ -847,7 +852,7 @@ static void brow_parse_css_tree(BNode *n)
                 char rurl[BROW_URL_MAX + 64];
 
                 url_resolve(brow_url, href, rurl, sizeof rurl);
-                if (b_strieq_n(rurl, "http://", 7) && brow_css_buf) {
+                if ((b_strieq_n(rurl, "http://", 7) || b_strieq_n(rurl, "https://", 8)) && brow_css_buf) {
                     UINT32 got = 0;
                     int status = 0;
                     char final[BROW_URL_MAX];
@@ -892,7 +897,7 @@ static void brow_run_scripts_tree(BNode *n)
                 char rurl[BROW_URL_MAX + 64];
 
                 url_resolve(brow_url, src, rurl, sizeof rurl);
-                if (b_strieq_n(rurl, "http://", 7) && brow_js_buf) {
+                if ((b_strieq_n(rurl, "http://", 7) || b_strieq_n(rurl, "https://", 8)) && brow_js_buf) {
                     UINT32 got = 0;
                     int status = 0;
                     char final[BROW_URL_MAX];
@@ -1251,7 +1256,7 @@ static void browser_open(void)
     brow_has_html = 0;
     brow_focus_input = 0;
     browser_show_message("Plasma Browser",
-        "HTML + CSS + JavaScript engine over e1000 + ARP/IPv4/DNS/TCP/HTTP.");
+        "HTML + CSS + JavaScript engine over e1000 + ARP/IPv4/DNS/TCP/HTTP/HTTPS(TLS 1.3).");
     slog("[browser] ready, buffer ");
     slog_dec(brow_html_cap);
     slog(" bytes, ");
@@ -1394,7 +1399,12 @@ static void browser_navigate(const char *url)
 
         switch (rc) {
         case -1:  why = "MALFORMED URL (TRY HTTP://HOST/PATH)"; break;
-        case -2:  why = "HTTPS IS NOT SUPPORTED - THIS BROWSER HAS NO TLS"; break;
+        case -2:  why = "BAD URL SCHEME"; break;
+        case -16: why = "TLS HANDSHAKE FAILED"; break;
+        case -17: why = "TLS: SERVER CHOSE UNSUPPORTED CIPHER"; break;
+        case -18: why = "TLS ALERT FROM SERVER"; break;
+        case -19: why = "TLS RECORD DECRYPT FAILED"; break;
+        case -20: why = "TLS FINISHED VERIFY FAILED"; break;
         case -10: why = "NO NETWORK ADAPTER (NEED AN E1000 NIC)"; break;
         case -11: why = "DNS LOOKUP FAILED - CANNOT RESOLVE THAT HOST"; break;
         case -12: why = "ARP FAILED - GATEWAY DID NOT ANSWER"; break;

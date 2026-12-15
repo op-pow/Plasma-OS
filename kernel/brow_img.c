@@ -375,7 +375,7 @@ static BImage *brow_img_get(const char *url)
     while (url[n] && n < BROW_URL_MAX - 1) { slot->url[n] = url[n]; n++; }
     slot->url[n] = 0;
     slot->state = 2;
-    if (!b_strieq_n(url, "http://", 7)) {
+    if (!b_strieq_n(url, "http://", 7) && !b_strieq_n(url, "https://", 8)) {
         slog("[browser] img ");
         slog(url);
         slog(" -> unsupported scheme\n");
