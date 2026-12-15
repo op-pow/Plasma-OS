@@ -176,6 +176,24 @@ def main():
             qmp.cmd("input-send-event", {"events": [
                 {"type": "btn", "data": {"down": False, "button": "left"}}]})
             time.sleep(0.45)
+        def drag_px(x1, y1, x2, y2):
+            def ax(px): return round(px * 32767 / 1919)
+            def ay(py): return round(py * 32767 / 1079)
+            qmp.cmd("input-send-event", {"events": [
+                {"type": "abs", "data": {"axis": "x", "value": ax(x1)}},
+                {"type": "abs", "data": {"axis": "y", "value": ay(y1)}}]})
+            time.sleep(0.2)
+            qmp.cmd("input-send-event", {"events": [
+                {"type": "btn", "data": {"down": True, "button": "left"}}]})
+            time.sleep(0.15)
+            qmp.cmd("input-send-event", {"events": [
+                {"type": "abs", "data": {"axis": "x", "value": ax(x2)}},
+                {"type": "abs", "data": {"axis": "y", "value": ay(y2)}}]})
+            time.sleep(0.3)
+            qmp.cmd("input-send-event", {"events": [
+                {"type": "btn", "data": {"down": False, "button": "left"}}]})
+            time.sleep(0.45)
+
         print("nudging the ps/2 mouse through QMP")
         for _ in range(6):
             qmp.cmd("input-send-event", {"events": [
@@ -299,7 +317,7 @@ def main():
         time.sleep(0.6)
         click_px(410, 1052)          # taskbar BROWSER
         time.sleep(0.6)
-        click_px(1738, 102)          # browser close box -> terminal
+        click_px(1778, 137)          # browser close box -> terminal
         time.sleep(0.6)
         print("https error path")
         type_text(qmp, "browse https://example.com/\n", delay=0.05)
@@ -314,18 +332,18 @@ def main():
         scans_a = SERIAL.read_text(errors="replace").count("[wifi] scan ")
         time.sleep(2.5)
         scans_b = SERIAL.read_text(errors="replace").count("[wifi] scan ")
-        click_px(500, 195)           # row 0: first 5 GHz network (open)
+        click_px(500, 252)           # row 0: first 5 GHz network (open)
         time.sleep(0.8)
         w2_ppm = BUILD / "kernel-wifi2.ppm"
         qmp.screendump(w2_ppm)
         Image.open(w2_ppm).save(BUILD / "kernel-wifi2.png")
-        click_px(500, 251)           # row 1: WPA2 network
+        click_px(500, 308)           # row 1: WPA2 network
         time.sleep(0.6)
         type_text(qmp, "abc\n", delay=0.05)
         time.sleep(0.5)
         type_text(qmp, "correcthorse\n", delay=0.05)
         time.sleep(0.8)
-        click_px(500, 363)           # row 3: enterprise network
+        click_px(500, 420)           # row 3: enterprise network
         time.sleep(0.6)
         type_text(qmp, "alice", delay=0.05)
         qmp.hmp("sendkey tab")
@@ -335,13 +353,88 @@ def main():
         w3_ppm = BUILD / "kernel-wifi3.ppm"
         qmp.screendump(w3_ppm)
         Image.open(w3_ppm).save(BUILD / "kernel-wifi3.png")
-        click_px(1738, 102)          # wifi close box
+        click_px(1818, 167)          # wifi close box
         time.sleep(0.8)
         click_px(560, 1052)          # reopen wifi app
         time.sleep(1.2)
         w4_ppm = BUILD / "kernel-wifi4.ppm"
         qmp.screendump(w4_ppm)
         Image.open(w4_ppm).save(BUILD / "kernel-wifi4.png")
+
+        print("multi-window: all three apps open, layering, focus behind click")
+        m1_ppm = BUILD / "kernel-multi1.ppm"
+        qmp.screendump(m1_ppm)
+        Image.open(m1_ppm).save(BUILD / "kernel-multi1.png")
+        click_px(178, 400)           # terminal strip visible behind browser+wifi
+        time.sleep(0.6)
+        m2_ppm = BUILD / "kernel-multi2.ppm"
+        qmp.screendump(m2_ppm)
+        Image.open(m2_ppm).save(BUILD / "kernel-multi2.png")
+        click_px(1798, 120)          # browser-only corner visible behind terminal+wifi
+        time.sleep(0.6)
+        m3_ppm = BUILD / "kernel-multi3.ppm"
+        qmp.screendump(m3_ppm)
+        Image.open(m3_ppm).save(BUILD / "kernel-multi3.png")
+
+        print("browser: maximize, restore, minimize, taskbar restore, close, reopen")
+        click_px(1754, 137)          # browser maximize (at 200,120)
+        time.sleep(0.6)
+        mmax_ppm = BUILD / "kernel-multi-bmax.ppm"
+        qmp.screendump(mmax_ppm)
+        Image.open(mmax_ppm).save(BUILD / "kernel-multi-bmax.png")
+        click_px(1874, 17)           # restore (maximized box)
+        time.sleep(0.5)
+        click_px(1730, 137)          # minimize
+        time.sleep(0.5)
+        click_px(410, 1052)          # taskbar BROWSER restore
+        time.sleep(0.5)
+        click_px(1778, 137)          # close
+        time.sleep(0.5)
+        click_px(410, 1052)          # reopen
+        time.sleep(0.5)
+
+        print("independent dragging: browser, wifi, terminal")
+        drag_px(800, 137, 900, 157)  # browser 200,120 -> 300,140
+        click_px(560, 1052)          # wifi taskbar -> front
+        drag_px(800, 167, 700, 187)  # wifi 240,150 -> 140,170
+        click_px(266, 1052)          # terminal taskbar -> front
+        drag_px(760, 107, 700, 117)  # terminal 160,90 -> 100,100
+
+        print("terminal: maximize/restore, minimize/restore, close/reopen with apps open")
+        click_px(1654, 117)          # terminal maximize (at 100,100)
+        time.sleep(0.5)
+        click_px(1874, 17)           # restore
+        time.sleep(0.4)
+        click_px(1630, 117)          # minimize
+        time.sleep(0.4)
+        click_px(266, 1052)          # taskbar restore
+        time.sleep(0.4)
+        click_px(1678, 117)          # close
+        time.sleep(0.4)
+        click_px(266, 1052)          # taskbar open
+        time.sleep(0.4)
+
+        print("wifi: maximize/restore, minimize/restore, close/reopen (connection kept)")
+        click_px(560, 1052)          # wifi front
+        time.sleep(0.4)
+        click_px(1694, 187)          # wifi maximize (at 140,170)
+        time.sleep(0.5)
+        wmax_ppm = BUILD / "kernel-multi-wmax.ppm"
+        qmp.screendump(wmax_ppm)
+        Image.open(wmax_ppm).save(BUILD / "kernel-multi-wmax.png")
+        click_px(1874, 17)           # restore
+        time.sleep(0.4)
+        click_px(1670, 187)          # minimize
+        time.sleep(0.4)
+        click_px(560, 1052)          # taskbar restore
+        time.sleep(0.4)
+        click_px(1718, 187)          # close
+        time.sleep(0.4)
+        click_px(560, 1052)          # reopen
+        time.sleep(0.8)
+        mfinal_ppm = BUILD / "kernel-multi-final.ppm"
+        qmp.screendump(mfinal_ppm)
+        Image.open(mfinal_ppm).save(BUILD / "kernel-multi-final.png")
 
         qmp.cmd("quit")
         browser_srv.shutdown()
@@ -392,14 +485,56 @@ def main():
                     "[wifi] connection kept in background" in serial and
                     '[wifi] open, connected to "CorpNet"' in serial)
 
+    multi_focus = ("[wm] focus terminal" in serial and "[wm] focus browser" in serial)
+    drops = [tuple(int(v) for v in m) for m in
+             re.findall(r"\[wm\] window dropped at (\d+),(\d+)", serial)]
+
+    def near(pt, want):
+        return len(pt) == 2 and abs(pt[0] - want[0]) <= 2 and abs(pt[1] - want[1]) <= 2
+
+    multi_move = (len(drops) >= 4 and
+                  near(drops[-3], (300, 140)) and
+                  near(drops[-2], (140, 170)) and
+                  near(drops[-1], (100, 100)))
+
+    def multi_browser_maximized():
+        if not (BUILD / "kernel-multi-bmax.png").exists():
+            return False
+        with Image.open(BUILD / "kernel-multi-bmax.png") as img:
+            rgb = img.convert("RGB")
+            # page viewport reaches the left edge when maximized: x=30,y=500 is
+            # the light page background, not the dark desktop wallpaper
+            r, g, b = rgb.getpixel((30, 500))
+            return r > 200 and g > 200 and b > 200
+
+    def multi_wifi_maximized():
+        if not (BUILD / "kernel-multi-wmax.png").exists():
+            return False
+        with Image.open(BUILD / "kernel-multi-wmax.png") as img:
+            rgb = img.convert("RGB")
+            # maximized wifi: row area starts near the left edge (dark panel,
+            # not wallpaper, and not the light browser page)
+            r, g, b = rgb.getpixel((30, 500))
+            return r < 90 and g < 90 and b < 130
+
+    per_app_controls = (
+        "[wm] browser maximize 1" in serial and "[wm] browser maximize 0" in serial and
+        "[wm] browser minimize" in serial and "[wm] browser restore" in serial and
+        "[wm] browser close" in serial and
+        "[wm] maximize 1" in serial and "[wm] maximize 0" in serial and
+        "[wm] minimize" in serial and "[wm] taskbar -> restore" in serial and
+        "[wm] close" in serial and "[wm] taskbar -> open" in serial and
+        "[wm] wifi maximize 1" in serial and "[wm] wifi maximize 0" in serial and
+        "[wm] wifi minimize" in serial and "[wm] wifi restore" in serial)
+
     def wifi_warning_pixels():
         if not (BUILD / "kernel-wifi1.png").exists():
             return False
         with Image.open(BUILD / "kernel-wifi1.png") as img:
             rgb = img.convert("RGB")
             amber = 0
-            for y in range(150, 920, 2):
-                for x in range(180, 1740, 2):
+            for y in range(140, 960, 2):
+                for x in range(150, 1850, 2):
                     r, g, b = rgb.getpixel((x, y))
                     if r > 200 and 130 < g < 230 and b < 130:
                         amber += 1
@@ -481,6 +616,10 @@ def main():
         ("wifi asks for a WPA2 password (rejects short, accepts valid)", wifi_wpa2),
         ("wifi enterprise asks for username + password", wifi_ent),
         ("wifi connection survives closing and reopening the app", wifi_persist),
+        ("all three apps layer; clicking a window behind brings it to front", multi_focus),
+        ("browser, wifi and terminal move independently by their title bars", multi_move),
+        ("maximize fills the screen for browser and wifi", multi_browser_maximized() and multi_wifi_maximized()),
+        ("minimize/maximize/close work per app with taskbar restore/reopen", per_app_controls),
         ("4 s spinning-CD boot splash ran", splash_ran),
         ("splash frames show a silver disc that rotates", splash_spin()),
         ("ps/2 mouse moved the cursor", "[mouse] moved after" in serial),

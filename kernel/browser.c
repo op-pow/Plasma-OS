@@ -58,19 +58,10 @@ static UINT32 brow_color(UINT8 style)
     }
 }
 
-/* browser window geometry: same footprint as the terminal's normal window */
+/* browser window geometry comes from the window manager (own x/y/max) */
 static void browser_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
 {
-    UINT32 sw = bi->fb_width, sh = bi->fb_height;
-    UINT32 mx = sw / 12, top = sh / 12, bot = PANEL_H + sh / 12;
-
-    if (mx < 12) mx = 12;
-    if (top < 12) top = 12;
-    if (sh <= top + bot + 140) { top = 10; bot = PANEL_H + 10; }
-    *x = mx;
-    *y = top;
-    *w = sw > 2 * mx ? sw - 2 * mx : sw;
-    *h = sh > top + bot ? sh - top - bot : 100;
+    app_rect(APP_BROWSER, x, y, w, h);
 }
 
 /* content viewport inside browser window */
@@ -547,34 +538,12 @@ static void browser_scroll(int delta)
 static void browser_draw_window(void)
 {
     UINT32 bx, by, bw, bh, vx, vy, vw, vh;
-    UINT32 minx, maxx, closex;
     UINT32 sx = cur_x, sy = cur_y, sc = text_color, ss = text_scale;
 
     browser_rect(&bx, &by, &bw, &bh);
     browser_view(&vx, &vy, &vw, &vh);
 
-    /* frame + title bar */
-    fb_rect(bx - 4, by - 4, bw + 8, bh + 8, fb_rgb(18, 18, 44));
-    fb_rect(bx, by, bw, bh, fb_rgb(10, 10, 20));
-    fb_rect(bx, by, bw, 34, fb_rgb(28, 28, 62));
-    fb_rect(bx, by + 34, bw, 2, fb_rgb(0, 190, 255));
-    fb_rect(bx, by + 36, 2, bh - 36, fb_rgb(46, 46, 92));
-    fb_rect(bx + bw - 2, by + 36, 2, bh - 36, fb_rgb(46, 46, 92));
-    fb_rect(bx, by + bh - 2, bw, 2, fb_rgb(46, 46, 92));
-
-    cur_x = bx + 14;
-    cur_y = by + 10;
-    text_scale = 2;
-    text_color = fb_rgb(200, 220, 255);
-    print("BROWSER");
-
-    title_btn_rects(bx, by, bw, &minx, &maxx, &closex);
-    (void)minx; (void)maxx;
-    draw_title_box(closex, by + 8, fb_rgb(28, 28, 62), fb_rgb(150, 170, 220));
-    for (UINT32 i = 0; i < 10; i++) {
-        fb_rect(closex + 5 + i, by + 12 + i, 2, 2, fb_rgb(255, 140, 140));
-        fb_rect(closex + 14 - i, by + 12 + i, 2, 2, fb_rgb(255, 140, 140));
-    }
+    wm_draw_frame(APP_BROWSER, "BROWSER", fb_rgb(0, 190, 255));
 
     /* address bar */
     fb_rect(bx + 12, by + 44, bw - 24, 26, fb_rgb(14, 16, 34));
@@ -659,7 +628,7 @@ static void browser_open(void)
 {
     if (brow_inited) return;
     brow_inited = 1;
-    brow_html_cap = 64 * 1024 - 2;
+    brow_html_cap = 256 * 1024 - 2;
     brow_html = (UINT8 *)kmalloc_pages((brow_html_cap + 2 + 4095) / 4096);
     brow_lines = (BROW_LINE *)kmalloc_pages((sizeof(BROW_LINE) * BROW_MAX_LINES + 4095) / 4096);
     if (!brow_html || !brow_lines) {
@@ -736,7 +705,7 @@ static void browser_navigate(const char *url)
         body[n] = 0;
         browser_show_message("LOADING...", body);
         brow_repaint = 1;
-        if (active_app == 1) window_repaint();
+        if (app_visible(APP_BROWSER)) window_repaint();
     }
 
     rc = net_http_fetch(norm, brow_html, brow_html_cap, &got, &status, final, (int)sizeof final);
@@ -792,7 +761,7 @@ static void browser_navigate(const char *url)
         slog("\n");
     }
     brow_repaint = 1;
-    if (active_app == 1) window_repaint();
+    if (app_visible(APP_BROWSER)) window_repaint();
 }
 
 static void browser_reflow(void)
@@ -861,10 +830,9 @@ static void browser_repaint_if_needed(void)
         browser_navigate(url);
         brow_repaint = 1;
     }
-    if (brow_repaint && active_app == 1) {
+    if (brow_repaint) {
         brow_repaint = 0;
-        window_repaint();
-    } else if (brow_repaint && active_app != 1) {
-        brow_repaint = 0;
+        if (focused == APP_BROWSER && app_visible(APP_BROWSER))
+            window_repaint();
     }
 }

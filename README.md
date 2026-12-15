@@ -413,7 +413,8 @@ Closed since the first kernel version:
 - **Web browser (text/HTML)** - the taskbar `BROWSER` app (or `browse [url]`
   in the terminal; `fetch <url>` also prints a page) is a real HTTP client and
   text renderer in the kernel: e1000 NIC driver, ARP, IPv4, UDP/DNS, TCP and
-  HTTP/1.0 `GET` (redirects followed, no TLS/HTTPS, no CSS/JS/images). HTML is
+  HTTP/1.0 `GET` (Content-Length and chunked transfer decoding, 256 KiB page
+  buffer, redirects followed, no TLS/HTTPS, no CSS/JS/images). HTML is
   parsed to wrapped styled lines (h1-h3, paragraphs, lists, <br>, <hr>,
   entities; script/style/head skipped) and drawn with the 5x7 font; the address
   bar is editable (type + Enter), the wheel scrolls the page, and the title-bar
@@ -435,21 +436,21 @@ Closed since the first kernel version:
   GHz and open/WPA2/WPA3/enterprise because QEMU and VirtualBox emulate
   Ethernet NICs, not 802.11 hardware; a real card would also need a chipset
   driver and a WPA2/WPA3 supplicant. Logs `[wifi]` lines.
-- **Window controls + taskbar app** - the terminal title bar carries three
-  boxes: minimize (hides the window), maximize (toggles full screen above the
-  taskbar) and close (hides the window and marks it closed). The taskbar
-  `TERMINAL` app button opens the window when it is closed, restores it when
-  minimized, and does nothing while it is normal or maximized; it is drawn
-  lit while the window is visible and dimmed when hidden/minimized. Buttons
-  read the left mouse button from PS/2 packet byte 0 bit 0 and the
-  virtio-tablet `EV_KEY` `BTN_LEFT` (0x110).
-- **Window dragging** - press the left button on the terminal title bar and
-  move the pointer: the window follows the cursor 1:1 and the console text
-  travels with it (geometry is derived from the window rect, so scrollback and
-  typing stay anchored inside the frame). The window is clamped to the screen
-  and can never slide under the taskbar; releasing the button drops it, and a
-  click in the terminal body does not move anything. Maximized windows do not
-  drag. A display change re-places the window at the default spot.
+- **Multi-window manager (terminal, browser, wifi, taskbar)** - every app has
+  its own window with all three title-bar boxes: minimize (hides it), maximize
+  (toggles full screen above the taskbar) and close (hides and marks it
+  closed; app state like the browser page and wifi connection is kept). All
+  apps can be open at once and layer on each other in a z-order; clicking any
+  visible part of a window behind brings it to the front, and the taskbar
+  buttons open/restore/bring-to-front/ignore apps with lit/dim state. Every
+  window can be dragged independently by its title bar (1:1 with the pointer,
+  clamped above the taskbar; maximized windows do not drag; console text
+  follows the terminal frame). The taskbar buttons read the left mouse button
+  from PS/2 packet byte 0 bit 0 and the virtio-tablet `EV_KEY` `BTN_LEFT`
+  (0x110). Window-manager logs: `[wm] focus <app>`, `[wm] window dropped at
+  X,Y`, `[wm] maximize 1/0`, `[wm] minimize`, `[wm] close`, `[wm] taskbar ->
+  open/restore/ignored/terminal`, `[wm] browser open/restore/minimize/maximize/
+  close`, `[wm] wifi ...`, `[wm] <app> -> front`.
 - **Terminal shell** - the window is a real terminal emulator for the kernel's
   own shell, prompt `plasma> `, with line editing (backspace), a 16-entry
   history and built-ins: `help`, `clear`, `echo`, `uname`, `whoami`, `date`

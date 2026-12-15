@@ -263,17 +263,31 @@ static void put_char(char c)
 
 static int nthreads;
 
-/* The desktop is a wallpaper, one terminal window and a taskbar. The console
- * text area is the inside of that window, so every console measurement comes
- * from the window rectangle, not from constants. The window can be dragged by
- * its title bar; win_x/win_y hold where it is now. */
-static int win_x, win_y, win_placed;
-static int win_open = 1;            /* 0 = closed (reopen from the taskbar) */
-static int win_min;                 /* 1 = minimized */
-static int win_max;                 /* 1 = maximized */
-static int win_drag, drag_btn_prev, drag_off_x, drag_off_y;
-static int mouse_btn;               /* left button, from ps/2 or virtio tablet */
-static int active_app;              /* 0 = terminal, 1 = browser */
+/* The desktop is a wallpaper, up to three app windows (terminal, browser,
+ * wifi) and a taskbar. Every app has its own open/min/max/x/y/placed state;
+ * wm_z is the stacking order (bottom -> top), focused names the app that gets
+ * keys and the wheel. Each window can be dragged by its title bar, and all
+ * windows use the same margins so the console geometry derives from the
+ * terminal's rect, not from constants. */
+#define APP_TERM    0
+#define APP_BROWSER 1
+#define APP_WIFI    2
+#define APP_N       3
+
+typedef struct {
+    int open;                   /* launched / visible (0 = closed) */
+    int min;                    /* minimized */
+    int max;                    /* maximized */
+    int x, y;                   /* normal (un-maximized) position */
+    int placed;
+} WIN;
+
+static WIN wins[APP_N];
+static int wm_z[APP_N] = { APP_BROWSER, APP_WIFI, APP_TERM };  /* bottom -> top */
+static int focused = APP_TERM;
+static int win_drag;            /* app + 1 while dragging a title bar */
+static int drag_btn_prev, drag_off_x, drag_off_y;
+static int mouse_btn;           /* left button, from ps/2 or virtio tablet */
 
 static void browser_draw_window(void);
 static void browser_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h);
@@ -292,12 +306,40 @@ static void wifi_poll(void);
 static void wifi_relayout(void);
 static int wifi_is_connected(void);
 
-static int win_visible(void)
+static int app_visible(int app)
 {
-    return win_open && !win_min;
+    return wins[app].open && !wins[app].min;
 }
 
-static void term_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
+static int win_visible(void)
+{
+    return app_visible(APP_TERM);
+}
+
+static int wm_top_visible(void)
+{
+    for (int i = APP_N - 1; i >= 0; i--)
+        if (app_visible(wm_z[i])) return wm_z[i];
+    return -1;
+}
+
+static void wm_bring_front(int app)
+{
+    int idx = -1;
+
+    for (int i = 0; i < APP_N; i++)
+        if (wm_z[i] == app) { idx = i; break; }
+    if (idx < 0) return;
+    for (int i = idx; i < APP_N - 1; i++) wm_z[i] = wm_z[i + 1];
+    wm_z[APP_N - 1] = app;
+}
+
+static void wm_refocus(void)
+{
+    focused = wm_top_visible();
+}
+
+static void app_rect(int app, UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
 {
     UINT32 sw = bi->fb_width, sh = bi->fb_height;
     UINT32 mx = sw / 12, top = sh / 12, bot = PANEL_H + sh / 12;
@@ -309,12 +351,15 @@ static void term_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
     if (sh <= top + bot + 140) { top = 10; bot = PANEL_H + 10; }
     tw = sw > 2 * mx ? sw - 2 * mx : sw;
     th = sh > top + bot ? sh - top - bot : 100;
-    if (!win_placed) {
-        win_x = (int)mx;
-        win_y = (int)top;
-        win_placed = 1;
+    if (!wins[app].placed) {
+        UINT32 ox = app == APP_BROWSER ? 40 : (app == APP_WIFI ? 80 : 0);
+        UINT32 oy = app == APP_BROWSER ? 30 : (app == APP_WIFI ? 60 : 0);
+
+        wins[app].x = (int)(mx + ox);
+        wins[app].y = (int)(top + oy);
+        wins[app].placed = 1;
     }
-    if (win_max) {
+    if (wins[app].max) {
         *x = 0;
         *y = 0;
         *w = sw;
@@ -326,14 +371,19 @@ static void term_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
     if (max_x < 0) max_x = 0;
     max_y = (int)sh - PANEL_H - (int)th;
     if (max_y < 0) max_y = 0;
-    if (win_x > max_x) win_x = max_x;
-    if (win_y > max_y) win_y = max_y;
-    if (win_x < 0) win_x = 0;
-    if (win_y < 0) win_y = 0;
-    *x = (UINT32)win_x;
-    *y = (UINT32)win_y;
+    if (wins[app].x > max_x) wins[app].x = max_x;
+    if (wins[app].y > max_y) wins[app].y = max_y;
+    if (wins[app].x < 0) wins[app].x = 0;
+    if (wins[app].y < 0) wins[app].y = 0;
+    *x = (UINT32)wins[app].x;
+    *y = (UINT32)wins[app].y;
     *w = tw;
     *h = th;
+}
+
+static void term_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
+{
+    app_rect(APP_TERM, x, y, w, h);
 }
 
 /* title bar buttons: minimize, maximize, close - 20x18 boxes from the right */
@@ -2749,10 +2799,48 @@ static void draw_title_box(UINT32 x, UINT32 y, UINT32 bg, UINT32 fg)
     fb_rect(x + 18, y, 2, 18, fg);
 }
 
+static void wm_title_text(UINT32 x, UINT32 y, const char *str, UINT32 scale, UINT32 color)
+{
+    while (*str) {
+        draw_glyph(*str, x, y, scale, color);
+        x += 6 * scale;
+        str++;
+    }
+}
+
+/* shared frame + title bar + minimize/maximize/close boxes for every app */
+static void wm_draw_frame(int app, const char *title, UINT32 accent)
+{
+    UINT32 tx, ty, tw, th, minx, maxx, closex;
+
+    app_rect(app, &tx, &ty, &tw, &th);
+    fb_rect(tx - 4, ty - 4, tw + 8, th + 8, fb_rgb(18, 18, 44));
+    fb_rect(tx, ty, tw, th, fb_rgb(10, 10, 20));
+    fb_rect(tx, ty, tw, 34, fb_rgb(28, 28, 62));
+    fb_rect(tx, ty + 34, tw, 2, accent);
+    fb_rect(tx, ty + 36, 2, th - 36, fb_rgb(46, 46, 92));
+    fb_rect(tx + tw - 2, ty + 36, 2, th - 36, fb_rgb(46, 46, 92));
+    fb_rect(tx, ty + th - 2, tw, 2, fb_rgb(46, 46, 92));
+    wm_title_text(tx + 14, ty + 10, title, 2, fb_rgb(200, 220, 255));
+
+    title_btn_rects(tx, ty, tw, &minx, &maxx, &closex);
+    draw_title_box(minx, ty + 8, fb_rgb(28, 28, 62), fb_rgb(150, 170, 220));
+    draw_title_box(maxx, ty + 8, fb_rgb(28, 28, 62), fb_rgb(150, 170, 220));
+    draw_title_box(closex, ty + 8, fb_rgb(28, 28, 62), fb_rgb(150, 170, 220));
+    fb_rect(minx + 5, ty + 16, 10, 2, fb_rgb(200, 220, 255));
+    fb_rect(maxx + 5, ty + 12, 10, 2, fb_rgb(200, 220, 255));
+    fb_rect(maxx + 5, ty + 12, 2, 10, fb_rgb(200, 220, 255));
+    fb_rect(maxx + 13, ty + 12, 2, 10, fb_rgb(200, 220, 255));
+    fb_rect(maxx + 5, ty + 20, 10, 2, fb_rgb(200, 220, 255));
+    for (UINT32 i = 0; i < 10; i++) {
+        fb_rect(closex + 5 + i, ty + 12 + i, 2, 2, fb_rgb(255, 140, 140));
+        fb_rect(closex + 14 - i, ty + 12 + i, 2, 2, fb_rgb(255, 140, 140));
+    }
+}
+
 static void desktop_draw(void)
 {
     UINT32 w = bi->fb_width, h = bi->fb_height;
-    UINT32 tx, ty, tw, th, minx, maxx, closex;
     UINT32 sx = cur_x, sy = cur_y, sc = text_color, ss = text_scale;
 
     /* wallpaper: a vertical gradient, band by band */
@@ -2768,40 +2856,19 @@ static void desktop_draw(void)
     fb_rect(0, h - PANEL_H, w, 2, fb_rgb(0, 190, 255));
     fb_rect(0, h - PANEL_H + 2, w, PANEL_H - 2, fb_rgb(16, 16, 38));
 
-    if (active_app == 1) {
-        browser_draw_window();
-    } else if (active_app == 2) {
-        wifi_draw_window();
-    } else if (win_visible()) {
-        /* terminal window: soft border, title bar, accent line, body */
-        term_rect(&tx, &ty, &tw, &th);
-        fb_rect(tx - 4, ty - 4, tw + 8, th + 8, fb_rgb(18, 18, 44));
-        fb_rect(tx, ty, tw, th, fb_rgb(10, 10, 20));
-        fb_rect(tx, ty, tw, 34, fb_rgb(28, 28, 62));
-        fb_rect(tx, ty + 34, tw, 2, fb_rgb(0, 190, 255));
-        fb_rect(tx, ty + 36, 2, th - 36, fb_rgb(46, 46, 92));
-        fb_rect(tx + tw - 2, ty + 36, 2, th - 36, fb_rgb(46, 46, 92));
-        fb_rect(tx, ty + th - 2, tw, 2, fb_rgb(46, 46, 92));
+    /* layered windows, bottom to top; terminal text is drawn in its layer so
+     * a window in front correctly covers it */
+    for (int zi = 0; zi < APP_N; zi++) {
+        int app = wm_z[zi];
 
-        cur_x = tx + 14;
-        cur_y = ty + 10;
-        text_scale = 2;
-        text_color = fb_rgb(200, 220, 255);
-        print("TERMINAL");
-
-        /* minimize / maximize / close */
-        title_btn_rects(tx, ty, tw, &minx, &maxx, &closex);
-        draw_title_box(minx, ty + 8, fb_rgb(28, 28, 62), fb_rgb(150, 170, 220));
-        draw_title_box(maxx, ty + 8, fb_rgb(28, 28, 62), fb_rgb(150, 170, 220));
-        draw_title_box(closex, ty + 8, fb_rgb(28, 28, 62), fb_rgb(150, 170, 220));
-        fb_rect(minx + 5, ty + 16, 10, 2, fb_rgb(200, 220, 255));
-        fb_rect(maxx + 5, ty + 12, 10, 2, fb_rgb(200, 220, 255));
-        fb_rect(maxx + 5, ty + 12, 2, 10, fb_rgb(200, 220, 255));
-        fb_rect(maxx + 13, ty + 12, 2, 10, fb_rgb(200, 220, 255));
-        fb_rect(maxx + 5, ty + 20, 10, 2, fb_rgb(200, 220, 255));
-        for (UINT32 i = 0; i < 10; i++) {
-            fb_rect(closex + 5 + i, ty + 12 + i, 2, 2, fb_rgb(255, 140, 140));
-            fb_rect(closex + 14 - i, ty + 12 + i, 2, 2, fb_rgb(255, 140, 140));
+        if (!app_visible(app)) continue;
+        if (app == APP_BROWSER) {
+            browser_draw_window();
+        } else if (app == APP_WIFI) {
+            wifi_draw_window();
+        } else {
+            wm_draw_frame(APP_TERM, "TERMINAL", fb_rgb(0, 190, 255));
+            console_redraw();
         }
     }
 
@@ -2825,7 +2892,7 @@ static void panel_text(void)
 
     /* terminal app button: lit while the terminal is the visible app */
     {
-        int lit = active_app == 0 && win_visible();
+        int lit = app_visible(APP_TERM);
         UINT32 edge = lit ? fb_rgb(0, 190, 255) : fb_rgb(60, 72, 108);
         UINT32 body = lit ? fb_rgb(30, 30, 70) : fb_rgb(22, 22, 46);
 
@@ -2849,7 +2916,7 @@ static void panel_text(void)
         print("TERMINAL");
 
         /* browser app button: lit while the browser is the active app */
-        lit = active_app == 1;
+        lit = app_visible(APP_BROWSER);
         edge = lit ? fb_rgb(0, 190, 255) : fb_rgb(60, 72, 108);
         body = lit ? fb_rgb(30, 30, 70) : fb_rgb(22, 22, 46);
         taskbar_browser_btn(&bx, &by, &bw, &bh);
@@ -2877,7 +2944,7 @@ static void panel_text(void)
         /* wifi app button: green accent while a network stays connected */
         {
             int wconn = wifi_is_connected();
-            int wlit = active_app == 2;
+            int wlit = app_visible(APP_WIFI);
             UINT32 wedge = wlit ? fb_rgb(0, 190, 255)
                                 : (wconn ? fb_rgb(70, 230, 140) : fb_rgb(60, 72, 108));
             UINT32 wbody = wlit ? fb_rgb(30, 30, 70) : fb_rgb(22, 22, 46);
@@ -2996,15 +3063,114 @@ static void cursor_draw(void)
     cur_drawn = 1;
 }
 
-/* ---- window controls: close / minimize / maximize, taskbar app, drag ---- */
+/* ---- window manager: focus/z-order, controls, taskbar, drag ---- */
 static void window_repaint(void)
 {
     cursor_restore();
     desktop_draw();
-    if (active_app == 0) console_redraw();
     panel_text();
     cursor_draw();
     gfx_present();
+}
+
+static void wm_taskbar_click(int app)
+{
+    if (!wins[app].open) {
+        wins[app].open = 1;
+        wins[app].min = 0;
+        wm_bring_front(app);
+        focused = app;
+        if (app == APP_BROWSER) browser_open();
+        else if (app == APP_WIFI) wifi_open();
+        if (app == APP_TERM) slog("[wm] taskbar -> open\n");
+        else if (app == APP_BROWSER) slog("[wm] browser open\n");
+        else slog("[wm] wifi open\n");
+        window_repaint();
+    } else if (wins[app].min) {
+        wins[app].min = 0;
+        wm_bring_front(app);
+        focused = app;
+        if (app == APP_TERM) slog("[wm] taskbar -> restore\n");
+        else if (app == APP_BROWSER) slog("[wm] browser restore\n");
+        else slog("[wm] wifi restore\n");
+        window_repaint();
+    } else if (focused != app) {
+        wm_bring_front(app);
+        focused = app;
+        if (app == APP_TERM) slog("[wm] taskbar -> terminal\n");
+        else if (app == APP_BROWSER) slog("[wm] browser -> front\n");
+        else slog("[wm] wifi -> front\n");
+        window_repaint();
+    } else {
+        if (app == APP_TERM) slog("[wm] taskbar -> ignored\n");
+        else if (app == APP_BROWSER) slog("[wm] browser -> ignored\n");
+        else slog("[wm] wifi -> ignored\n");
+    }
+}
+
+static int wm_hit_window(int mx, int my)
+{
+    for (int zi = APP_N - 1; zi >= 0; zi--) {
+        int app = wm_z[zi];
+        UINT32 tx, ty, tw, th;
+
+        if (!app_visible(app)) continue;
+        app_rect(app, &tx, &ty, &tw, &th);
+        if (mx >= (int)tx - 4 && mx < (int)(tx + tw) + 4 &&
+            my >= (int)ty - 4 && my < (int)(ty + th) + 4)
+            return app;
+    }
+    return -1;
+}
+
+static void wm_close_app(int app)
+{
+    wins[app].open = 0;
+    wins[app].min = 0;
+    win_drag = 0;
+    if (app == APP_TERM) {
+        slog("[wm] close\n");
+    } else if (app == APP_BROWSER) {
+        slog("[wm] browser close\n");
+    } else {
+        slog("[wm] wifi close\n");
+        if (wifi_is_connected()) slog("[wifi] connection kept in background\n");
+    }
+    wm_refocus();
+    window_repaint();
+}
+
+static void wm_minimize_app(int app)
+{
+    wins[app].min = 1;
+    win_drag = 0;
+    if (app == APP_TERM) slog("[wm] minimize\n");
+    else if (app == APP_BROWSER) slog("[wm] browser minimize\n");
+    else slog("[wm] wifi minimize\n");
+    wm_refocus();
+    window_repaint();
+}
+
+static void wm_maximize_app(int app)
+{
+    wins[app].max = !wins[app].max;
+    win_drag = 0;
+    if (app == APP_TERM) {
+        slog("[wm] maximize ");
+        slog_dec((UINT64)wins[app].max);
+        slog("\n");
+    } else if (app == APP_BROWSER) {
+        slog("[wm] browser maximize ");
+        slog_dec((UINT64)wins[app].max);
+        slog("\n");
+    } else {
+        slog("[wm] wifi maximize ");
+        slog_dec((UINT64)wins[app].max);
+        slog("\n");
+    }
+    if (app == APP_BROWSER) browser_reflow();
+    else if (app == APP_WIFI) wifi_relayout();
+    window_repaint();
 }
 
 static void window_mouse_update(void)
@@ -3018,147 +3184,101 @@ static void window_mouse_update(void)
     if (pressed) {
         UINT32 bx, by, bw, bh;
 
-        taskbar_browser_btn(&bx, &by, &bw, &bh);
-        if (mouse_x >= (int)bx && mouse_x < (int)(bx + bw) &&
-            mouse_y >= (int)by && mouse_y < (int)(by + bh)) {
-            if (active_app != 1) {
-                active_app = 1;
-                browser_open();
-                console_dirty = 0;
-                slog("[wm] browser open\n");
-                window_repaint();
-            } else {
-                slog("[wm] browser -> ignored\n");
-            }
-            drag_btn_prev = mouse_btn;
-            return;
-        }
-
-        taskbar_wifi_btn(&bx, &by, &bw, &bh);
-        if (mouse_x >= (int)bx && mouse_x < (int)(bx + bw) &&
-            mouse_y >= (int)by && mouse_y < (int)(by + bh)) {
-            if (active_app != 2) {
-                active_app = 2;
-                wifi_open();
-                console_dirty = 0;
-                slog("[wm] wifi open\n");
-                window_repaint();
-            } else {
-                slog("[wm] wifi -> ignored\n");
-            }
-            drag_btn_prev = mouse_btn;
-            return;
-        }
-
+        /* taskbar is on top of every window */
         taskbar_term_btn(&bx, &by, &bw, &bh);
         if (mouse_x >= (int)bx && mouse_x < (int)(bx + bw) &&
             mouse_y >= (int)by && mouse_y < (int)(by + bh)) {
-            /* taskbar terminal: open if closed, restore if minimized,
-             * do nothing when it is already normal or maximized */
-            if (active_app != 0) {
-                active_app = 0;
-                win_open = 1;
-                win_min = 0;
-                slog("[wm] taskbar -> terminal\n");
-                window_repaint();
-            } else if (!win_open) {
-                win_open = 1;
-                win_min = 0;
-                slog("[wm] taskbar -> open\n");
-                window_repaint();
-            } else if (win_min) {
-                win_min = 0;
-                slog("[wm] taskbar -> restore\n");
-                window_repaint();
-            } else {
-                slog("[wm] taskbar -> ignored\n");
-            }
+            wm_taskbar_click(APP_TERM);
+            drag_btn_prev = mouse_btn;
+            return;
+        }
+        taskbar_browser_btn(&bx, &by, &bw, &bh);
+        if (mouse_x >= (int)bx && mouse_x < (int)(bx + bw) &&
+            mouse_y >= (int)by && mouse_y < (int)(by + bh)) {
+            wm_taskbar_click(APP_BROWSER);
+            drag_btn_prev = mouse_btn;
+            return;
+        }
+        taskbar_wifi_btn(&bx, &by, &bw, &bh);
+        if (mouse_x >= (int)bx && mouse_x < (int)(bx + bw) &&
+            mouse_y >= (int)by && mouse_y < (int)(by + bh)) {
+            wm_taskbar_click(APP_WIFI);
             drag_btn_prev = mouse_btn;
             return;
         }
 
-        if (active_app == 1 || active_app == 2) {
-            UINT32 tx, ty, tw, th, minx, maxx, closex;
+        {
+            int hit = wm_hit_window(mouse_x, mouse_y);
 
-            browser_rect(&tx, &ty, &tw, &th);
-            (void)th;
-            title_btn_rects(tx, ty, tw, &minx, &maxx, &closex);
-            (void)minx; (void)maxx;
-            if (mouse_y >= (int)(ty + 6) && mouse_y < (int)(ty + 28) &&
-                mouse_x >= (int)closex && mouse_x < (int)(closex + 20)) {
-                if (active_app == 2) {
-                    slog("[wm] wifi close\n");
-                    if (wifi_is_connected()) {
-                        slog("[wifi] connection kept in background\n");
+            if (hit >= 0) {
+                if (hit != focused) {
+                    /* clicking a window behind brings it to the front */
+                    wm_bring_front(hit);
+                    focused = hit;
+                    win_drag = 0;
+                    slog("[wm] focus ");
+                    if (hit == APP_TERM) slog("terminal\n");
+                    else if (hit == APP_BROWSER) slog("browser\n");
+                    else slog("wifi\n");
+                    window_repaint();
+                    drag_btn_prev = mouse_btn;
+                    return;
+                }
+
+                {
+                    UINT32 tx, ty, tw, th, minx, maxx, closex;
+
+                    app_rect(hit, &tx, &ty, &tw, &th);
+                    title_btn_rects(tx, ty, tw, &minx, &maxx, &closex);
+                    if (mouse_y >= (int)(ty + 6) && mouse_y < (int)(ty + 28)) {
+                        if (mouse_x >= (int)closex && mouse_x < (int)(closex + 20)) {
+                            wm_close_app(hit);
+                            drag_btn_prev = mouse_btn;
+                            return;
+                        }
+                        if (mouse_x >= (int)maxx && mouse_x < (int)(maxx + 20)) {
+                            wm_maximize_app(hit);
+                            drag_btn_prev = mouse_btn;
+                            return;
+                        }
+                        if (mouse_x >= (int)minx && mouse_x < (int)(minx + 20)) {
+                            wm_minimize_app(hit);
+                            drag_btn_prev = mouse_btn;
+                            return;
+                        }
                     }
-                } else {
-                    slog("[wm] browser close\n");
+                    if (!wins[hit].max &&
+                        mouse_x >= (int)tx && mouse_x < (int)(tx + tw) &&
+                        mouse_y >= (int)ty && mouse_y < (int)(ty + 34)) {
+                        win_drag = hit + 1;
+                        drag_off_x = mouse_x - (int)tx;
+                        drag_off_y = mouse_y - (int)ty;
+                    } else if (hit == APP_WIFI) {
+                        wifi_click(mouse_x, mouse_y);
+                    }
                 }
-                active_app = 0;
-                win_open = 1;
-                win_min = 0;
-                window_repaint();
-            } else if (active_app == 2) {
-                wifi_click(mouse_x, mouse_y);
-            }
-        } else if (win_visible()) {
-            UINT32 tx, ty, tw, th, minx, maxx, closex;
-
-            term_rect(&tx, &ty, &tw, &th);
-            title_btn_rects(tx, ty, tw, &minx, &maxx, &closex);
-            if (mouse_y >= (int)(ty + 6) && mouse_y < (int)(ty + 28)) {
-                if (mouse_x >= (int)closex && mouse_x < (int)(closex + 20)) {
-                    win_open = 0;
-                    win_drag = 0;
-                    slog("[wm] close\n");
-                    window_repaint();
-                    drag_btn_prev = mouse_btn;
-                    return;
-                }
-                if (mouse_x >= (int)maxx && mouse_x < (int)(maxx + 20)) {
-                    win_max = !win_max;
-                    win_drag = 0;
-                    slog("[wm] maximize ");
-                    slog_dec((UINT64)win_max);
-                    slog("\n");
-                    window_repaint();
-                    drag_btn_prev = mouse_btn;
-                    return;
-                }
-                if (mouse_x >= (int)minx && mouse_x < (int)(minx + 20)) {
-                    win_min = 1;
-                    win_drag = 0;
-                    slog("[wm] minimize\n");
-                    window_repaint();
-                    drag_btn_prev = mouse_btn;
-                    return;
-                }
-            }
-            if (!win_max &&
-                mouse_x >= (int)tx && mouse_x < (int)(tx + tw) &&
-                mouse_y >= (int)ty && mouse_y < (int)(ty + 34)) {
-                win_drag = 1;
-                drag_off_x = mouse_x - (int)tx;
-                drag_off_y = mouse_y - (int)ty;
             }
         }
     }
 
     if (!mouse_btn) win_drag = 0;
     if (was_drag && !win_drag) {
+        int app = was_drag - 1;
+
         slog("[wm] window dropped at ");
-        slog_dec((UINT64)win_x);
+        slog_dec((UINT64)wins[app].x);
         slog(",");
-        slog_dec((UINT64)win_y);
+        slog_dec((UINT64)wins[app].y);
         slog("\n");
     }
     if (!win_drag) return;
 
     {
+        int app = win_drag - 1;
         UINT32 tx, ty, tw, th;
         int nx, ny, max_x, max_y;
 
-        term_rect(&tx, &ty, &tw, &th);
+        app_rect(app, &tx, &ty, &tw, &th);
         nx = mouse_x - drag_off_x;
         ny = mouse_y - drag_off_y;
         max_x = (int)bi->fb_width - (int)tw;
@@ -3169,9 +3289,9 @@ static void window_mouse_update(void)
         if (nx < 0) nx = 0;
         if (ny > max_y) ny = max_y;
         if (ny < 0) ny = 0;
-        if (nx != win_x || ny != win_y) {
-            win_x = nx;
-            win_y = ny;
+        if (nx != wins[app].x || ny != wins[app].y) {
+            wins[app].x = nx;
+            wins[app].y = ny;
             moved = 1;
         }
     }
@@ -3993,11 +4113,15 @@ static void worker_c(void) { slog("[worker] c\n"); for (;;) threads[3].counter++
  * size and repaints every layer at the new geometry. */
 static void gfx_relayout(void)
 {
-    win_placed = 0;
-    if (active_app == 1) browser_reflow();
-    if (active_app == 2) wifi_relayout();
+    for (int a = 0; a < APP_N; a++) wins[a].placed = 0;
+    for (int a = 0; a < APP_N; a++) {
+        UINT32 dx, dy, dw, dh;
+
+        app_rect(a, &dx, &dy, &dw, &dh);
+    }
+    if (app_visible(APP_BROWSER)) browser_reflow();
+    if (app_visible(APP_WIFI)) wifi_relayout();
     desktop_draw();
-    if (active_app == 0) console_redraw();
     panel_text();
     cur_drawn = 0;
     cursor_draw();
@@ -4137,9 +4261,9 @@ static void poweroff(void)
 
 static void input_wheel(int wheel)
 {
-    if (active_app == 2) wifi_scroll_by(wheel);
-    else if (active_app == 1) browser_scroll(wheel);
-    else console_scroll(wheel);
+    if (focused == APP_WIFI) wifi_scroll_by(wheel);
+    else if (focused == APP_BROWSER) browser_scroll(wheel);
+    else if (focused == APP_TERM && app_visible(APP_TERM)) console_scroll(wheel);
 }
 
 /* ---------------- kernel shell: the terminal's command interpreter ---------------- */
@@ -4518,14 +4642,20 @@ static void sh_execute(const char *line)
         console_print(sh_8ball(h));
         console_putc('\n');
     } else if (gtest_same(cmd, "wifi")) {
-        active_app = 2;
-        wifi_open();
+        wins[APP_WIFI].open = 1;
+        wins[APP_WIFI].min = 0;
+        wm_bring_front(APP_WIFI);
+        focused = APP_WIFI;
         console_dirty = 0;
+        wifi_open();
         slog("[wm] wifi open\n");
         wifi_relayout();
     } else if (gtest_same(cmd, "browse") || gtest_same(cmd, "browser")) {
         browser_open();
-        active_app = 1;
+        wins[APP_BROWSER].open = 1;
+        wins[APP_BROWSER].min = 0;
+        wm_bring_front(APP_BROWSER);
+        focused = APP_BROWSER;
         console_dirty = 0;
         slog("[wm] browser open\n");
         if (arg[0]) browser_navigate(arg);
@@ -4650,14 +4780,15 @@ static void kbd_key(UINT8 sc)
             : : : "rax", "rcx", "rdx", "cc");
     }
 
-    if (active_app == 1) {                  /* typing goes to the browser URL bar */
+    if (focused == APP_BROWSER) {           /* typing goes to the browser URL bar */
         browser_kbd(sc, c);
         return;
     }
-    if (active_app == 2) {                  /* wifi dialog fields */
+    if (focused == APP_WIFI) {              /* wifi dialog fields */
         wifi_kbd(sc, c);
         return;
     }
+    if (focused != APP_TERM) return;        /* no focused app */
 
     if (sc == 0x0E) {                       /* backspace edits the line */
         if (typed_len > 0) {
@@ -4749,6 +4880,8 @@ void kmain(BOOT_INFO *info)
      * then the desktop is drawn once */
     gfx_init();
     boot_splash();
+    wins[APP_TERM].open = 1;
+    focused = APP_TERM;
     desktop_draw();
 
     /* the firmware's storage stack is gone; drive the controller ourselves */
@@ -4837,7 +4970,7 @@ void kmain(BOOT_INFO *info)
             wifi_poll();
             if (console_dirty) {
                 console_dirty = 0;
-                if (active_app == 0) {
+                if (focused == APP_TERM && app_visible(APP_TERM)) {
                     cursor_restore();
                     console_redraw();
                     cursor_draw();

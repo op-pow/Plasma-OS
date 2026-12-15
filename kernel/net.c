@@ -744,6 +744,47 @@ static int net_strstr(const char *hay, const char *needle, const char *end)
     return -1;
 }
 
+static int net_hex_val(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* true once a chunked body has its terminating 0-size chunk */
+static int net_chunked_done(const UINT8 *b, UINT32 len)
+{
+    UINT32 off = 0;
+
+    while (off < len) {
+        UINT32 sz = 0, start = off;
+        int digits = 0;
+
+        while (off < len && b[off] != '\r' && b[off] != '\n' && b[off] != ';') {
+            int v = net_hex_val((char)b[off]);
+
+            if (v < 0) return 0;
+            sz = sz * 16 + (UINT32)v;
+            if (sz > 8u * 1024 * 1024) return 0;
+            off++;
+            digits++;
+        }
+        if (!digits) return 0;
+        while (off < len && b[off] != '\n') off++;
+        if (off >= len) return 0;
+        off++;                                   /* past LF */
+        if (sz == 0) return 1;
+        if (off + sz > len) return 0;
+        off += sz;
+        if (off + 1 < len && b[off] == '\r' && b[off + 1] == '\n') off += 2;
+        else if (off < len && b[off] == '\n') off++;
+        else if (off >= len) return 0;
+        (void)start;
+    }
+    return 0;
+}
+
 /* GET an HTTP URL into out (body only). Returns 0 ok, <0 error.
  * status_out receives the HTTP status code; redirect receives Location if any. */
 static int http_get(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_len,
@@ -842,7 +883,12 @@ static int http_get(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_len,
 
     start = ticks;
     last_rx = ticks;
-    while (ticks - start < 900) {                /* 9 s hard limit */
+    {
+        int hdr_done = 0, chunked = 0, complete = 0;
+        UINT32 hdr_off = 0;
+        long content_len = -1;
+
+    while (ticks - start < 900 && !complete) {   /* 9 s hard limit */
         UINT32 n = e1000_recv(net_frame2, NET_FRAME);
         UINT8 *f;
         UINT32 ihl, thl, flags, seq, ackv, plen;
@@ -880,28 +926,79 @@ static int http_get(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_len,
             int ack_needed = 0;
 
             if (plen && seq == rcv_nxt) {
-                UINT32 room = cap - used;
+                UINT32 room = cap > used + 1 ? cap - used - 1 : 0;
+                UINT32 take = plen > room ? room : plen;
 
-                if (plen > room) plen = room;
-                for (UINT32 i = 0; i < plen; i++) out[used + i] = payload[i];
-                used += plen;
-                rcv_nxt += plen;
+                for (UINT32 i = 0; i < take; i++) out[used + i] = payload[i];
+                used += take;
+                rcv_nxt += take;
                 ack_needed = 1;
                 last_rx = ticks;
+                if (take < plen) complete = 1;   /* response did not fit */
             } else if (plen && seq < rcv_nxt) {
                 UINT32 skip = rcv_nxt - seq;
 
                 if (skip < plen) {
                     UINT32 take = plen - skip;
-                    UINT32 room = cap - used;
+                    UINT32 room = cap > used + 1 ? cap - used - 1 : 0;
 
-                    if (take > room) take = room;
+                    if (take > room) { take = room; complete = 1; }
                     for (UINT32 i = 0; i < take; i++) out[used + i] = payload[skip + i];
                     used += take;
                     rcv_nxt += take;
                     last_rx = ticks;
                 }
                 ack_needed = 1;
+            }
+            if (seq == rcv_nxt && plen == 0 && !ack_needed) ack_needed = 0;
+            /* look at headers once to learn Content-Length / chunked and stop
+             * early when the whole response has arrived */
+            if (used > 0) {
+                out[used] = 0;
+                if (!hdr_done) {
+                    int he = net_strstr((const char *)out, "\r\n\r\n", (const char *)out + used);
+
+                    if (he >= 0) {
+                        char hv[48];
+                        const char *h = (const char *)out;
+
+                        hdr_off = (UINT32)he + 4;
+                        hdr_done = 1;
+                        if (net_header_value(h, "Transfer-Encoding", hv, (int)sizeof hv)) {
+                            int hl = 0;
+
+                            while (hv[hl]) {
+                                char c = hv[hl];
+
+                                if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                                if (c == 'c' && hv[hl + 1] == 'h' && hv[hl + 2] == 'u' &&
+                                    hv[hl + 3] == 'n' && hv[hl + 4] == 'k' && hv[hl + 5] == 'e' &&
+                                    hv[hl + 6] == 'd')
+                                    chunked = 1;
+                                hl++;
+                            }
+                        } else if (net_header_value(h, "Content-Length", hv, (int)sizeof hv)) {
+                            long cl = 0;
+                            int ok = 0;
+
+                            for (int k = 0; hv[k]; k++) {
+                                if (hv[k] >= '0' && hv[k] <= '9') { cl = cl * 10 + (hv[k] - '0'); ok = 1; }
+                                else break;
+                                if (cl > 128L * 1024 * 1024) { cl = -1; ok = 0; break; }
+                            }
+                            if (ok) content_len = cl;
+                        }
+                    }
+                }
+                if (hdr_done && !complete) {
+                    UINT32 body_now = used > hdr_off ? used - hdr_off : 0;
+
+                    if (chunked) {
+                        if (net_chunked_done(out + hdr_off, body_now)) complete = 1;
+                    } else if (content_len >= 0 && body_now >= (UINT32)content_len) {
+                        complete = 1;
+                    }
+                }
             }
             if (flags & 0x01) {                  /* FIN */
                 rcv_nxt++;
@@ -910,8 +1007,10 @@ static int http_get(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_len,
             }
             if (ack_needed)
                 net_send_tcp(mac, ip, sport, port, snd_nxt, rcv_nxt, 0x10, 8192, 0, 0);
-            if (fin) break;
+            if (fin || complete) break;
         }
+    }
+    (void)hdr_done; (void)chunked; (void)content_len;
     }
     if (got_syn)
         net_send_tcp(mac, ip, sport, port, snd_nxt, rcv_nxt, 0x11, 8192, 0, 0);   /* FIN|ACK */
@@ -949,8 +1048,71 @@ static int http_get(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_len,
             net_header_value(h, "Location", redirect, redirect_cap);
         body_off = (UINT32)hdr_end + 4;
         if (body_off > used) body_off = used;
-        used -= body_off;
-        for (UINT32 i = 0; i < used; i++) out[i] = out[body_off + i];
+        {
+            char hv[48];
+            int is_chunked = 0;
+            long cl = -1;
+
+            if (net_header_value(h, "Transfer-Encoding", hv, (int)sizeof hv)) {
+                int hl = 0;
+
+                while (hv[hl]) {
+                    char c = hv[hl];
+
+                    if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                    if (c == 'c' && hv[hl + 1] == 'h' && hv[hl + 2] == 'u' &&
+                        hv[hl + 3] == 'n' && hv[hl + 4] == 'k' && hv[hl + 5] == 'e' &&
+                        hv[hl + 6] == 'd')
+                        is_chunked = 1;
+                    hl++;
+                }
+            }
+            if (!is_chunked && net_header_value(h, "Content-Length", hv, (int)sizeof hv)) {
+                long v = 0;
+                int ok = 0;
+
+                for (int k = 0; hv[k]; k++) {
+                    if (hv[k] >= '0' && hv[k] <= '9') { v = v * 10 + (hv[k] - '0'); ok = 1; }
+                    else break;
+                }
+                if (ok) cl = v;
+            }
+            if (is_chunked) {
+                /* decode chunked transfer encoding in place */
+                UINT32 src = body_off, dst = 0;
+
+                while (src < used) {
+                    UINT32 sz = 0;
+                    int digits = 0;
+
+                    while (src < used && out[src] != '\r' && out[src] != '\n' && out[src] != ';') {
+                        int v = net_hex_val((char)out[src]);
+
+                        if (v < 0) break;
+                        sz = sz * 16 + (UINT32)v;
+                        src++;
+                        digits++;
+                    }
+                    while (src < used && out[src] != '\n') src++;
+                    if (src >= used) break;
+                    src++;
+                    if (!digits || sz == 0) break;
+                    if (src + sz > used) sz = used - src;
+                    for (UINT32 i = 0; i < sz; i++) out[dst + i] = out[src + i];
+                    dst += sz;
+                    src += sz;
+                    if (src + 1 < used && out[src] == '\r' && out[src + 1] == '\n') src += 2;
+                    else if (src < used && out[src] == '\n') src++;
+                }
+                used = dst;
+            } else if (cl >= 0 && (UINT32)cl < used - body_off) {
+                used = body_off + (UINT32)cl;
+                for (UINT32 i = 0; i < (UINT32)cl; i++) out[i] = out[body_off + i];
+            } else {
+                used -= body_off;
+                for (UINT32 i = 0; i < used; i++) out[i] = out[body_off + i];
+            }
+        }
         *out_len = used;
         slog("[net] http status ");
         slog_dec((UINT64)status);

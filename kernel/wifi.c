@@ -148,12 +148,18 @@ static void wifi_scan(int verbose)
     }
 }
 
+/* window geometry from the window manager (own x/y/max) */
+static void wifi_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
+{
+    app_rect(APP_WIFI, x, y, w, h);
+}
+
 /* window/viewport layout */
 static void wifi_list_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
 {
     UINT32 bx, by, bw, bh;
 
-    browser_rect(&bx, &by, &bw, &bh);
+    wifi_rect(&bx, &by, &bw, &bh);
     *x = bx + 16;
     *y = by + 82;
     *w = bw > 32 ? bw - 32 : 1;
@@ -210,7 +216,7 @@ static void wifi_dlg_layout(WIFI_DLG_L *L)
     UINT32 bx, by, bw, bh;
     UINT32 dw, dh;
 
-    browser_rect(&bx, &by, &bw, &bh);
+    wifi_rect(&bx, &by, &bw, &bh);
     L->enterprise = wifi_dlg_ap >= 0 && wifi_sec_enterprise(wifi_aps[wifi_dlg_ap].sec);
     dw = bw > 900 ? 700 : (bw > 460 ? bw - 80 : bw - 24);
     dh = L->enterprise ? 344 : 284;
@@ -278,7 +284,7 @@ static void wifi_draw_dialog(void)
     UINT32 bx, by, bw, bh;
 
     wifi_dlg_layout(&L);
-    browser_rect(&bx, &by, &bw, &bh);
+    wifi_rect(&bx, &by, &bw, &bh);
 
     /* dim the app behind the dialog with dark blocks */
     fb_rect(bx + 2, by + 36, bw - 4, bh - 38, fb_rgb(6, 8, 16));
@@ -326,22 +332,13 @@ static void wifi_draw_dialog(void)
 static void wifi_draw_window(void)
 {
     UINT32 bx, by, bw, bh, lx, ly, lw, lh;
-    UINT32 minx, maxx, closex;
     UINT32 sx = cur_x, sy = cur_y, sc = text_color, ss = text_scale;
     int connected = wifi_connected_ap >= 0;
 
-    browser_rect(&bx, &by, &bw, &bh);
+    wifi_rect(&bx, &by, &bw, &bh);
     wifi_list_rect(&lx, &ly, &lw, &lh);
 
-    fb_rect(bx - 4, by - 4, bw + 8, bh + 8, fb_rgb(18, 18, 44));
-    fb_rect(bx, by, bw, bh, fb_rgb(10, 10, 20));
-    fb_rect(bx, by, bw, 34, fb_rgb(28, 28, 62));
-    fb_rect(bx, by + 34, bw, 2, connected ? fb_rgb(70, 230, 140) : fb_rgb(0, 190, 255));
-    fb_rect(bx, by + 36, 2, bh - 36, fb_rgb(46, 46, 92));
-    fb_rect(bx + bw - 2, by + 36, 2, bh - 36, fb_rgb(46, 46, 92));
-    fb_rect(bx, by + bh - 2, bw, 2, fb_rgb(46, 46, 92));
-
-    wifi_put(bx + 14, by + 10, 2, fb_rgb(200, 220, 255), "WIFI");
+    wm_draw_frame(APP_WIFI, "WIFI", connected ? fb_rgb(70, 230, 140) : fb_rgb(0, 190, 255));
     {
         const char *scan = "SCANNING";
         UINT32 dots = (ticks / 25) % 4;
@@ -352,14 +349,6 @@ static void wifi_draw_window(void)
         for (UINT32 d = 0; d < dots && n < 14; d++) s[n++] = '.';
         s[n] = 0;
         wifi_put(bx + 90, by + 10, 2, fb_rgb(90, 190, 255), s);
-    }
-
-    title_btn_rects(bx, by, bw, &minx, &maxx, &closex);
-    (void)minx; (void)maxx;
-    draw_title_box(closex, by + 8, fb_rgb(28, 28, 62), fb_rgb(150, 170, 220));
-    for (UINT32 i = 0; i < 10; i++) {
-        fb_rect(closex + 5 + i, by + 12 + i, 2, 2, fb_rgb(255, 140, 140));
-        fb_rect(closex + 14 - i, by + 12 + i, 2, 2, fb_rgb(255, 140, 140));
     }
 
     /* status bar */
@@ -655,7 +644,9 @@ static void wifi_open(void)
 
 static void wifi_poll(void)
 {
-    if (active_app == 2) {
+    int vis = app_visible(APP_WIFI);
+
+    if (vis) {
         if ((int)ticks - wifi_last_scan >= 200) {   /* constantly scan while open */
             wifi_last_scan = (int)ticks;
             wifi_scan(1);
@@ -664,7 +655,7 @@ static void wifi_poll(void)
     }
     if (wifi_dirty) {
         wifi_dirty = 0;
-        if (active_app == 2) window_repaint();
+        if (vis && focused == APP_WIFI) window_repaint();
     }
 }
 
