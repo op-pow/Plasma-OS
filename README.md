@@ -356,14 +356,19 @@ Closed since the first kernel version:
   cannot hold a frame. Layout is relative: the terminal window, console band
   and taskbar recompute from the real width/height. Verified at 1280x800 (QEMU
   default EDID) and 1600x900 (`VGA,edid=on,xres=1600,yres=900`).
-- **Display changes after boot are picked up too** — the main loop watches the
-  dispi `xres/yres/bpp` registers; when they differ from what the kernel set,
-  it takes a fresh backbuffer for the new size, re-lays out the desktop: the
-  terminal window, console band, taskbar and cursor, and repaints. Writing the mode also writes `VIRT_WIDTH` (index 6) — QEMU keeps
-  the previous virtual width once VBE was enabled, and without that a live
-  change scanned out the old 1920-wide frame through a 1280 stride (wrapped
-  garbage). Kernel console command `mode WxH` writes the dispi directly and is
-  what the test uses to change 1920x1080 -> 1280x800 -> 1920x1080 mid-run.
+- **Resolution auto-follows the computer/monitor continuously** — the kernel
+  maps QEMU stdvga's read-only EDID blob (PCI BAR2 offset 0) and polls its
+  preferred detailed timing at ~4 Hz in the main loop. It logs the mode read
+  after boot (`[gfx] edid preferred WxH`), and whenever the computer/monitor's
+  preferred resolution changes (`[gfx] edid change WxH`) it programs that mode
+  itself, takes/reuses a backbuffer for the new size and re-lays out the
+  desktop, terminal console, windows, taskbar and cursor live
+  (`[gfx] auto modeset WxH`); the test changes EDID 1920x1080 -> 1280x800 ->
+  1920x1080 while the machine is running. The dispi live-register watcher
+  stays active too: external `xres/yres/bpp` changes (e.g. VirtualBox, a
+  manual `mode WxH`) are picked up as `[gfx] display changed to WxH` and
+  trigger the same relayout; writing `VIRT_WIDTH` (index 6) keeps the stride
+  in sync on live changes.
 - **Pointer integration in QEMU (virtio-tablet)** — the cursor no longer starts
   in the middle of the screen: with `-device virtio-tablet-pci` (now in
   `run-qemu.sh` / `run-qemu.ps1`) the host pointer position comes in as

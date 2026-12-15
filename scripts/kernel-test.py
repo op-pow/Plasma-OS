@@ -36,6 +36,58 @@ OVMF_CODE = pathlib.Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd")
 OVMF_VARS = pathlib.Path("/usr/share/edk2/x64/OVMF_VARS.4m.fd")
 
 
+def find_qemu_edid(pid, want_w, want_h):
+    """Locate the QEMU stdvga EDID blob inside the running QEMU process so the
+    test can emulate the host/computer changing its screen resolution."""
+    maps = pathlib.Path(f"/proc/{pid}/maps").read_text().splitlines()
+    sig = b"\x00\xff\xff\xff\xff\xff\xff\x00"
+    with open(f"/proc/{pid}/mem", "rb", 0) as mem:
+        for line in maps:
+            m = re.match(r"([0-9a-f]+)-([0-9a-f]+) (....)", line)
+            if not m or "r" not in m.group(3) or "w" not in m.group(3):
+                continue
+            a, b = int(m.group(1), 16), int(m.group(2), 16)
+            if b - a > 64 * 1024 * 1024:
+                continue
+            try:
+                mem.seek(a)
+                data = mem.read(b - a)
+            except OSError:
+                continue
+            pos = 0
+            while True:
+                i = data.find(sig, pos)
+                if i < 0:
+                    break
+                pos = i + 1
+                if i + 128 > len(data):
+                    continue
+                d = data[i:i + 128]
+                clk = d[54] | (d[55] << 8)
+                if not clk or (sum(d) & 0xFF) != 0:
+                    continue
+                x = d[56] | ((d[58] & 0xF0) << 4)
+                y = d[59] | ((d[61] & 0xF0) << 4)
+                if (x, y) == (want_w, want_h):
+                    return a + i
+    return None
+
+
+def patch_qemu_edid(pid, addr, new_w, new_h):
+    with open(f"/proc/{pid}/mem", "rb", 0) as mem:
+        mem.seek(addr)
+        d = bytearray(mem.read(128))
+    d[56] = new_w & 0xFF
+    d[58] = (d[58] & 0x0F) | (((new_w >> 8) & 0xF) << 4)
+    d[59] = new_h & 0xFF
+    d[61] = (d[61] & 0x0F) | (((new_h >> 8) & 0xF) << 4)
+    d[127] = 0
+    d[127] = (256 - (sum(d[:127]) & 0xFF)) & 0xFF
+    with open(f"/proc/{pid}/mem", "rb+", 0) as mem:
+        mem.seek(addr)
+        mem.write(d)
+
+
 def black_fraction(path):
     with Image.open(path) as img:
         rgb = img.convert("RGB")
@@ -384,6 +436,35 @@ def main():
         png = BUILD / "kernel1.png"
         Image.open(ppm).save(png)
         print(f"screenshot: {size[0]}x{size[1]} -> {png}")
+
+        print("changing the computer's monitor EDID resolution while running")
+        edid_addr = find_qemu_edid(qemu.pid, 1920, 1080)
+        if edid_addr is None:
+            raise SystemExit("could not locate QEMU EDID blob in process memory")
+        patch_qemu_edid(qemu.pid, edid_addr, 1280, 800)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if "[gfx] auto modeset 1280x800" in SERIAL.read_text(errors="replace"):
+                break
+            time.sleep(0.15)
+        time.sleep(1.0)
+        edid_s_ppm = BUILD / "kernel-edid-1280.ppm"
+        qmp.screendump(edid_s_ppm)
+        with Image.open(edid_s_ppm) as img:
+            edid_small_size = img.size
+        Image.open(edid_s_ppm).save(BUILD / "kernel-edid-1280.png")
+        patch_qemu_edid(qemu.pid, edid_addr, 1920, 1080)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if "[gfx] auto modeset 1920x1080" in SERIAL.read_text(errors="replace"):
+                break
+            time.sleep(0.15)
+        time.sleep(1.0)
+        edid_b_ppm = BUILD / "kernel-edid-1920.ppm"
+        qmp.screendump(edid_b_ppm)
+        with Image.open(edid_b_ppm) as img:
+            edid_back_size = img.size
+        Image.open(edid_b_ppm).save(BUILD / "kernel-edid-1920.png")
 
         print("scrolling the console back with the wheel")
         before = SERIAL.read_text(errors="replace")
@@ -934,6 +1015,12 @@ def main():
         ("font has lowercase and uppercase glyphs", font_lowercase),
         ("mouse wheel scrolled the console back", wheel_scrolled),
         ("wheel clamps at the live bottom (view 0)", wheel_bottom_ok),
+        ("monitor EDID preferred mode read at boot", "[gfx] edid preferred 1920x1080" in serial),
+        ("monitor EDID change 1920->1280 auto-modesets and re-lays out",
+         "[gfx] edid change 1280x800" in serial and
+         "[gfx] auto modeset 1280x800" in serial and edid_small_size == (1280, 800)),
+        ("monitor EDID change 1280->1920 auto-modesets again",
+         "[gfx] edid change 1920x1080" in serial and edid_back_size == (1920, 1080)),
         ("post-boot display change detected", "[gfx] display changed to 1280x800" in serial),
         ("kernel re-laid out for 1280x800", mode_size == (1280, 800)),
         ("display change back to 1920x1080 detected", "[gfx] display changed to 1920x1080" in serial),

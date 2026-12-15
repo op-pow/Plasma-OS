@@ -2346,6 +2346,11 @@ static void vfs_demo(void)
 static UINT64 gfx_lfb;          /* linear framebuffer BAR, 0 if we could not find one */
 static UINT32 *gfx_vram;
 static UINT32 *gfx_bb;
+static UINT64 gfx_bb_cap;       /* bytes allocated for gfx_bb, reused across mode changes */
+static volatile UINT8 *gfx_edid_mmio;   /* QEMU stdvga EDID blob (PCI BAR2) */
+static int gfx_edid_known;
+static UINT32 gfx_edid_last_w, gfx_edid_last_h;
+static UINT64 gfx_edid_last_ticks;
 static int mouse_x, mouse_y;
 static volatile int mouse_moved;
 static volatile UINT64 mouse_packets;
@@ -2492,6 +2497,76 @@ static void gfx_modeset_dynamic(void)
     slog("[gfx] no mode took, staying on the firmware framebuffer\n");
 }
 
+/* ---- monitor EDID polling ------------------------------------------------
+ * QEMU's stdvga exposes its 384-byte EDID blob read-only at PCI BAR2 offset
+ * 0. The firmware reads it once to pick the GOP mode, but the monitor's
+ * preferred mode can change after boot (monitor swap / host resolution
+ * change); polling the blob lets the kernel follow it live instead of only
+ * sampling the firmware's choice at boot. Real GPUs without this MMIO blob
+ * simply fall through to the dispi live-register watcher below. */
+static UINT64 vga_edid_bar(void)
+{
+    for (UINT8 dev = 0; dev < 32; dev++) {
+        for (UINT8 fn = 0; fn < 8; fn++) {
+            UINT32 id = pci_read32(dev, fn, 0x00);
+            UINT32 cls, bar2;
+            UINT64 base;
+
+            if ((id & 0xFFFF) == 0xFFFF) {
+                if (fn == 0) break;
+                continue;
+            }
+            if (id != 0x11111234u) continue;      /* QEMU stdvga 1234:1111 */
+            cls = pci_read32(dev, fn, 0x08);
+            if (((cls >> 24) & 0xFF) != 0x03) continue;
+            bar2 = pci_read32(dev, fn, 0x18);
+            if (bar2 & 1) continue;
+            pci_write32(dev, fn, 0x04, pci_read32(dev, fn, 0x04) | 0x2);
+            base = (UINT64)(bar2 & ~0xFu);
+            if ((bar2 & 0x6) == 0x4)
+                base |= (UINT64)pci_read32(dev, fn, 0x1C) << 32;
+            if (base) return base;
+        }
+    }
+    return 0;
+}
+
+static int edid_preferred(const UINT8 *d, UINT32 *ow, UINT32 *oh)
+{
+    static const UINT8 hdr[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+    UINT32 sum = 0;
+
+    for (int i = 0; i < 8; i++) if (d[i] != hdr[i]) return 0;
+    for (int i = 0; i < 128; i++) sum += d[i];
+    if (sum & 0xFF) return 0;                     /* bad checksum */
+
+    /* first detailed timing descriptor (offset 54) is the preferred mode */
+    for (int i = 0; i < 4; i++) {
+        int b = 54 + i * 18;
+        UINT32 clk = (UINT32)d[b] | ((UINT32)d[b + 1] << 8);
+        UINT32 w, h;
+
+        if (!clk) continue;                       /* monitor descriptor */
+        w = (UINT32)d[b + 2] | (((UINT32)d[b + 4] & 0xF0) << 4);
+        h = (UINT32)d[b + 5] | (((UINT32)d[b + 7] & 0xF0) << 4);
+        if (w >= 640 && h >= 480 && w <= 4096 && h <= 4096) {
+            *ow = w;
+            *oh = h;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int gfx_edid_read(UINT32 *ow, UINT32 *oh)
+{
+    UINT8 d[128];
+
+    if (!gfx_edid_mmio) return 0;
+    for (int i = 0; i < 128; i++) d[i] = gfx_edid_mmio[i];
+    return edid_preferred(d, ow, oh);
+}
+
 /* all drawing goes to a RAM backbuffer so a frame is never half-painted */
 static void gfx_init(void)
 {
@@ -2505,6 +2580,7 @@ static void gfx_init(void)
     }
 
     bi->fb_base = (UINT64)(UINTN)gfx_bb;
+    gfx_bb_cap = bytes;
     slog("[gfx] backbuffer ");
     slog_dec(bytes >> 20);
     slog(" MB at ");
@@ -4299,12 +4375,123 @@ static void gfx_relayout(void)
     gfx_present();
 }
 
+/* Switch the kernel's view of the display to w x h: grab/refresh the
+ * backbuffer (reusing the allocation when it is already large enough so
+ * repeated resolution changes do not leak MBs of heap) and clamp the mouse. */
+static int gfx_apply_display(UINT32 w, UINT32 h)
+{
+    UINT64 lfb = vga_lfb();
+    UINT64 bytes = (UINT64)w * h * 4;
+
+    if (!lfb) return 0;
+    if (!gfx_bb || bytes > gfx_bb_cap) {
+        UINT32 *bb = (UINT32 *)kmalloc_pages((bytes + 4095) / 4096);
+
+        if (bb) {
+            gfx_bb = bb;
+            gfx_bb_cap = bytes;
+            bi->fb_base = (UINT64)(UINTN)bb;
+        } else {
+            gfx_bb = 0;
+            gfx_bb_cap = 0;
+            bi->fb_base = lfb;
+        }
+    } else {
+        bi->fb_base = (UINT64)(UINTN)gfx_bb;
+    }
+    gfx_lfb = lfb;
+    gfx_vram = (UINT32 *)(UINTN)lfb;
+    bi->fb_bgr = 1;
+    bi->fb_width = w;
+    bi->fb_height = h;
+    bi->fb_stride = w;
+    if (mouse_x > (int)bi->fb_width - 1) mouse_x = (int)bi->fb_width - 1;
+    if (mouse_y > (int)bi->fb_height - 1) mouse_y = (int)bi->fb_height - 1;
+    return 1;
+}
+
+/* called once after paging_init: map the VGA EDID MMIO window, log the
+ * monitor's preferred mode and adopt it if the firmware picked something
+ * else. Later changes are picked up by gfx_poll_edid() in the main loop. */
+static void gfx_edid_init(void)
+{
+    UINT64 bar = vga_edid_bar();
+    UINT32 w, h;
+
+    if (!bar) return;
+    map_mmio(bar, 0x1000);
+    gfx_edid_mmio = (volatile UINT8 *)(UINTN)bar;
+    if (!gfx_edid_read(&w, &h)) {
+        gfx_edid_mmio = (volatile UINT8 *)0;
+        return;
+    }
+    gfx_edid_known = 1;
+    gfx_edid_last_w = w;
+    gfx_edid_last_h = h;
+    slog("[gfx] edid preferred ");
+    slog_dec(w);
+    slog("x");
+    slog_dec(h);
+    slog("\n");
+    if (w != bi->fb_width || h != bi->fb_height) {
+        if (gfx_modeset(w, h)) {
+            slog("[gfx] auto modeset ");
+            slog_dec(w);
+            slog("x");
+            slog_dec(h);
+            slog("\n");
+        }
+    }
+}
+
+static void gfx_edid_changed(UINT32 w, UINT32 h)
+{
+    if (w == bi->fb_width && h == bi->fb_height) return;
+    if (gfx_modeset(w, h)) {
+        slog("[gfx] auto modeset ");
+        slog_dec(w);
+        slog("x");
+        slog_dec(h);
+        slog("\n");
+        if (gfx_apply_display(w, h)) gfx_relayout();
+    } else {
+        slog("[gfx] auto modeset refused ");
+        slog_dec(w);
+        slog("x");
+        slog_dec(h);
+        slog("\n");
+    }
+}
+
+static void gfx_poll_edid(void)
+{
+    UINT32 w, h;
+
+    if (!gfx_edid_mmio) return;
+    if (gfx_edid_last_ticks == ticks) return;
+    if (gfx_edid_last_ticks && ticks - gfx_edid_last_ticks < 25) return;  /* ~4 Hz */
+    gfx_edid_last_ticks = ticks;
+    if (!gfx_edid_read(&w, &h)) return;
+    if (gfx_edid_known && w == gfx_edid_last_w && h == gfx_edid_last_h) return;
+    slog("[gfx] edid change ");
+    slog_dec(w);
+    slog("x");
+    slog_dec(h);
+    slog("\n");
+    if (gfx_edid_known) {
+        gfx_edid_last_w = w;
+        gfx_edid_last_h = h;
+        gfx_edid_changed(w, h);
+    }
+    gfx_edid_known = 1;
+    gfx_edid_last_w = w;
+    gfx_edid_last_h = h;
+}
+
 static void gfx_check_display(void)
 {
     UINT16 id = vbe_read(0);
     UINT16 w, h, b;
-    UINT64 lfb, bytes;
-    UINT32 *bb;
 
     if (id < 0xB0C0 || id > 0xB0C5) return;      /* no dispi, nothing to watch */
     w = vbe_read(1);
@@ -4312,24 +4499,7 @@ static void gfx_check_display(void)
     b = vbe_read(3);
     if (w < 640 || h < 480 || b != 32) return;
     if (w == (UINT16)bi->fb_width && h == (UINT16)bi->fb_height) return;
-
-    lfb = vga_lfb();
-    if (!lfb) return;
-    bytes = (UINT64)w * h * 4;
-    bb = (UINT32 *)kmalloc_pages((bytes + 4095) / 4096);
-    gfx_lfb = lfb;
-    gfx_vram = (UINT32 *)(UINTN)lfb;
-    bi->fb_base = lfb;
-    bi->fb_bgr = 1;
-    bi->fb_width = w;
-    bi->fb_height = h;
-    bi->fb_stride = w;
-    if (bb) {
-        gfx_bb = bb;
-        bi->fb_base = (UINT64)(UINTN)bb;
-    }
-    if (mouse_x > (int)bi->fb_width - 1) mouse_x = (int)bi->fb_width - 1;
-    if (mouse_y > (int)bi->fb_height - 1) mouse_y = (int)bi->fb_height - 1;
+    if (!gfx_apply_display(w, h)) return;
     slog("[gfx] display changed to ");
     slog_dec(w);
     slog("x");
@@ -5068,6 +5238,9 @@ void kmain(BOOT_INFO *info)
     paging_init(limit);
     slog("[kernel] cr3 switched\n");
 
+    /* map the VGA EDID blob and adopt the monitor's preferred mode */
+    gfx_edid_init();
+
     /* allocator over the firmware memory map */
     heap_init();
 
@@ -5163,6 +5336,7 @@ void kmain(BOOT_INFO *info)
                 slog("\n");
             }
             gfx_check_display();
+            gfx_poll_edid();
             shell_poll();
             window_mouse_update();
             browser_repaint_if_needed();
