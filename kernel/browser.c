@@ -40,6 +40,7 @@ typedef struct BStyle {
     UINT8 pre;
     UINT8 pos;                   /* 0 static, 1 relative, 2 absolute, 3 fixed */
     UINT8 has_x, has_y, x_right, y_bottom, has_w, has_h;
+    UINT8 x_pct, y_pct, w_pct, h_pct, x_center;
     UINT16 pos_x, pos_y, box_w, box_h;
 } BStyle;
 
@@ -1139,32 +1140,53 @@ static void browser_draw_window(void)
             fb_rect(track_x, thumb_y, 6, thumb_h, fb_rgb(110, 130, 170));
         }
     }
-    /* CSS absolute/fixed overlay boxes */
+    /* CSS absolute/fixed overlay boxes (only boxes with real positioning
+     * data; unstyled positioned wrappers must not paint giant fake cards). */
     for (int ai = 0; ai < brow_abs_n; ai++) {
         BNode *an = brow_abs[ai].node;
         BStyle *ast = &an->st;
-        UINT32 aw = ast->has_w ? ast->box_w : (vw > 380 ? 360 : vw - 24);
-        if (ast->has_w && aw > vw - 8) aw = vw - 8;
-        if (aw < 24) aw = 24;
+        if (!(ast->has_x || ast->has_y || ast->has_w || ast->has_h || ast->has_bg))
+            continue;
         char *txt = dom_text_content(an);
         UINT32 sca = ast->scale ? ast->scale : 2;
         if (sca < 1) sca = 1; if (sca > 4) sca = 4;
+        UINT32 aw = ast->has_w ? (ast->w_pct ? vw * ast->box_w / 100 : ast->box_w)
+                               : (vw > 380 ? 360 : vw - 24);
+        if (aw > vw - 8) aw = vw - 8;
+        if (aw < 24) aw = 24;
         UINT32 tl = txt ? (UINT32)b_strlen(txt) : 0;
         UINT32 cols = (aw - 16) / (6 * sca);
         if (cols < 4) cols = 4;
         UINT32 text_lines = tl ? (tl + cols - 1) / cols : 0;
-        UINT32 ah = ast->has_h ? ast->box_h : (text_lines ? text_lines * (7 * sca + 8) + 16 : 24);
+        UINT32 ah = ast->has_h ? (ast->h_pct ? vh * ast->box_h / 100 : ast->box_h)
+                               : (text_lines ? text_lines * (7 * sca + 8) + 16 : 0);
+        if (!ah) continue;
         if (ah > vh) ah = vh;
-        UINT32 ax = ast->has_x ? (ast->x_right ? (vw - ast->pos_x - aw) : ast->pos_x) : 8;
-        UINT32 ay = ast->has_y ? (ast->y_bottom ? (vh - ast->pos_y - ah) : ast->pos_y) : 8;
+        UINT32 ax = 8;
+        if (ast->has_x) {
+            UINT32 xv = ast->x_pct ? vw * ast->pos_x / 100 : ast->pos_x;
+            ax = ast->x_right ? (vw > xv + aw ? vw - xv - aw : 0) : xv;
+        }
+        if (ast->x_center && vw > aw) ax = (vw - aw) / 2;
+        UINT32 ay = 8;
+        if (ast->has_y) {
+            UINT32 yv = ast->y_pct ? vh * ast->pos_y / 100 : ast->pos_y;
+            ay = ast->y_bottom ? (vh > yv + ah ? vh - yv - ah : 0) : yv;
+        }
         UINT32 sx0 = vx + ax, sy0 = vy + ay;
-        UINT32 bgc = ast->has_bg ? ast->bg : fb_rgb(245, 247, 252);
+        /* clip box to the page viewport */
+        UINT32 cx0 = sx0 < vx ? vx : sx0, cy0 = sy0 < vy ? vy : sy0;
+        UINT32 cx1 = sx0 + aw > vx + vw ? vx + vw : sx0 + aw;
+        UINT32 cy1 = sy0 + ah > vy + vh ? vy + vh : sy0 + ah;
+        if (cx0 >= cx1 || cy0 >= cy1) continue;
         UINT32 bdc = ast->has_color ? ast->color : fb_rgb(80, 90, 120);
-        fb_rect(sx0, sy0, aw, ah, bgc);
-        fb_rect(sx0, sy0, aw, 2, bdc);
-        fb_rect(sx0, sy0 + ah - 2, aw, 2, bdc);
-        fb_rect(sx0, sy0, 2, ah, bdc);
-        fb_rect(sx0 + aw - 2, sy0, 2, ah, bdc);
+        if (ast->has_bg) {
+            fb_rect(cx0, cy0, cx1 - cx0, cy1 - cy0, ast->bg);
+            if (sy0 >= cy0 && sy0 < cy1) fb_rect(cx0, sy0, cx1 - cx0, 2, bdc);
+            if (sy0 + ah - 2 >= cy0 && sy0 + ah - 2 < cy1) fb_rect(cx0, sy0 + ah - 2, cx1 - cx0, 2, bdc);
+            if (sx0 >= cx0 && sx0 < cx1) fb_rect(sx0, cy0, 2, cy1 - cy0, bdc);
+            if (sx0 + aw - 2 >= cx0 && sx0 + aw - 2 < cx1) fb_rect(sx0 + aw - 2, cy0, 2, cy1 - cy0, bdc);
+        }
         UINT32 tc = ast->has_color ? ast->color : fb_rgb(20, 24, 40);
         UINT32 ty2 = sy0 + 8;
         const char *p = txt ? txt : "";
@@ -1174,7 +1196,8 @@ static void browser_draw_window(void)
                 char ch = *p ? *p++ : 0;
                 if (!ch) break;
                 if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
-                bdraw_glyph(ch, cx, ty2, sca, tc, 0);
+                if (cy0 <= ty2 && ty2 + 7 * sca <= cy1 && cx >= cx0 && cx < cx1)
+                    bdraw_glyph(ch, cx, ty2, sca, tc, 0);
                 cx += 6 * sca;
             }
             while (*p == ' ') p++;

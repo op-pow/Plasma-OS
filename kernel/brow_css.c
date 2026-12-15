@@ -364,6 +364,17 @@ static void css_apply_decl(BStyle *st, const char *prop, const char *val, UINT32
         if (b_streq(p, "padding-right") || b_streq(p, "padding")) {
             if (pri >= prio[P_PAD_RIGHT]) { st->pad_right = (UINT16)v; prio[P_PAD_RIGHT] = pri; }
         }
+    } else if (b_streq(p, "transform")) {
+        if (css_has_word(val, "translate")) {
+            /* common centring: left:50%; transform:translateX(-50%) */
+            const char *q = val;
+            while (*q && !(q[0] == 'x' && q[1] == '(')) q++;
+            if (*q) {
+                q += 2;
+                if (*q == '-') st->x_center = 1;
+                else st->x_center = 1;   /* translateX(-50%) or 0-ish: centre */
+            }
+        }
     } else if (b_streq(p, "position")) {
         if (pri >= prio[P_POS]) {
             if (b_strieq_n(val, "absolute", 8)) st->pos = 2;
@@ -373,28 +384,42 @@ static void css_apply_decl(BStyle *st, const char *prop, const char *val, UINT32
             prio[P_POS] = pri;
         }
     } else if (b_streq(p, "left") || b_streq(p, "right") || b_streq(p, "top") || b_streq(p, "bottom")) {
-        int v = css_parse_len(val, st->scale);
+        int pct = 0, v = 0;
+        const char *q = val;
+        while (*q == ' ' || *q == '\t') q++;
+        while (*q >= '0' && *q <= '9') { v = v * 10 + (*q - '0'); q++; }
+        if (*q == '%') { pct = 1; }
+        else { v = css_parse_len(val, st->scale); }
         if (v < 0) v = 0;
         if (v > 2000) v = 2000;
         if (b_streq(p, "left") || b_streq(p, "right")) {
             if (pri >= prio[P_POS_X]) {
                 st->has_x = 1; st->x_right = (UINT8)b_streq(p, "right");
-                st->pos_x = (UINT16)v; prio[P_POS_X] = pri;
+                st->x_pct = (UINT8)pct; st->pos_x = (UINT16)v; prio[P_POS_X] = pri;
             }
         } else {
             if (pri >= prio[P_POS_Y]) {
                 st->has_y = 1; st->y_bottom = (UINT8)b_streq(p, "bottom");
-                st->pos_y = (UINT16)v; prio[P_POS_Y] = pri;
+                st->y_pct = (UINT8)pct; st->pos_y = (UINT16)v; prio[P_POS_Y] = pri;
             }
         }
     } else if (b_streq(p, "width") || b_streq(p, "height")) {
-        int v = css_parse_len(val, st->scale);
+        int pct = 0, v = 0;
+        const char *q = val;
+        while (*q == ' ' || *q == '\t') q++;
+        while (*q >= '0' && *q <= '9') { v = v * 10 + (*q - '0'); q++; }
+        if (*q == '%') pct = 1;
+        else v = css_parse_len(val, st->scale);
         if (v < 0) v = 0;
         if (v > 2000) v = 2000;
         if (b_streq(p, "width")) {
-            if (pri >= prio[P_WIDTH] && v > 0) { st->has_w = 1; st->box_w = (UINT16)v; prio[P_WIDTH] = pri; }
+            if (pri >= prio[P_WIDTH] && v > 0) {
+                st->has_w = 1; st->w_pct = (UINT8)pct; st->box_w = (UINT16)v; prio[P_WIDTH] = pri;
+            }
         } else {
-            if (pri >= prio[P_HEIGHT] && v > 0) { st->has_h = 1; st->box_h = (UINT16)v; prio[P_HEIGHT] = pri; }
+            if (pri >= prio[P_HEIGHT] && v > 0) {
+                st->has_h = 1; st->h_pct = (UINT8)pct; st->box_h = (UINT16)v; prio[P_HEIGHT] = pri;
+            }
         }
     } else if (b_streq(p, "white-space")) {
         if (pri >= prio[P_PRE]) {
@@ -754,6 +779,13 @@ static void css_ua_defaults(BNode *n, BStyle *st)
     st->pad_left = 0;
     st->pad_right = 0;
     st->pre = 0;
+    /* position/box fields are NOT inherited */
+    st->pos = 0;
+    st->has_x = st->has_y = st->x_right = st->y_bottom = 0;
+    st->has_w = st->has_h = 0;
+    st->x_pct = st->y_pct = st->w_pct = st->h_pct = 0;
+    st->x_center = 0;
+    st->pos_x = st->pos_y = st->box_w = st->box_h = 0;
     if (dom_is_skip_render(n)) { st->display = 2; return; }
     if (dom_attr(n, "hidden")) st->display = 2;
     if (b_streq(t, "div") || b_streq(t, "p") || b_streq(t, "section") || b_streq(t, "article") ||

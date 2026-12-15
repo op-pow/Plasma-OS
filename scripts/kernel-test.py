@@ -204,6 +204,7 @@ POS_HTML = b"""<!doctype html><html><body style="background-color:#ffffff">
 <p>Flow text before boxes.</p>
 <div style="position:fixed;top:120px;left:300px;width:120px;height:60px;background-color:#ff00ff">Fixed Box</div>
 <div style="position:absolute;top:300px;left:500px;width:140px;height:80px;background-color:#00ffff">Abs Box</div>
+<div style="position:fixed;left:50%;transform:translateX(-50%);top:20px;width:100px;height:40px;background-color:#00ff00">Center</div>
 <p>Flow text after boxes.</p>
 </body></html>"""
 
@@ -912,7 +913,8 @@ def main():
         with Image.open(pth) as img:
             rgb = img.convert("RGB")
             return (rgb.getpixel((570, 340)) == (255, 0, 255) and
-                    rgb.getpixel((780, 530)) == (0, 255, 255))
+                    rgb.getpixel((780, 530)) == (0, 255, 255) and
+                    rgb.getpixel((1010, 220)) == (0, 255, 0))
 
     wifi_scanned = scans_b > scans_a and scans_a >= 1
     wifi_open_join = '[wifi] connect "PlasmaGuest" (open) -> connected' in serial
