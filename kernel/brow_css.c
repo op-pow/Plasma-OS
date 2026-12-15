@@ -26,6 +26,7 @@ static UINT32 css_rule_order;
 enum {
     P_COLOR, P_BG, P_DISPLAY, P_SCALE, P_BOLD, P_ITALIC, P_UNDERLINE,
     P_ALIGN, P_MARGIN_TOP, P_MARGIN_BOTTOM, P_PAD_LEFT, P_PAD_RIGHT, P_PRE,
+    P_POS, P_POS_X, P_POS_Y, P_WIDTH, P_HEIGHT,
     P_COUNT
 };
 
@@ -362,6 +363,38 @@ static void css_apply_decl(BStyle *st, const char *prop, const char *val, UINT32
         }
         if (b_streq(p, "padding-right") || b_streq(p, "padding")) {
             if (pri >= prio[P_PAD_RIGHT]) { st->pad_right = (UINT16)v; prio[P_PAD_RIGHT] = pri; }
+        }
+    } else if (b_streq(p, "position")) {
+        if (pri >= prio[P_POS]) {
+            if (b_strieq_n(val, "absolute", 8)) st->pos = 2;
+            else if (b_strieq_n(val, "fixed", 5)) st->pos = 3;
+            else if (b_strieq_n(val, "relative", 8)) st->pos = 1;
+            else st->pos = 0;
+            prio[P_POS] = pri;
+        }
+    } else if (b_streq(p, "left") || b_streq(p, "right") || b_streq(p, "top") || b_streq(p, "bottom")) {
+        int v = css_parse_len(val, st->scale);
+        if (v < 0) v = 0;
+        if (v > 2000) v = 2000;
+        if (b_streq(p, "left") || b_streq(p, "right")) {
+            if (pri >= prio[P_POS_X]) {
+                st->has_x = 1; st->x_right = (UINT8)b_streq(p, "right");
+                st->pos_x = (UINT16)v; prio[P_POS_X] = pri;
+            }
+        } else {
+            if (pri >= prio[P_POS_Y]) {
+                st->has_y = 1; st->y_bottom = (UINT8)b_streq(p, "bottom");
+                st->pos_y = (UINT16)v; prio[P_POS_Y] = pri;
+            }
+        }
+    } else if (b_streq(p, "width") || b_streq(p, "height")) {
+        int v = css_parse_len(val, st->scale);
+        if (v < 0) v = 0;
+        if (v > 2000) v = 2000;
+        if (b_streq(p, "width")) {
+            if (pri >= prio[P_WIDTH] && v > 0) { st->has_w = 1; st->box_w = (UINT16)v; prio[P_WIDTH] = pri; }
+        } else {
+            if (pri >= prio[P_HEIGHT] && v > 0) { st->has_h = 1; st->box_h = (UINT16)v; prio[P_HEIGHT] = pri; }
         }
     } else if (b_streq(p, "white-space")) {
         if (pri >= prio[P_PRE]) {

@@ -3,7 +3,7 @@
  * brow_css.c and brow_js.c (all included here). The renderer lays the DOM
  * out into styled, word-wrapped text cells and paints them with the kernel's
  * 5x7 font (bold/italic/underline/colors/backgrounds/CSS font sizes).
- * HTTP/1.0 only - no TLS, images are placeholders, JS numbers are integers.
+ * HTTP/1.0 only - no TLS; PNG images decode and draw; JS numbers are integers.
  */
 
 #define BROW_MAX_LINES 650
@@ -38,6 +38,9 @@ typedef struct BStyle {
     UINT8 align;                 /* 0 left, 1 center, 2 right */
     UINT16 margin_top, margin_bottom, pad_left, pad_right;
     UINT8 pre;
+    UINT8 pos;                   /* 0 static, 1 relative, 2 absolute, 3 fixed */
+    UINT8 has_x, has_y, x_right, y_bottom, has_w, has_h;
+    UINT16 pos_x, pos_y, box_w, box_h;
 } BStyle;
 
 typedef struct BNode {
@@ -165,6 +168,34 @@ static char brow_msg_title[96], brow_msg_body[220];
 static LAY brow_lw;
 static int brow_ext_css_count, brow_ext_js_count;
 
+#include "brow_img.c"
+
+typedef struct {
+    int line;
+    BNode *node;
+    BImage *img;
+    UINT32 w, h;
+    UINT8 align;
+} BROW_IMGDRAW;
+#define BROW_MAX_IMGDRAW 24
+static BROW_IMGDRAW brow_img_draws[BROW_MAX_IMGDRAW];
+static int brow_img_draw_n;
+
+typedef struct {
+    int line;
+    int start, end;              /* char range in the line (spaces included) */
+    BNode *node;
+} BROW_BTN;
+#define BROW_MAX_BTNS 64
+static BROW_BTN brow_btns[BROW_MAX_BTNS];
+static int brow_btn_n;
+
+typedef struct { BNode *node; } BROW_ABS;
+#define BROW_MAX_ABS 32
+static BROW_ABS brow_abs[BROW_MAX_ABS];
+static int brow_abs_n;
+
+static void url_resolve(const char *base, const char *href, char *out, UINT32 cap);
 static void browser_navigate(const char *url);
 static void brow_rerender_dom(void);
 static int browser_max_scroll(void);
@@ -359,6 +390,95 @@ static void lay_blank_line(LAY *lw, BCTX *c)
 
 static void layout_children(LAY *lw, BCTX *ctx, BNode *parent);
 
+static int btn_add(int line, int start, int end, BNode *n)
+{
+    if (end <= start || brow_btn_n >= BROW_MAX_BTNS) return 0;
+    BROW_BTN *b = &brow_btns[brow_btn_n++];
+
+    b->line = line; b->start = start; b->end = end; b->node = n;
+    return 1;
+}
+
+static void layout_emit_button(LAY *lw, BCTX *ctx, BStyle *st, BNode *n, const char *label)
+{
+    lay_open_line(lw, ctx, st);
+    if (lw->cur < 0) return;
+    int line = lw->cur;
+    int start = lw->lines[line].len;
+
+    lay_emit_char(lw, ctx, st, n, ' ');
+    lay_emit_str(lw, ctx, st, n, label && *label ? label : "Button");
+    lay_emit_char(lw, ctx, st, n, ' ');
+    if (lw->cur == line) {
+        int end = lw->lines[line].len;
+        btn_add(line, start, end, n);
+    }
+}
+
+static UINT32 img_dim_attr(BNode *n, const char *name)
+{
+    const char *v = dom_attr_val(n, name);
+    UINT32 val = 0;
+
+    if (!v) return 0;
+    while (*v == ' ' || *v == '\t') v++;
+    while (*v >= '0' && *v <= '9') { val = val * 10 + (UINT32)(*v - '0'); v++; }
+    return val;
+}
+
+static int layout_img_node(LAY *lw, BCTX *ctx, BNode *n, BStyle *st)
+{
+    const char *src = dom_attr_val(n, "src");
+
+    if (!src || !*src) return 0;
+    char rurl[BROW_URL_MAX + 64];
+
+    url_resolve(brow_url, src, rurl, sizeof rurl);
+    BImage *im = brow_img_get(rurl);
+    if (!im) return 0;
+
+    UINT32 dw = img_dim_attr(n, "width");
+    UINT32 dh = img_dim_attr(n, "height");
+    if (dw && !dh) dh = (UINT32)((UINT64)im->h * dw / im->w);
+    else if (dh && !dw) dw = (UINT32)((UINT64)im->w * dh / im->h);
+    else if (!dw) { dw = im->w; dh = im->h; }
+    if (!dw || !dh) { dw = im->w; dh = im->h; }
+
+    UINT32 maxw = lw->maxw > ctx->pad_left + ctx->pad_right + 16
+                  ? lw->maxw - ctx->pad_left - ctx->pad_right - 8 : 64;
+    if (dw > maxw) {
+        dh = (UINT32)((UINT64)dh * maxw / dw);
+        dw = maxw;
+    }
+    if (dh > 720) { dw = (UINT32)((UINT64)dw * 720 / dh); dh = 720; }
+    if (!dw || !dh) return 0;
+
+    lay_flush(lw);
+    if (st->margin_top > lw->pending_margin) lw->pending_margin = st->margin_top;
+    BCTX cc = *ctx;
+    cc.align = st->align;
+    lay_open_line(lw, &cc, st);
+    if (lw->cur < 0) return 1;
+    BR_LINE *L = &lw->lines[lw->cur];
+    L->lh = (UINT16)(dh + 6);
+    L->w = dw;
+    L->len = 0;
+    if (brow_img_draw_n < BROW_MAX_IMGDRAW) {
+        BROW_IMGDRAW *d = &brow_img_draws[brow_img_draw_n++];
+        d->line = lw->cur;
+        d->node = n;
+        d->img = im;
+        d->w = dw;
+        d->h = dh;
+        d->align = st->align;
+    }
+    lw->cur = -1;
+    lw->pending_space = 0;
+    lw->line_w = 0;
+    if (st->margin_bottom > lw->pending_margin) lw->pending_margin = st->margin_bottom;
+    return 1;
+}
+
 static void layout_node(LAY *lw, BCTX *ctx, BNode *n)
 {
     if (!n) return;
@@ -379,6 +499,10 @@ static void layout_node(LAY *lw, BCTX *ctx, BNode *n)
 
     if (!st->scale) { st->scale = 2; st->has_color = 1; st->color = fb_rgb(20, 24, 40); }
     if (st->display == 2) return;
+    if (st->pos >= 2) {
+        if (brow_abs_n < BROW_MAX_ABS) brow_abs[brow_abs_n++].node = n;
+        return;
+    }
 
     const char *t = n->tag;
 
@@ -410,12 +534,14 @@ static void layout_node(LAY *lw, BCTX *ctx, BNode *n)
             }
             lay_flush(lw);
         } else if (b_streq(t, "img")) {
-            const char *alt = dom_attr_val(n, "alt");
+            if (!layout_img_node(lw, &cc, n, st)) {
+                const char *alt = dom_attr_val(n, "alt");
 
-            lay_emit_str(lw, &cc, st, n, "[img");
-            if (alt && *alt) { lay_emit_str(lw, &cc, st, n, ": "); lay_emit_str(lw, &cc, st, n, alt); }
-            lay_emit_str(lw, &cc, st, n, "]");
-            lay_flush(lw);
+                lay_emit_str(lw, &cc, st, n, "[img");
+                if (alt && *alt) { lay_emit_str(lw, &cc, st, n, ": "); lay_emit_str(lw, &cc, st, n, alt); }
+                lay_emit_str(lw, &cc, st, n, "]");
+                lay_flush(lw);
+            }
         } else if (b_streq(t, "li")) {
             int idx = 1;
 
@@ -444,11 +570,13 @@ static void layout_node(LAY *lw, BCTX *ctx, BNode *n)
 
     /* inline elements */
     if (b_streq(t, "img")) {
-        const char *alt = dom_attr_val(n, "alt");
+        if (!layout_img_node(lw, ctx, n, st)) {
+            const char *alt = dom_attr_val(n, "alt");
 
-        lay_emit_str(lw, ctx, st, n, "[img");
-        if (alt && *alt) { lay_emit_str(lw, ctx, st, n, ": "); lay_emit_str(lw, ctx, st, n, alt); }
-        lay_emit_str(lw, ctx, st, n, "]");
+            lay_emit_str(lw, ctx, st, n, "[img");
+            if (alt && *alt) { lay_emit_str(lw, ctx, st, n, ": "); lay_emit_str(lw, ctx, st, n, alt); }
+            lay_emit_str(lw, ctx, st, n, "]");
+        }
         return;
     }
     if (b_streq(t, "input")) {
@@ -462,10 +590,13 @@ static void layout_node(LAY *lw, BCTX *ctx, BNode *n)
         const char *val = n->has_input_val ? n->input_val : dom_attr_val(n, "value");
         const char *ph = dom_attr_val(n, "placeholder");
 
+        if (ty && (b_strieq_n(ty, "submit", 6) || b_strieq_n(ty, "button", 6))) {
+            layout_emit_button(lw, ctx, st, n, val && *val ? val : (ty[0] == 's' ? "Submit" : "Button"));
+            return;
+        }
         lay_emit_str(lw, ctx, st, n, "[");
         if (val && *val) lay_emit_str(lw, ctx, st, n, val);
         else if (ph && *ph) lay_emit_str(lw, ctx, st, n, ph);
-        else if (ty && (b_strieq_n(ty, "submit", 6) || b_strieq_n(ty, "button", 6))) lay_emit_str(lw, ctx, st, n, "Submit");
         lay_emit_str(lw, ctx, st, n, "]");
         return;
     }
@@ -492,9 +623,12 @@ static void layout_node(LAY *lw, BCTX *ctx, BNode *n)
         return;
     }
     if (b_streq(t, "button")) {
-        lay_emit_str(lw, ctx, st, n, "[");
-        layout_children(lw, ctx, n);
-        lay_emit_str(lw, ctx, st, n, "]");
+        char *txt = dom_text_content(n);
+        char buf[96];
+        int k = 0;
+        if (txt) while (txt[k] && k < (int)sizeof buf - 1) { buf[k] = txt[k]; k++; }
+        buf[k] = 0;
+        layout_emit_button(lw, ctx, st, n, k ? buf : "Button");
         return;
     }
     if (b_streq(t, "td") || b_streq(t, "th")) {
@@ -527,6 +661,9 @@ static void layout_doc(void)
     if (!brow_lines) return;
     browser_view(&vx, &vy, &vw, &vh);
     lay_reset(&brow_lw, vw > 32 ? vw - 28 : 32);
+    brow_img_draw_n = 0;
+    brow_btn_n = 0;
+    brow_abs_n = 0;
     brow_page_bg = fb_rgb(240, 242, 248);
 
     if (!brow_doc) { brow_nlines = 0; return; }
@@ -925,6 +1062,54 @@ static void browser_draw_window(void)
 
             if (L->align == 1 && L->w < avail) x += (avail - L->w) / 2;
             else if (L->align == 2 && L->w < avail) x += avail - L->w;
+            for (int di = 0; di < brow_img_draw_n; di++) {
+                BROW_IMGDRAW *d = &brow_img_draws[di];
+                if (d->line != i) continue;
+                UINT32 ix = x, iy = ty;
+                UINT32 *base = (UINT32 *)(UINTN)bi->fb_base;
+                UINT32 stride = bi->fb_stride;
+                for (UINT32 dy = 0; dy < d->h; dy++) {
+                    UINT32 py = iy + dy;
+                    if (py < vy || py >= vy + vh) continue;
+                    UINT32 sy = (UINT32)((UINT64)dy * d->img->h / d->h);
+                    for (UINT32 dx = 0; dx < d->w; dx++) {
+                        UINT32 px = ix + dx;
+                        if (px < vx || px >= vx + vw) continue;
+                        UINT32 sx = (UINT32)((UINT64)dx * d->img->w / d->w);
+                        UINT8 *p = d->img->px + ((UINT64)sy * d->img->w + sx) * 4;
+                        UINT8 a = p[3];
+                        if (a == 255) {
+                            base[(UINT64)py * stride + px] = fb_rgb(p[0], p[1], p[2]);
+                        } else if (a) {
+                            UINT32 old = base[(UINT64)py * stride + px];
+                            UINT32 r = (p[0] * a + ((old >> 16) & 255) * (255 - a)) / 255;
+                            UINT32 g = (p[1] * a + ((old >> 8) & 255) * (255 - a)) / 255;
+                            UINT32 b = (p[2] * a + (old & 255) * (255 - a)) / 255;
+                            base[(UINT64)py * stride + px] = fb_rgb((UINT8)r, (UINT8)g, (UINT8)b);
+                        }
+                    }
+                }
+                fb_dirty = 1;
+            }
+            UINT32 bx0 = vx + 6 + L->pad_left;
+            if (L->align == 1 && L->w < avail) bx0 += (avail - L->w) / 2;
+            else if (L->align == 2 && L->w < avail) bx0 += avail - L->w;
+            for (int bi = 0; bi < brow_btn_n; bi++) {
+                BROW_BTN *b = &brow_btns[bi];
+                if (b->line != i) continue;
+                UINT32 wx = bx0, ww = 0;
+                for (int k = 0; k < b->start && k < (int)L->len; k++) wx += 6u * L->scale[k];
+                for (int k = b->start; k < b->end && k < (int)L->len; k++) ww += 6u * L->scale[k];
+                if (ww < 16) ww = 16;
+                UINT32 bh = (UINT32)L->lh - 2;
+                UINT32 bgc = b->node->st.has_bg ? b->node->st.bg : fb_rgb(60, 72, 108);
+                UINT32 bdc = fb_rgb(150, 190, 255);
+                fb_rect(wx, ty - 1, ww, bh, bgc);
+                fb_rect(wx, ty - 1, ww, 1, bdc);
+                fb_rect(wx, ty - 1 + bh - 1, ww, 1, bdc);
+                fb_rect(wx, ty - 1, 1, bh, bdc);
+                fb_rect(wx + ww - 1, ty - 1, 1, bh, bdc);
+            }
             for (int k = 0; k < (int)L->len; k++) {
                 UINT32 scale = L->scale[k];
                 UINT32 cw = 6 * scale;
@@ -954,6 +1139,48 @@ static void browser_draw_window(void)
             fb_rect(track_x, thumb_y, 6, thumb_h, fb_rgb(110, 130, 170));
         }
     }
+    /* CSS absolute/fixed overlay boxes */
+    for (int ai = 0; ai < brow_abs_n; ai++) {
+        BNode *an = brow_abs[ai].node;
+        BStyle *ast = &an->st;
+        UINT32 aw = ast->has_w ? ast->box_w : (vw > 380 ? 360 : vw - 24);
+        if (ast->has_w && aw > vw - 8) aw = vw - 8;
+        if (aw < 24) aw = 24;
+        char *txt = dom_text_content(an);
+        UINT32 sca = ast->scale ? ast->scale : 2;
+        if (sca < 1) sca = 1; if (sca > 4) sca = 4;
+        UINT32 tl = txt ? (UINT32)b_strlen(txt) : 0;
+        UINT32 cols = (aw - 16) / (6 * sca);
+        if (cols < 4) cols = 4;
+        UINT32 text_lines = tl ? (tl + cols - 1) / cols : 0;
+        UINT32 ah = ast->has_h ? ast->box_h : (text_lines ? text_lines * (7 * sca + 8) + 16 : 24);
+        if (ah > vh) ah = vh;
+        UINT32 ax = ast->has_x ? (ast->x_right ? (vw - ast->pos_x - aw) : ast->pos_x) : 8;
+        UINT32 ay = ast->has_y ? (ast->y_bottom ? (vh - ast->pos_y - ah) : ast->pos_y) : 8;
+        UINT32 sx0 = vx + ax, sy0 = vy + ay;
+        UINT32 bgc = ast->has_bg ? ast->bg : fb_rgb(245, 247, 252);
+        UINT32 bdc = ast->has_color ? ast->color : fb_rgb(80, 90, 120);
+        fb_rect(sx0, sy0, aw, ah, bgc);
+        fb_rect(sx0, sy0, aw, 2, bdc);
+        fb_rect(sx0, sy0 + ah - 2, aw, 2, bdc);
+        fb_rect(sx0, sy0, 2, ah, bdc);
+        fb_rect(sx0 + aw - 2, sy0, 2, ah, bdc);
+        UINT32 tc = ast->has_color ? ast->color : fb_rgb(20, 24, 40);
+        UINT32 ty2 = sy0 + 8;
+        const char *p = txt ? txt : "";
+        for (UINT32 li = 0; li < text_lines && ty2 + 7 * sca <= sy0 + ah - 6; li++) {
+            UINT32 cx = sx0 + 8;
+            for (UINT32 ci = 0; ci < cols; ci++) {
+                char ch = *p ? *p++ : 0;
+                if (!ch) break;
+                if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+                bdraw_glyph(ch, cx, ty2, sca, tc, 0);
+                cx += 6 * sca;
+            }
+            while (*p == ' ') p++;
+            ty2 += 7 * sca + 8;
+        }
+    }
     cur_x = sx; cur_y = sy; text_color = sc; text_scale = ss;
 }
 
@@ -970,7 +1197,10 @@ static void browser_open(void)
     brow_css_buf = (UINT8 *)kmalloc_pages((brow_html_cap + 2 + 4095) / 4096);
     brow_js_buf = (UINT8 *)kmalloc_pages((brow_html_cap + 2 + 4095) / 4096);
     brow_lines = (BR_LINE *)kmalloc_pages((sizeof(BR_LINE) * BROW_MAX_LINES + 4095) / 4096);
-    if (!b_arena || !brow_html || !brow_css_buf || !brow_js_buf || !brow_lines) {
+    brow_img_buf = (UINT8 *)kmalloc_pages((BROW_IMG_FETCH_CAP + 4095) / 4096);
+    brow_img_pool = (UINT8 *)kmalloc_pages((BROW_IMG_POOL_CAP + 4095) / 4096);
+    if (!b_arena || !brow_html || !brow_css_buf || !brow_js_buf || !brow_lines ||
+        !brow_img_buf || !brow_img_pool) {
         b_arena = 0; brow_html = 0; brow_lines = 0;
         slog("[browser] no memory\n");
         return;
@@ -1010,6 +1240,7 @@ static void brow_apply_navigation(const char *norm, const char *final, int statu
     brow_focus_input = 0;
     brow_ext_css_count = 0;
     brow_ext_js_count = 0;
+    brow_img_reset();
 
     BNode *doc = dom_new_node(NODE_DOC);
 
@@ -1194,6 +1425,17 @@ static BNode *browser_hit_node(int mx, int my)
 
             if (L->align == 1 && L->w < avail) x += (avail - L->w) / 2;
             else if (L->align == 2 && L->w < avail) x += avail - L->w;
+            for (int bi = 0; bi < brow_btn_n; bi++) {
+                BROW_BTN *b = &brow_btns[bi];
+                if (b->line != i) continue;
+                UINT32 wx = x, ww = 0;
+                for (int k = 0; k < b->start && k < (int)L->len; k++) wx += 6u * L->scale[k];
+                for (int k = b->start; k < b->end && k < (int)L->len; k++) ww += 6u * L->scale[k];
+                if (ww < 16) ww = 16;
+                if ((UINT32)mx >= wx && (UINT32)mx < wx + ww &&
+                    (UINT32)my >= ty - 1 && (UINT32)my < ty + (UINT32)L->lh - 1)
+                    return b->node;
+            }
             for (int k = 0; k < (int)L->len; k++) {
                 UINT32 cw = 6u * L->scale[k];
 

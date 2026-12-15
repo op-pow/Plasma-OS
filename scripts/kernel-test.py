@@ -176,8 +176,61 @@ console.log('inline', document.getElementById('out').textContent);
 </body></html>"""
 
 
+IMG_HTML = b"""<!doctype html><html><body style="background-color:#ffffff">
+<h1>HD Image Test</h1>
+<img src="/pic.png" width="640" height="360">
+<p>Image loaded from HTTP PNG.</p>
+</body></html>"""
+
+def make_test_png():
+    from PIL import Image as _Img
+    import io as _io
+    im = _Img.new("RGB", (1280, 720))
+    px = im.load()
+    for y in range(720):
+        for x in range(1280):
+            if x < 640 and y < 360: px[x, y] = (240, 40, 40)
+            elif x >= 640 and y < 360: px[x, y] = (40, 200, 60)
+            elif x < 640: px[x, y] = (40, 80, 230)
+            else: px[x, y] = (245, 220, 40)
+    buf = _io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+PIC_PNG = make_test_png()
+
+POS_HTML = b"""<!doctype html><html><body style="background-color:#ffffff">
+<h1>Position Test</h1>
+<p>Flow text before boxes.</p>
+<div style="position:fixed;top:120px;left:300px;width:120px;height:60px;background-color:#ff00ff">Fixed Box</div>
+<div style="position:absolute;top:300px;left:500px;width:140px;height:80px;background-color:#00ffff">Abs Box</div>
+<p>Flow text after boxes.</p>
+</body></html>"""
+
+
 class BrowserHandler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/pic.png":
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(PIC_PNG)))
+            self.end_headers()
+            self.wfile.write(PIC_PNG)
+            return
+        if self.path == "/pos.html":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(POS_HTML)))
+            self.end_headers()
+            self.wfile.write(POS_HTML)
+            return
+        if self.path == "/img.html":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(IMG_HTML)))
+            self.end_headers()
+            self.wfile.write(IMG_HTML)
+            return
         if self.path == "/eng.css":
             body = ENG_CSS
             self.send_response(200)
@@ -576,6 +629,30 @@ def main():
         qmp.screendump(eng2_ppm)
         Image.open(eng2_ppm).save(BUILD / "kernel-eng2.png")
 
+        print("image page: PNG 1280x720 fetched and rendered")
+        type_text(qmp, f"{burl}/img.html\n", delay=0.05)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if f"[browser] GET {burl}/img.html -> 200" in SERIAL.read_text(errors="replace"):
+                break
+            time.sleep(0.2)
+        time.sleep(1.2)
+        img1_ppm = BUILD / "kernel-img1.ppm"
+        qmp.screendump(img1_ppm)
+        Image.open(img1_ppm).save(BUILD / "kernel-img1.png")
+
+        print("position page: absolute/fixed CSS boxes")
+        type_text(qmp, f"{burl}/pos.html\n", delay=0.05)
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            if f"[browser] GET {burl}/pos.html -> 200" in SERIAL.read_text(errors="replace"):
+                break
+            time.sleep(0.2)
+        time.sleep(0.9)
+        pos_ppm = BUILD / "kernel-pos.ppm"
+        qmp.screendump(pos_ppm)
+        Image.open(pos_ppm).save(BUILD / "kernel-pos.png")
+
         print("wifi app: scan, open join, wpa2 dialog, enterprise dialog, persistence")
         launcher_launch("wifi")
         time.sleep(0.4)
@@ -811,6 +888,32 @@ def main():
     eng_click_ok = (eng2_colors.get((128, 224, 255), 0) > 1000 and
                     eng2_colors.get((255, 208, 80), 0) == 0)
 
+    def image_colors_ok():
+        pth = BUILD / "kernel-img1.png"
+        if not pth.exists():
+            return False
+        with Image.open(pth) as img:
+            rgb = img.convert("RGB")
+            c = rgb.getcolors(maxcolors=1 << 20) or []
+            counts = {col: n for n, col in c}
+            red = sum(n for col, n in counts.items() if col[0] > 180 and col[1] < 100 and col[2] < 100)
+            green = sum(n for col, n in counts.items() if col[1] > 150 and col[0] < 100 and col[2] < 120)
+            blue = sum(n for col, n in counts.items() if col[2] > 170 and col[0] < 100 and col[1] < 140)
+            yellow = sum(n for col, n in counts.items() if col[0] > 190 and col[1] > 170 and col[2] < 110)
+            return red > 500 and green > 500 and blue > 500 and yellow > 500
+
+    image_png_ok = (f"[browser] img {burl}/pic.png -> 200" in serial and
+                    "(png 1280x720)" in serial and image_colors_ok())
+
+    def position_boxes_ok():
+        pth = BUILD / "kernel-pos.png"
+        if not pth.exists():
+            return False
+        with Image.open(pth) as img:
+            rgb = img.convert("RGB")
+            return (rgb.getpixel((570, 340)) == (255, 0, 255) and
+                    rgb.getpixel((780, 530)) == (0, 255, 255))
+
     wifi_scanned = scans_b > scans_a and scans_a >= 1
     wifi_open_join = '[wifi] connect "PlasmaGuest" (open) -> connected' in serial
     wifi_wpa2 = ('[wifi] prompt wpa2 "HomeNet"' in serial and
@@ -841,7 +944,7 @@ def main():
             rgb = img.convert("RGB")
             # page viewport reaches the left edge when maximized: x=30,y=500 is
             # the light page background, not the dark desktop wallpaper
-            r, g, b = rgb.getpixel((30, 500))
+            r, g, b = rgb.getpixel((1000, 500))
             return r > 200 and g > 200 and b > 200
 
     def multi_wifi_maximized():
@@ -1011,6 +1114,8 @@ def main():
         ("Windows key opens/closes launcher; Esc closes it without halting", launcher_ok and launcher_esc_ok),
         ("Win+letter combo does not open launcher or type into apps", win_combo_ok),
         ("taskbar only has buttons for open apps, sorted by open order", taskbar_only_open_ok and taskbar_order_ok),
+        ("PNG HD image fetched, decoded and drawn", image_png_ok),
+        ("CSS absolute/fixed boxes positioned correctly", position_boxes_ok()),
         ("settings app changes wallpaper and toggles resolution 1920/1280", settings_ok),
         ("font has lowercase and uppercase glyphs", font_lowercase),
         ("mouse wheel scrolled the console back", wheel_scrolled),

@@ -458,11 +458,24 @@ Closed since the first kernel version:
     buttons runs inline `onclick`/listeners, and timers update the page.
     Web-page scripts run after parsing (inline + external `src` over HTTP,
     up to 6), then CSS/re-layout is recomputed.
-  - **Limits**: HTTP only (no TLS/HTTPS), JPEG/PNG/GIF images are not
-    decoded, CSS flex/grid/position/float/animations/@media are ignored,
-    JS numbers are 64-bit integers (no floats), no `eval`/`async`/`await`/
-    classes/modules/fetch/XHR/localStorage, and layout is text-flow (no
-    arbitrary boxes). Address bar is editable (type + Enter); wheel scrolls;
+  - **Images**: `<img src>` fetches over HTTP and decodes PNG (8/16-bit
+    grayscale, RGB, palette, gray+alpha, RGBA; non-interlaced), draws them
+    inline with aspect-preserving `width`/`height` scaling (clamped to the
+    page width and 720 px high), transparent alpha blending, and logs
+    `[browser] img url -> 200, N bytes (png WxH)`. Up to 12 images / 48 MB
+    decoded pool per page. JPEG/GIF/WebP are not decoded yet.
+  - **Buttons + positioned boxes**: `<button>` and `<input type=button|submit>`
+    render as proper bordered button boxes with padded clickable areas (the
+    whole box hit-tests to the node, inline flow preserved); CSS
+    `position:absolute|fixed` with `left/top/right/bottom/width/height` and
+    `background-color` paints overlay boxes with wrapped text on top of the
+    page viewport.
+  - **Limits**: HTTP only (no TLS/HTTPS), JPEG/GIF/WebP images are not
+    decoded, CSS flex/grid/position:relative/inline-block/float/animations/
+    @media are limited or ignored, JS numbers are 64-bit integers (no floats),
+    no `eval`/`async`/`await`/classes/modules/fetch/XHR/localStorage, and
+    layout is still text-flow plus absolute/fixed overlay boxes (no full CSS
+    box model). Address bar is editable (type + Enter); wheel scrolls;
     clicking the address bar refocuses URL entry.
   - Logs: `[browser] GET url -> 200, N bytes, M lines`, `[browser] css ...`,
     `[browser] script ...`, `[js] ...`, `[net] ...`.
