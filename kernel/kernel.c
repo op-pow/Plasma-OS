@@ -3075,7 +3075,7 @@ static void panel_text(void)
     if (launcher_open) fb_rect(0, h - PANEL_H, 190, 2, fb_rgb(120, 200, 255));
     if (launcher_open) fb_rect(0, h - PANEL_H + PANEL_H - 2, 190, 2, fb_rgb(120, 200, 255));
     {
-        UINT32 gx = 18, gy = h - PANEL_H + 20;
+        UINT32 gx = 18, gy = h - PANEL_H + 21;
         UINT32 gc = launcher_open ? fb_rgb(190, 235, 255) : fb_rgb(150, 190, 255);
 
         fb_rect(gx, gy, 5, 5, gc);
@@ -3083,7 +3083,7 @@ static void panel_text(void)
         fb_rect(gx, gy + 8, 5, 5, gc);
         fb_rect(gx + 8, gy + 8, 5, 5, gc);
     }
-    wm_title_text(42, h - PANEL_H + 17, "Plasma OS", 2, launcher_open ? fb_rgb(225, 242, 255) : fb_rgb(190, 220, 255));
+    wm_title_text(42, h - PANEL_H + 21, "Plasma OS", 2, launcher_open ? fb_rgb(225, 242, 255) : fb_rgb(190, 220, 255));
 
     /* one taskbar button per open app, oldest-opened first */
     for (int i = 0; i < n; i++) {
