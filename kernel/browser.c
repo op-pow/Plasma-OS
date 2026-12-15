@@ -1,32 +1,156 @@
-/* PlasmaOS browser - a minimal HTML-over-HTTP windows app.
- *
- * Included by kernel.c after net.c. The browser is a second desktop app (the
- * taskbar switches between TERMINAL and BROWSER): a title bar, an editable URL
- * bar, and a text/html viewport. web pages are fetched with http_get()/DNS/TCP
- * from net.c (http:// only - there is no TLS), parsed to styled text lines
- * (headings, paragraphs, lists, <br>, entities; script/style/head skipped) and
- * rendered with the kernel's 5x7 font into the window. The mouse wheel scrolls
- * the page. No CSS, JavaScript, images or HTTPS.
+/* PlasmaOS web browser: HTML + CSS + JavaScript subset over HTTP.
+ * Included by kernel.c after net.c. DOM/CSS/JS live in brow_dom.c,
+ * brow_css.c and brow_js.c (all included here). The renderer lays the DOM
+ * out into styled, word-wrapped text cells and paints them with the kernel's
+ * 5x7 font (bold/italic/underline/colors/backgrounds/CSS font sizes).
+ * HTTP/1.0 only - no TLS, images are placeholders, JS numbers are integers.
  */
 
-#define BROW_MAX_LINES 600
-#define BROW_COLS 160
+#define BROW_MAX_LINES 650
+#define BROW_COLS 256
 #define BROW_URL_MAX 160
+#define BROW_ARENA_SIZE (24 * 1024 * 1024)
+#define BROW_HTML_CAP (256 * 1024 - 2)
+#define NODE_DOC 0
+#define NODE_ELEM 1
+#define NODE_TEXT 2
+
+typedef struct BDecl {
+    char *prop;
+    char *val;
+    struct BDecl *next;
+} BDecl;
+
+typedef struct BAttr {
+    char *name;
+    char *value;
+    struct BAttr *next;
+} BAttr;
+
+typedef struct BStyle {
+    UINT32 color;
+    UINT8 has_color;
+    UINT32 bg;
+    UINT8 has_bg;
+    UINT8 display;               /* 0 inline, 1 block, 2 none */
+    UINT8 scale;                 /* 1..4 */
+    UINT8 bold, italic, underline;
+    UINT8 align;                 /* 0 left, 1 center, 2 right */
+    UINT16 margin_top, margin_bottom, pad_left, pad_right;
+    UINT8 pre;
+} BStyle;
+
+typedef struct BNode {
+    UINT8 type;
+    char *tag;
+    BAttr *attrs;
+    struct BNode *parent, *first, *last, *next;
+    char *text;
+    UINT32 text_len;
+    BStyle st;
+    BDecl *js_style;
+    char input_val[128];
+    UINT8 has_input_val;
+    UINT8 checked;
+    void *js_wrapper;
+    void *js_style_obj;
+    void *js_classlist_obj;
+} BNode;
+
+/* freestanding mem* symbols clang may emit for struct/array copies */
+void *memcpy(void *dst, const void *src, unsigned long n)
+{
+    UINT8 *d = (UINT8 *)dst;
+    const UINT8 *s = (const UINT8 *)src;
+
+    for (unsigned long i = 0; i < n; i++) d[i] = s[i];
+    return dst;
+}
+
+void *memset(void *dst, int c, unsigned long n)
+{
+    UINT8 *d = (UINT8 *)dst;
+
+    for (unsigned long i = 0; i < n; i++) d[i] = (UINT8)c;
+    return dst;
+}
+
+void *memmove(void *dst, const void *src, unsigned long n)
+{
+    UINT8 *d = (UINT8 *)dst;
+    const UINT8 *s = (const UINT8 *)src;
+
+    if (d < s) for (unsigned long i = 0; i < n; i++) d[i] = s[i];
+    else for (unsigned long i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    return dst;
+}
+
+/* ---- browser arena (persistent memory, reset on every navigation) ---- */
+static UINT8 *b_arena;
+static UINT32 b_arena_cap, b_arena_used;
+
+static void *b_arena_alloc(UINT32 n)
+{
+    n = (n + 7u) & ~7u;
+    if (b_arena_used + n > b_arena_cap) return 0;
+    UINT8 *p = b_arena + b_arena_used;
+
+    b_arena_used += n;
+    for (UINT32 i = 0; i < n; i++) p[i] = 0;
+    return p;
+}
+
+#include "brow_dom.c"
+#include "brow_css.c"
+#include "brow_js.c"
 
 typedef struct {
-    char text[BROW_COLS];
-    UINT8 len;
-    UINT8 style;                /* 0 normal, 1 h1, 2 h2, 3 h3, 4 muted */
-} BROW_LINE;
+    char ch[BROW_COLS];
+    UINT32 fg[BROW_COLS];
+    UINT32 bg[BROW_COLS];
+    UINT8 flags[BROW_COLS];      /* bit0 bold, bit1 italic, bit2 underline, bit3 bg */
+    UINT8 scale[BROW_COLS];
+    BNode *src[BROW_COLS];
+    UINT16 len;
+    UINT16 last_space;
+    UINT8 align;
+    UINT8 has_line_bg;
+    UINT32 line_bg;
+    UINT16 pre_px;
+    UINT16 lh;
+    UINT16 maxscale;
+    UINT16 pad_left;
+    UINT16 pad_right;
+    UINT32 w;
+} BR_LINE;
 
-static UINT8 *brow_html;        /* raw response body, kept for reflow */
-static UINT32 brow_html_len;
-static UINT32 brow_html_cap;
-static int brow_has_html;
-static BROW_LINE *brow_lines;
+typedef struct {
+    UINT8 align;
+    UINT8 has_bg;
+    UINT32 bg;
+    UINT32 pad_left, pad_right;
+    UINT8 pre;
+} BCTX;
+
+typedef struct {
+    BR_LINE *lines;
+    int n, cap;
+    UINT32 maxw;
+    UINT32 pending_margin;
+    int cur;
+    int pending_space;
+    UINT32 line_w;
+} LAY;
+
+static UINT8 *brow_html;
+static UINT32 brow_html_len, brow_html_cap;
+static UINT8 *brow_css_buf;
+static UINT8 *brow_js_buf;
+static BR_LINE *brow_lines;
 static int brow_nlines;
 static int brow_scroll;
 static int brow_inited;
+static int brow_has_html;
 static char brow_url[BROW_URL_MAX];
 static char brow_edit[BROW_URL_MAX];
 static int brow_edit_len;
@@ -34,37 +158,24 @@ static int brow_fresh = 1;
 static volatile int brow_repaint;
 static volatile int brow_go;
 static char brow_pending[BROW_URL_MAX];
+static BNode *brow_doc;
+static BNode *brow_focus_input;
+static UINT32 brow_page_bg;
+static char brow_msg_title[96], brow_msg_body[220];
+static LAY brow_lw;
+static int brow_ext_css_count, brow_ext_js_count;
 
-static UINT32 brow_scale(UINT8 style)
-{
-    if (style == 1) return 4;
-    if (style == 2) return 3;
-    return 2;
-}
+static void browser_navigate(const char *url);
+static void brow_rerender_dom(void);
+static int browser_max_scroll(void);
+static void layout_doc(void);
+static void browser_show_message(const char *title, const char *body);
 
-static UINT32 brow_lh(UINT8 style)
-{
-    return 7 * brow_scale(style) + (style == 0 ? 8 : 10);
-}
-
-static UINT32 brow_color(UINT8 style)
-{
-    switch (style) {
-    case 1: return fb_rgb(12, 44, 110);
-    case 2: return fb_rgb(18, 62, 130);
-    case 3: return fb_rgb(26, 84, 150);
-    case 4: return fb_rgb(90, 96, 112);
-    default: return fb_rgb(20, 24, 40);
-    }
-}
-
-/* browser window geometry comes from the window manager (own x/y/max) */
 static void browser_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
 {
     app_rect(APP_BROWSER, x, y, w, h);
 }
 
-/* content viewport inside browser window */
 static void browser_view(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
 {
     UINT32 bx, by, bw, bh;
@@ -76,429 +187,605 @@ static void browser_view(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
     *h = bh > 82 ? bh - 82 : 1;
 }
 
-static int brow_cols(UINT8 style)
-{
-    UINT32 vw, vh;
-    UINT32 x, y;
-    int cols;
+/* ---- styled text layout ---- */
 
-    browser_view(&x, &y, &vw, &vh);
-    cols = (int)((vw - 14) / (6 * brow_scale(style)));
-    if (cols < 4) cols = 4;
-    if (cols > BROW_COLS - 1) cols = BROW_COLS - 1;
-    return cols;
+static void lay_reset(LAY *lw, UINT32 maxw)
+{
+    lw->lines = brow_lines;
+    lw->n = 0;
+    lw->cap = BROW_MAX_LINES;
+    lw->maxw = maxw > 16 ? maxw : 16;
+    lw->pending_margin = 0;
+    lw->cur = -1;
+    lw->pending_space = 0;
+    lw->line_w = 0;
 }
 
-static void brow_add_line(const char *text, int len, UINT8 style)
+static UINT16 lay_line_height(UINT16 maxscale)
 {
-    int n;
-
-    if (!brow_lines || brow_nlines >= BROW_MAX_LINES) return;
-    while (len > 0 && (text[len - 1] == ' ' || text[len - 1] == '\t')) len--;
-    n = len;
-    if (n > BROW_COLS - 1) n = BROW_COLS - 1;
-    for (int i = 0; i < n; i++) brow_lines[brow_nlines].text[i] = text[i];
-    brow_lines[brow_nlines].text[n] = 0;
-    brow_lines[brow_nlines].len = (UINT8)n;
-    brow_lines[brow_nlines].style = style;
-    brow_nlines++;
+    if (!maxscale) maxscale = 2;
+    return (UINT16)(7 * maxscale + (maxscale >= 4 ? 10 : 8));
 }
 
-/* ---- text writer with word wrap + paragraph/list handling ---- */
-
-typedef struct {
-    char text[BROW_COLS];
-    int len;
-    UINT8 style;
-    int maxcols;
-    int last_space;
-    int pending_bullet;
-    int pending_space;
-} BROW_WRTR;
-
-static void bw_set_style(BROW_WRTR *w, UINT8 style)
+static void lay_recalc_line(BR_LINE *L)
 {
-    w->style = style;
-    w->maxcols = brow_cols(style);
-}
+    UINT32 w = 0;
+    UINT16 ms = 0, ls = 0xFFFF;
 
-static void bw_flush(BROW_WRTR *w)
-{
-    if (w->len > 0) {
-        brow_add_line(w->text, w->len, w->style);
-        w->len = 0;
-        w->last_space = -1;
+    for (int i = 0; i < L->len; i++) {
+        w += 6u * L->scale[i];
+        if (L->scale[i] > ms) ms = L->scale[i];
+        if (L->ch[i] == ' ') ls = (UINT16)i;
     }
-    w->pending_space = 0;
+    L->w = w;
+    L->maxscale = ms ? ms : 2;
+    L->lh = lay_line_height(L->maxscale);
+    L->last_space = ls;
 }
 
-static void bw_empty_line(void)
+static void lay_open_line(LAY *lw, BCTX *c, BStyle *st)
 {
-    if (brow_nlines > 0 && brow_lines[brow_nlines - 1].len != 0)
-        brow_add_line("", 0, 0);
+    if (lw->cur >= 0 && lw->cur < lw->n) return;
+    if (lw->n >= lw->cap) { lw->cur = lw->cap - 1; return; }
+    BR_LINE *L = &lw->lines[lw->n];
+
+    b_zero(L, sizeof *L);
+    L->pre_px = (UINT16)(lw->pending_margin > 300 ? 300 : lw->pending_margin);
+    lw->pending_margin = 0;
+    L->align = c->align;
+    L->has_line_bg = c->has_bg;
+    L->line_bg = c->bg;
+    L->pad_left = (UINT16)c->pad_left;
+    L->pad_right = (UINT16)c->pad_right;
+    L->maxscale = st ? st->scale : 2;
+    L->lh = lay_line_height(L->maxscale);
+    lw->cur = lw->n;
+    lw->line_w = 0;
+    lw->n++;
 }
 
-static void bw_para(BROW_WRTR *w)
+static void lay_flush(LAY *lw)
 {
-    bw_flush(w);
-    bw_empty_line();
+    if (lw->cur >= 0 && lw->cur < lw->n) lay_recalc_line(&lw->lines[lw->cur]);
+    lw->cur = -1;
+    lw->pending_space = 0;
+    lw->line_w = 0;
 }
 
-static void bw_wrap(BROW_WRTR *w)
+static void lay_raw_char(LAY *lw, BCTX *c, BStyle *st, BNode *src, char ch)
 {
-    if (w->last_space >= 0) {
-        int cut = w->last_space;                /* index of the space */
-        int tail = w->len - cut - 1;
-        char tmp[BROW_COLS];
+    lay_open_line(lw, c, st);
+    if (lw->cur < 0 || lw->cur >= lw->n) return;
+    BR_LINE *L = &lw->lines[lw->cur];
+    UINT32 cw = 6u * st->scale;
 
-        if (cut > w->len) cut = w->len;
-        if (tail < 0) tail = 0;
-        for (int i = 0; i < tail; i++) tmp[i] = w->text[cut + 1 + i];
-        brow_add_line(w->text, cut, w->style);
-        for (int i = 0; i < tail; i++) w->text[i] = tmp[i];
-        w->len = tail;
-        w->last_space = -1;
-    } else {
-        brow_add_line(w->text, w->len, w->style);
-        w->len = 0;
-        w->last_space = -1;
-    }
-}
+    if (L->len > 0 && lw->line_w + cw > lw->maxw) {
+        int cut = L->last_space != 0xFFFF ? L->last_space : -1;
 
-static void bw_char(BROW_WRTR *w, char c)
-{
-    if (w->pending_bullet) {
-        w->pending_bullet = 0;
-        if (w->len == 0) {
-            bw_char(w, '-');
-            bw_char(w, ' ');
+        if (cut > 0 && cut < L->len - 1) {
+            char tch[BROW_COLS];
+            UINT32 tfg[BROW_COLS], tbg[BROW_COLS];
+            UINT8 tfl[BROW_COLS], tsc[BROW_COLS];
+            BNode *tsrc[BROW_COLS];
+            int tail = 0;
+
+            for (int i = cut + 1; i < L->len; i++) {
+                tch[tail] = L->ch[i]; tfg[tail] = L->fg[i]; tbg[tail] = L->bg[i];
+                tfl[tail] = L->flags[i]; tsc[tail] = L->scale[i]; tsrc[tail] = L->src[i];
+                tail++;
+            }
+            L->len = (UINT16)cut;
+            lay_recalc_line(L);
+            lw->pending_margin = 0;
+            lw->cur = -1;
+            lay_open_line(lw, c, st);
+            if (lw->cur < 0) return;
+            L = &lw->lines[lw->cur];
+            L->pre_px = 0;
+            for (int i = 0; i < tail && i < BROW_COLS - 1; i++) {
+                L->ch[i] = tch[i]; L->fg[i] = tfg[i]; L->bg[i] = tbg[i];
+                L->flags[i] = tfl[i]; L->scale[i] = tsc[i]; L->src[i] = tsrc[i];
+            }
+            L->len = (UINT16)tail;
+            lay_recalc_line(L);
+            lw->line_w = L->w;
+        } else {
+            lay_flush(lw);
+            lw->pending_margin = 0;
+            lay_open_line(lw, c, st);
+            if (lw->cur < 0) return;
+            L = &lw->lines[lw->cur];
+            L->pre_px = 0;
         }
     }
-    if (w->pending_space) {
-        w->pending_space = 0;
-        if (w->len > 0 && w->text[w->len - 1] != ' ') {
-            if (w->len >= w->maxcols) bw_wrap(w);
-            if (w->len < BROW_COLS - 1) {
-                w->last_space = w->len;
-                w->text[w->len++] = ' ';
+    if (L->len >= BROW_COLS - 1) return;
+    int i = L->len;
+
+    L->ch[i] = ch;
+    L->fg[i] = st->has_color ? st->color : fb_rgb(20, 24, 40);
+    L->bg[i] = st->bg;
+    L->flags[i] = (UINT8)((st->bold ? 1 : 0) | (st->italic ? 2 : 0) | (st->underline ? 4 : 0) | (st->has_bg ? 8 : 0));
+    L->scale[i] = st->scale < 1 ? 1 : st->scale > 4 ? 4 : st->scale;
+    L->src[i] = src;
+    L->len++;
+    lw->line_w += 6u * L->scale[i];
+    if (ch == ' ') L->last_space = (UINT16)i;
+    if (L->scale[i] > L->maxscale) L->maxscale = L->scale[i];
+    L->lh = lay_line_height(L->maxscale);
+    L->w = lw->line_w;
+}
+
+static void lay_emit_char(LAY *lw, BCTX *c, BStyle *st, BNode *src, char ch)
+{
+    if (c->pre) {
+        if (ch == '\r') return;
+        if (ch == '\n') { lay_flush(lw); return; }
+        if (ch == '\t') {
+            for (int k = 0; k < 4; k++) lay_raw_char(lw, c, st, src, ' ');
+            return;
+        }
+        lay_raw_char(lw, c, st, src, ch);
+        return;
+    }
+    if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+        if (lw->cur >= 0 && lw->cur < lw->n && lw->lines[lw->cur].len > 0) lw->pending_space = 1;
+        return;
+    }
+    if (lw->pending_space && lw->cur >= 0 && lw->cur < lw->n && lw->lines[lw->cur].len > 0) {
+        lw->pending_space = 0;
+        lay_raw_char(lw, c, st, src, ' ');
+    } else lw->pending_space = 0;
+    lay_raw_char(lw, c, st, src, ch);
+}
+
+static void lay_emit_str(LAY *lw, BCTX *c, BStyle *st, BNode *src, const char *s)
+{
+    for (int i = 0; s && s[i]; i++) lay_emit_char(lw, c, st, src, s[i]);
+}
+
+static void lay_blank_line(LAY *lw, BCTX *c)
+{
+    lay_flush(lw);
+    BStyle st;
+
+    b_zero(&st, sizeof st);
+    st.scale = 2;
+    st.color = fb_rgb(20, 24, 40);
+    st.has_color = 1;
+    lay_open_line(lw, c, &st);
+    lw->pending_margin = 0;
+    lay_flush(lw);
+}
+
+static void layout_children(LAY *lw, BCTX *ctx, BNode *parent);
+
+static void layout_node(LAY *lw, BCTX *ctx, BNode *n)
+{
+    if (!n) return;
+    if (n->type == NODE_TEXT) {
+        BStyle *st = &n->st;
+        BNode *src = n->parent ? n->parent : 0;
+
+        if (!st->scale) { st->scale = 2; st->has_color = 1; st->color = fb_rgb(20, 24, 40); }
+        for (UINT32 i = 0; i < n->text_len; i++) lay_emit_char(lw, ctx, st, src, n->text[i]);
+        return;
+    }
+    if (n->type != NODE_ELEM) {
+        for (BNode *c = n->first; c; c = c->next) layout_node(lw, ctx, c);
+        return;
+    }
+    if (dom_is_skip_render(n)) return;
+    BStyle *st = &n->st;
+
+    if (!st->scale) { st->scale = 2; st->has_color = 1; st->color = fb_rgb(20, 24, 40); }
+    if (st->display == 2) return;
+
+    const char *t = n->tag;
+
+    if (b_streq(t, "br")) { lay_flush(lw); return; }
+
+    if (st->display == 1) {
+        lay_flush(lw);
+        if (st->margin_top > lw->pending_margin) lw->pending_margin = st->margin_top;
+        BCTX cc = *ctx;
+
+        cc.align = st->align;
+        cc.pad_left = ctx->pad_left + st->pad_left;
+        cc.pad_right = ctx->pad_right + st->pad_right;
+        cc.pre = (UINT8)(st->pre || ctx->pre);
+        if (st->has_bg) { cc.has_bg = 1; cc.bg = st->bg; }
+
+        if (b_streq(t, "hr")) {
+            BStyle hs = *st;
+
+            hs.color = fb_rgb(90, 96, 112);
+            hs.has_color = 1;
+            hs.scale = 1;
+            lay_open_line(lw, &cc, &hs);
+            if (lw->cur >= 0) {
+                UINT32 nchars = lw->maxw / (6u * hs.scale);
+
+                if (nchars > 200) nchars = 200;
+                for (UINT32 k = 0; k < nchars; k++) lay_raw_char(lw, &cc, &hs, n, '-');
+            }
+            lay_flush(lw);
+        } else if (b_streq(t, "img")) {
+            const char *alt = dom_attr_val(n, "alt");
+
+            lay_emit_str(lw, &cc, st, n, "[img");
+            if (alt && *alt) { lay_emit_str(lw, &cc, st, n, ": "); lay_emit_str(lw, &cc, st, n, alt); }
+            lay_emit_str(lw, &cc, st, n, "]");
+            lay_flush(lw);
+        } else if (b_streq(t, "li")) {
+            int idx = 1;
+
+            for (BNode *sib = n->parent ? n->parent->first : 0; sib && sib != n; sib = sib->next) {
+                if (dom_is_tag(sib, "li")) idx++;
+            }
+            lay_open_line(lw, &cc, st);
+            char num[16];
+
+            if (n->parent && dom_is_tag(n->parent, "ol")) {
+                js_num_str(idx, num);
+                lay_emit_str(lw, &cc, st, n, num);
+                lay_emit_str(lw, &cc, st, n, ". ");
+            } else {
+                lay_emit_str(lw, &cc, st, n, "- ");
+            }
+            layout_children(lw, &cc, n);
+            lay_flush(lw);
+        } else {
+            layout_children(lw, &cc, n);
+            lay_flush(lw);
+        }
+        if (st->margin_bottom > lw->pending_margin) lw->pending_margin = st->margin_bottom;
+        return;
+    }
+
+    /* inline elements */
+    if (b_streq(t, "img")) {
+        const char *alt = dom_attr_val(n, "alt");
+
+        lay_emit_str(lw, ctx, st, n, "[img");
+        if (alt && *alt) { lay_emit_str(lw, ctx, st, n, ": "); lay_emit_str(lw, ctx, st, n, alt); }
+        lay_emit_str(lw, ctx, st, n, "]");
+        return;
+    }
+    if (b_streq(t, "input")) {
+        const char *ty = dom_attr_val(n, "type");
+
+        if (ty && b_strieq_n(ty, "hidden", 6)) return;
+        if (ty && b_strieq_n(ty, "checkbox", 8)) {
+            lay_emit_str(lw, ctx, st, n, (n->checked || dom_attr(n, "checked")) ? "[x]" : "[ ]");
+            return;
+        }
+        const char *val = n->has_input_val ? n->input_val : dom_attr_val(n, "value");
+        const char *ph = dom_attr_val(n, "placeholder");
+
+        lay_emit_str(lw, ctx, st, n, "[");
+        if (val && *val) lay_emit_str(lw, ctx, st, n, val);
+        else if (ph && *ph) lay_emit_str(lw, ctx, st, n, ph);
+        else if (ty && (b_strieq_n(ty, "submit", 6) || b_strieq_n(ty, "button", 6))) lay_emit_str(lw, ctx, st, n, "Submit");
+        lay_emit_str(lw, ctx, st, n, "]");
+        return;
+    }
+    if (b_streq(t, "textarea")) {
+        const char *val = n->has_input_val ? n->input_val : dom_text_content(n);
+
+        lay_emit_str(lw, ctx, st, n, "[");
+        if (val) lay_emit_str(lw, ctx, st, n, val);
+        lay_emit_str(lw, ctx, st, n, "]");
+        return;
+    }
+    if (b_streq(t, "select")) {
+        BNode *pick = 0;
+
+        for (BNode *c = n->first; c; c = c->next) {
+            if (dom_is_tag(c, "option")) {
+                if (dom_attr(c, "selected")) { pick = c; break; }
+                if (!pick) pick = c;
             }
         }
+        lay_emit_str(lw, ctx, st, n, "[");
+        if (pick) { char *txt = dom_text_content(pick); if (txt) lay_emit_str(lw, ctx, st, n, txt); }
+        lay_emit_str(lw, ctx, st, n, "]");
+        return;
     }
-    if (w->len >= w->maxcols) bw_wrap(w);
-    if (w->len < BROW_COLS - 1) {
-        if (c == ' ') w->last_space = w->len;
-        w->text[w->len++] = c;
+    if (b_streq(t, "button")) {
+        lay_emit_str(lw, ctx, st, n, "[");
+        layout_children(lw, ctx, n);
+        lay_emit_str(lw, ctx, st, n, "]");
+        return;
     }
-}
+    if (b_streq(t, "td") || b_streq(t, "th")) {
+        if (n->parent && n->parent->first != n) {
+            BStyle sep = *st;
 
-static void bw_text(BROW_WRTR *w, const char *s)
-{
-    for (int i = 0; s[i]; i++) {
-        char c = s[i];
-
-        if (c == '\r') continue;
-        if (c == '\n' || c == '\t' || c == ' ') { w->pending_space = 1; continue; }
-        if (c < 32) continue;
-        bw_char(w, c);
-    }
-}
-
-static int brow_tag_is(const char *tag, const char *name)
-{
-    int i = 0;
-
-    while (tag[i] && name[i]) {
-        char a = tag[i], b = name[i];
-
-        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
-        if (a != b) return 0;
-        i++;
-    }
-    return tag[i] == 0 && name[i] == 0;
-}
-
-static int brow_find_ci(const char *hay, UINT32 len, UINT32 from, const char *needle)
-{
-    int nl = 0;
-
-    while (needle[nl]) nl++;
-    for (UINT32 i = from; i + (UINT32)nl <= len; i++) {
-        int ok = 1;
-
-        for (int j = 0; j < nl; j++) {
-            char a = hay[i + (UINT32)j], b = needle[j];
-
-            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
-            if (a != b) { ok = 0; break; }
+            sep.color = fb_rgb(140, 148, 168);
+            sep.has_color = 1; sep.bold = 0; sep.underline = 0;
+            sep.scale = st->scale > 1 ? (UINT8)(st->scale - 1) : 1;
+            lay_emit_str(lw, ctx, &sep, n, " | ");
         }
-        if (ok) return (int)i;
+        layout_children(lw, ctx, n);
+        return;
     }
-    return -1;
+    layout_children(lw, ctx, n);
 }
 
-/* decode &entity; at s[0]=='&' ; returns chars written to out, advances *used */
-static int brow_entity(const char *s, UINT32 len, UINT32 off, char *out, UINT32 *used)
+static void layout_children(LAY *lw, BCTX *ctx, BNode *parent)
 {
-    char name[12];
-    int n = 0;
-    UINT32 i = off + 1;
-
-    while (i < len && n < 10 && s[i] != ';' && s[i] != '&' && s[i] != '<' && s[i] != ' ')
-        name[n++] = s[i++];
-    if (i < len && s[i] == ';') {
-        name[n] = 0;
-        if (brow_tag_is(name, "amp")) { out[(*used)++] = '&'; return (int)(i + 1 - off); }
-        if (brow_tag_is(name, "lt")) { out[(*used)++] = '<'; return (int)(i + 1 - off); }
-        if (brow_tag_is(name, "gt")) { out[(*used)++] = '>'; return (int)(i + 1 - off); }
-        if (brow_tag_is(name, "quot")) { out[(*used)++] = '"'; return (int)(i + 1 - off); }
-        if (brow_tag_is(name, "apos") || brow_tag_is(name, "nbsp")) {
-            out[(*used)++] = ' ';
-            return (int)(i + 1 - off);
-        }
-        if (name[0] == '#') {
-            int v = 0, j = 1, base = 10;
-
-            if (name[1] == 'x' || name[1] == 'X') { base = 16; j = 2; }
-            for (; name[j]; j++) {
-                char c = name[j];
-
-                if (base == 16 && c >= 'a' && c <= 'f') c = (char)(c - 32);
-                if (c >= '0' && c <= '9') v = v * base + (c - '0');
-                else if (base == 16 && c >= 'A' && c <= 'F') v = v * base + (c - 'A' + 10);
-                else { v = 0; break; }
-                if (v > 126) { v = 0; break; }
-            }
-            if (v >= 32 && v < 127) out[(*used)++] = (char)v;
-            return (int)(i + 1 - off);
-        }
+    for (BNode *c = parent ? parent->first : 0; c; c = c->next) {
+        if (lw->n >= lw->cap) break;
+        layout_node(lw, ctx, c);
     }
-    out[(*used)++] = '&';
-    return 1;
 }
 
-static void browser_parse_html(const char *s, UINT32 len)
+static void layout_doc(void)
 {
-    BROW_WRTR w;
-    UINT32 i = 0;
-    int skip_depth = 0;
+    UINT32 vw, vh, vx, vy;
 
     if (!brow_lines) return;
-    brow_nlines = 0;
-    brow_scroll = 0;
-    for (int k = 0; k < (int)sizeof w; k++) ((char *)&w)[k] = 0;
-    w.style = 0;
-    w.maxcols = brow_cols(0);
-    w.last_space = -1;
+    browser_view(&vx, &vy, &vw, &vh);
+    lay_reset(&brow_lw, vw > 32 ? vw - 28 : 32);
+    brow_page_bg = fb_rgb(240, 242, 248);
 
-    while (i < len && brow_nlines < BROW_MAX_LINES - 4) {
-        char c = s[i];
+    if (!brow_doc) { brow_nlines = 0; return; }
+    BNode *html = 0, *body = 0;
 
-        if (c == '<') {
-            /* comment */
-            if (i + 3 < len && s[i + 1] == '!' && s[i + 2] == '-' && s[i + 3] == '-') {
-                int e = brow_find_ci(s, len, i + 4, "-->");
-
-                i = e < 0 ? len : (UINT32)e + 3;
-                continue;
-            }
-            if (i + 1 < len && (s[i + 1] == '!' || s[i + 1] == '?')) {
-                while (i < len && s[i] != '>') i++;
-                if (i < len) i++;
-                continue;
-            }
-            {
-                int closing = (i + 1 < len && s[i + 1] == '/') ? 1 : 0;
-                UINT32 t = i + (UINT32)(closing ? 2 : 1);
-                char tag[16];
-                int tn = 0;
-                UINT32 j = t;
-
-                while (j < len && tn < 15 &&
-                       ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') ||
-                        (s[j] >= '0' && s[j] <= '9'))) {
-                    char ch = s[j];
-
-                    if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
-                    tag[tn++] = ch;
-                    j++;
-                }
-                tag[tn] = 0;
-                /* skip to the closing '>' honouring quotes */
-                {
-                    int quote = 0;
-
-                    while (j < len) {
-                        if (quote) {
-                            if (s[j] == quote) quote = 0;
-                        } else if (s[j] == '"' || s[j] == '\'') {
-                            quote = s[j];
-                        } else if (s[j] == '>') {
-                            j++;
-                            break;
-                        }
-                        j++;
-                    }
-                }
-
-                if (brow_tag_is(tag, "head")) {
-                    if (!closing) {
-                        int e = brow_find_ci(s, len, j, "</head>");
-
-                        j = e < 0 ? len : (UINT32)e + 7;
-                    }
-                    i = j;
-                    continue;
-                }
-                if (brow_tag_is(tag, "script") || brow_tag_is(tag, "style")) {
-                    if (!closing) {
-                        char close_tag[12];
-                        int cn = 0, e;
-
-                        close_tag[cn++] = '<';
-                        close_tag[cn++] = '/';
-                        for (int k = 0; tag[k] && cn < 10; k++) close_tag[cn++] = tag[k];
-                        close_tag[cn++] = '>';
-                        close_tag[cn] = 0;
-                        e = brow_find_ci(s, len, j, close_tag);
-                        j = e < 0 ? len : (UINT32)e + (UINT32)cn;
-                    }
-                    i = j;
-                    continue;
-                }
-                (void)skip_depth;
-
-                if (!closing) {
-                    if (brow_tag_is(tag, "br")) {
-                        bw_flush(&w);
-                    } else if (brow_tag_is(tag, "p") || brow_tag_is(tag, "div") ||
-                               brow_tag_is(tag, "section") || brow_tag_is(tag, "article") ||
-                               brow_tag_is(tag, "header") || brow_tag_is(tag, "footer") ||
-                               brow_tag_is(tag, "ul") || brow_tag_is(tag, "ol") ||
-                               brow_tag_is(tag, "table") || brow_tag_is(tag, "blockquote")) {
-                        bw_para(&w);
-                    } else if (brow_tag_is(tag, "li")) {
-                        bw_flush(&w);
-                        w.pending_bullet = 1;
-                        bw_set_style(&w, 0);
-                    } else if (brow_tag_is(tag, "hr")) {
-                        bw_para(&w);
-                        {
-                            char dash[BROW_COLS];
-                            int dn = brow_cols(0) / 2;
-
-                            if (dn > BROW_COLS - 1) dn = BROW_COLS - 1;
-                            for (int k = 0; k < dn; k++) dash[k] = '-';
-                            brow_add_line(dash, dn, 4);
-                        }
-                        bw_empty_line();
-                    } else if (brow_tag_is(tag, "h1")) {
-                        bw_para(&w); bw_set_style(&w, 1);
-                    } else if (brow_tag_is(tag, "h2")) {
-                        bw_para(&w); bw_set_style(&w, 2);
-                    } else if (brow_tag_is(tag, "h3") || brow_tag_is(tag, "h4") ||
-                               brow_tag_is(tag, "h5") || brow_tag_is(tag, "h6")) {
-                        bw_para(&w); bw_set_style(&w, 3);
-                    } else if (brow_tag_is(tag, "tr")) {
-                        bw_flush(&w);
-                    } else if (brow_tag_is(tag, "td") || brow_tag_is(tag, "th")) {
-                        if (w.len > 0) bw_char(&w, ' ');
-                    }
-                } else {
-                    if (brow_tag_is(tag, "p") || brow_tag_is(tag, "div") ||
-                        brow_tag_is(tag, "section") || brow_tag_is(tag, "article") ||
-                        brow_tag_is(tag, "header") || brow_tag_is(tag, "footer") ||
-                        brow_tag_is(tag, "ul") || brow_tag_is(tag, "ol") ||
-                        brow_tag_is(tag, "table") || brow_tag_is(tag, "blockquote")) {
-                        bw_para(&w);
-                    } else if (brow_tag_is(tag, "li")) {
-                        bw_flush(&w);
-                    } else if (brow_tag_is(tag, "tr")) {
-                        bw_flush(&w);
-                    } else if (brow_tag_is(tag, "h1") || brow_tag_is(tag, "h2") ||
-                               brow_tag_is(tag, "h3") || brow_tag_is(tag, "h4") ||
-                               brow_tag_is(tag, "h5") || brow_tag_is(tag, "h6")) {
-                        bw_flush(&w);
-                        bw_set_style(&w, 0);
-                        bw_empty_line();
-                    }
-                }
-                i = j;
-                continue;
-            }
-        }
-        if (c == '&') {
-            char ent[2];
-            UINT32 used = 0;
-            int adv = brow_entity(s, len, i, ent, &used);
-
-            if (adv < 1) adv = 1;
-            for (UINT32 k = 0; k < used; k++) {
-                if (ent[k] == ' ') w.pending_space = 1;
-                else bw_char(&w, ent[k]);
-            }
-            i += (UINT32)adv;
-            continue;
-        }
-        {
-            /* plain text run up to next tag/entity */
-            UINT32 j = i;
-
-            while (j < len && s[j] != '<' && s[j] != '&') j++;
-            {
-                char run[BROW_COLS];
-                int rn = 0;
-
-                for (UINT32 k = i; k < j; k++) {
-                    char ch = s[k];
-
-                    if (ch == '\r') continue;
-                    if (ch == '\n' || ch == '\t' || ch == ' ') {
-                        if (rn > 0 && run[rn - 1] != ' ') run[rn++] = ' ';
-                    } else if (ch >= 32 && rn < (int)sizeof run - 1) {
-                        run[rn++] = ch;
-                    }
-                    if (rn >= (int)sizeof run - 1) {
-                        run[rn] = 0;
-                        bw_text(&w, run);
-                        rn = 0;
-                    }
-                }
-                run[rn] = 0;
-                bw_text(&w, run);
-            }
-            i = j;
-        }
+    for (BNode *c = brow_doc->first; c; c = c->next) {
+        if (dom_is_tag(c, "html")) { html = c; break; }
     }
-    bw_flush(&w);
-    while (brow_nlines > 0 && brow_lines[brow_nlines - 1].len == 0) brow_nlines--;
-    if (brow_nlines == 0) brow_add_line("(EMPTY PAGE)", 12, 4);
+    if (html) {
+        for (BNode *c = html->first; c; c = c->next) if (dom_is_tag(c, "body")) { body = c; break; }
+    }
+    if (html && html->st.has_bg) brow_page_bg = html->st.bg;
+    if (body && body->st.has_bg) brow_page_bg = body->st.bg;
+
+    BCTX ctx;
+
+    b_zero(&ctx, sizeof ctx);
+    BNode *root = body ? body : (html ? html : brow_doc);
+
+    if (root->st.has_bg) { ctx.has_bg = 1; ctx.bg = root->st.bg; }
+    ctx.align = root->st.align;
+    ctx.pad_left = root->st.pad_left;
+    ctx.pad_right = root->st.pad_right;
+    ctx.pre = root->st.pre;
+    if (root->st.display == 1 && root->st.margin_top > brow_lw.pending_margin)
+        brow_lw.pending_margin = root->st.margin_top;
+    layout_children(&brow_lw, &ctx, root);
+    lay_flush(&brow_lw);
+    brow_nlines = brow_lw.n;
+    if (brow_nlines == 0) {
+        BStyle st;
+
+        b_zero(&st, sizeof st);
+        st.scale = 2; st.has_color = 1; st.color = fb_rgb(90, 96, 112);
+        lay_open_line(&brow_lw, &ctx, &st);
+        lay_emit_str(&brow_lw, &ctx, &st, 0, "(EMPTY PAGE)");
+        lay_flush(&brow_lw);
+        brow_nlines = brow_lw.n;
+    }
+    if (brow_nlines > BROW_MAX_LINES) brow_nlines = BROW_MAX_LINES;
 }
 
-/* replace the page with a few status lines, wrapping as needed */
+/* ---- message pages (loading / errors) ---- */
+
+static void msg_layout(void)
+{
+    UINT32 vx, vy, vw, vh;
+
+    browser_view(&vx, &vy, &vw, &vh);
+    lay_reset(&brow_lw, vw > 32 ? vw - 28 : 32);
+    brow_page_bg = fb_rgb(240, 242, 248);
+    BCTX ctx;
+
+    b_zero(&ctx, sizeof ctx);
+    BStyle t, b, h;
+
+    b_zero(&t, sizeof t);
+    t.scale = 4; t.bold = 1; t.has_color = 1; t.color = fb_rgb(12, 44, 110);
+    lay_emit_str(&brow_lw, &ctx, &t, 0, brow_msg_title);
+    lay_flush(&brow_lw);
+    lay_blank_line(&brow_lw, &ctx);
+    b_zero(&b, sizeof b);
+    b.scale = 2; b.has_color = 1; b.color = fb_rgb(20, 24, 40);
+    if (brow_msg_body[0]) {
+        lay_emit_str(&brow_lw, &ctx, &b, 0, brow_msg_body);
+        lay_flush(&brow_lw);
+    }
+    lay_blank_line(&brow_lw, &ctx);
+    b_zero(&h, sizeof h);
+    h.scale = 2; h.has_color = 1; h.color = fb_rgb(90, 96, 112);
+    lay_emit_str(&brow_lw, &ctx, &h, 0, "HTML + CSS + JS SUPPORTED - HTTP:// ONLY (NO HTTPS). TRY HTTP://INFO.CERN.CH/ OR HTTP://10.0.2.2:8000/");
+    lay_flush(&brow_lw);
+    brow_nlines = brow_lw.n;
+    if (brow_nlines > BROW_MAX_LINES) brow_nlines = BROW_MAX_LINES;
+}
+
 static void browser_show_message(const char *title, const char *body)
 {
-    BROW_WRTR w;
-
     if (!brow_lines) return;
-    brow_nlines = 0;
-    brow_scroll = 0;
-    for (int k = 0; k < (int)sizeof w; k++) ((char *)&w)[k] = 0;
-    w.last_space = -1;
-    w.style = 0;
-    w.maxcols = brow_cols(0);
+    int i = 0;
 
-    bw_set_style(&w, 1);
-    bw_text(&w, title);
-    bw_flush(&w);
-    bw_empty_line();
-    bw_set_style(&w, 0);
-    if (body) bw_text(&w, body);
-    bw_flush(&w);
-    bw_set_style(&w, 4);
-    bw_text(&w, "TYPE A URL IN THE BAR AND PRESS ENTER - HTTP:// ONLY (NO HTTPS)");
-    bw_flush(&w);
+    for (; title && title[i] && i < (int)sizeof brow_msg_title - 1; i++) brow_msg_title[i] = title[i];
+    brow_msg_title[i] = 0;
+    i = 0;
+    for (; body && body[i] && i < (int)sizeof brow_msg_body - 1; i++) brow_msg_body[i] = body[i];
+    brow_msg_body[i] = 0;
+    brow_scroll = 0;
     brow_has_html = 0;
+    brow_doc = 0;
+    msg_layout();
 }
+
+/* ---- stylesheets and scripts from the DOM ---- */
+
+static void url_resolve(const char *base, const char *href, char *out, UINT32 cap)
+{
+    if (!href || !*href) { out[0] = 0; return; }
+    while (*href == ' ' || *href == '\t') href++;
+    if (b_strieq_n(href, "http://", 7) || b_strieq_n(href, "https://", 8)) {
+        int n = 0;
+
+        while (href[n] && n < (int)cap - 1) { out[n] = href[n]; n++; }
+        out[n] = 0;
+        return;
+    }
+    if (href[0] == '/' && href[1] == '/') {
+        int n = 0;
+        const char *pre = "http:";
+
+        while (*pre && n < (int)cap - 1) out[n++] = *pre++;
+        for (int i = 0; href[i] && n < (int)cap - 1; i++) out[n++] = href[i];
+        out[n] = 0;
+        return;
+    }
+    const char *p = base;
+    const char *auth_end = 0;
+
+    if (p && b_strieq_n(p, "http://", 7)) {
+        p += 7;
+        auth_end = p;
+        while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') auth_end++;
+    }
+    if (href[0] == '/' && href[1] != '/') {
+        int n = 0;
+        const char *pre = "http://";
+
+        while (*pre && n < (int)cap - 1) out[n++] = *pre++;
+        if (auth_end) {
+            for (const char *q = p; q < auth_end && n < (int)cap - 1; q++) out[n++] = *q;
+        }
+        for (int i = 0; href[i] && n < (int)cap - 1; i++) out[n++] = href[i];
+        out[n] = 0;
+        return;
+    }
+    int cut = 0;
+    const char *last_slash = 0;
+
+    for (const char *q = base; q && *q && *q != '?' && *q != '#'; q++) {
+        if (*q == '/') last_slash = q;
+    }
+    if (last_slash) cut = (int)(last_slash - base) + 1;
+    int n = 0;
+
+    while (n < cut && base[n] && n < (int)cap - 1) { out[n] = base[n]; n++; }
+    if (href[0] == '.' && href[1] == '/') href += 2;
+    for (int i = 0; href[i] && n < (int)cap - 1; i++) out[n++] = href[i];
+    out[n] = 0;
+}
+
+static void brow_parse_css_tree(BNode *n)
+{
+    for (BNode *c = n ? n->first : 0; c; c = c->next) {
+        if (c->type != NODE_ELEM) continue;
+        if (dom_is_tag(c, "style")) {
+            char *css = dom_text_content(c);
+
+            if (css && *css) css_parse_sheet(css, b_strlen(css));
+        } else if (dom_is_tag(c, "link")) {
+            const char *rel = dom_attr_val(c, "rel");
+            const char *href = dom_attr_val(c, "href");
+
+            if (href && css_has_word(rel, "stylesheet") && brow_ext_css_count < 6) {
+                char rurl[BROW_URL_MAX + 64];
+
+                url_resolve(brow_url, href, rurl, sizeof rurl);
+                if (b_strieq_n(rurl, "http://", 7) && brow_css_buf) {
+                    UINT32 got = 0;
+                    int status = 0;
+                    char final[BROW_URL_MAX];
+
+                    brow_ext_css_count++;
+                    int rc = net_http_fetch(rurl, brow_css_buf, BROW_HTML_CAP, &got, &status, final, (int)sizeof final);
+
+                    slog("[browser] css ");
+                    slog(rurl);
+                    slog(" -> ");
+                    slog_dec(rc < 0 ? 0 : (UINT64)status);
+                    slog(", ");
+                    slog_dec(got);
+                    slog(" bytes\n");
+                    if (rc == 0 && got) css_parse_sheet((const char *)brow_css_buf, got);
+                }
+            }
+        }
+        brow_parse_css_tree(c);
+    }
+}
+
+static int script_should_run(BNode *s)
+{
+    const char *ty = dom_attr_val(s, "type");
+
+    if (!ty || !*ty) return 1;
+    if (css_has_word(ty, "javascript") || css_has_word(ty, "ecmascript")) return 1;
+    if (b_strieq_n(ty, "module", 6)) return 1;
+    return 0;
+}
+
+static void brow_run_scripts_tree(BNode *n)
+{
+    for (BNode *c = n ? n->first : 0; c; c = c->next) {
+        if (c->type != NODE_ELEM) continue;
+        if (dom_is_tag(c, "script")) {
+            if (!script_should_run(c)) continue;
+            const char *src = dom_attr_val(c, "src");
+
+            if (src && *src && brow_ext_js_count < 6) {
+                char rurl[BROW_URL_MAX + 64];
+
+                url_resolve(brow_url, src, rurl, sizeof rurl);
+                if (b_strieq_n(rurl, "http://", 7) && brow_js_buf) {
+                    UINT32 got = 0;
+                    int status = 0;
+                    char final[BROW_URL_MAX];
+
+                    brow_ext_js_count++;
+                    int rc = net_http_fetch(rurl, brow_js_buf, BROW_HTML_CAP, &got, &status, final, (int)sizeof final);
+
+                    slog("[browser] script ");
+                    slog(rurl);
+                    slog(" -> ");
+                    slog_dec(rc < 0 ? 0 : (UINT64)status);
+                    slog(", ");
+                    slog_dec(got);
+                    slog(" bytes\n");
+                    if (rc == 0 && got) js_run_script((const char *)brow_js_buf, got);
+                }
+            } else {
+                char *code = dom_text_content(c);
+
+                if (code && *code) {
+                    slog("[browser] script inline ");
+                    slog_dec(b_strlen(code));
+                    slog(" bytes\n");
+                    js_run_script(code, b_strlen(code));
+                }
+            }
+        } else {
+            brow_run_scripts_tree(c);
+        }
+    }
+}
+
+static void brow_rerender_dom(void)
+{
+    if (!brow_has_html || !brow_doc) return;
+    css_compute_all(brow_doc);
+    int keep = brow_scroll;
+
+    layout_doc();
+    brow_scroll = keep;
+    int maxs = browser_max_scroll();
+
+    if (brow_scroll > maxs) brow_scroll = maxs;
+    if (brow_scroll < 0) brow_scroll = 0;
+    brow_repaint = 1;
+}
+
+/* ---- scrolling / drawing ---- */
 
 static int browser_max_scroll(void)
 {
@@ -507,7 +794,7 @@ static int browser_max_scroll(void)
 
     browser_view(&x, &y, &vw, &vh);
     for (i = brow_nlines - 1; i >= 0; i--) {
-        UINT32 lh = brow_lh(brow_lines[i].style);
+        UINT32 lh = (UINT32)brow_lines[i].pre_px + brow_lines[i].lh;
 
         if (acc + lh > vh) break;
         acc += lh;
@@ -521,7 +808,7 @@ static void browser_scroll(int delta)
 
     if (!brow_lines) return;
     maxs = browser_max_scroll();
-    v = brow_scroll - delta * 3;                 /* wheel up = older/up */
+    v = brow_scroll - delta * 3;
     if (v < 0) v = 0;
     if (v > maxs) v = maxs;
     if (v != brow_scroll) {
@@ -535,6 +822,46 @@ static void browser_scroll(int delta)
     }
 }
 
+static void bdraw_glyph(char c, UINT32 x, UINT32 y, UINT32 scale, UINT32 color, UINT32 flags)
+{
+    int gi = glyph_index(c);
+    UINT32 *base = (UINT32 *)(UINTN)bi->fb_base;
+    UINT32 stride = bi->fb_stride;
+
+    if (gi < 0 || gi >= GLYPH_COUNT) gi = 36;
+    int bold = (flags & 1) != 0;
+    int italic = (flags & 2) != 0;
+
+    for (int col = 0; col < 5; col++) {
+        UINT8 bits = FONT[gi][col];
+
+        for (int row = 0; row < 7; row++) {
+            if (!(bits & (1u << row))) continue;
+            UINT32 dx = italic ? (UINT32)(((7 - row) * scale) / 4) : 0;
+
+            for (UINT32 sy = 0; sy < scale; sy++) {
+                UINT32 py = y + (UINT32)row * scale + sy;
+
+                if (py >= bi->fb_height) continue;
+                for (UINT32 sx = 0; sx < scale + (bold ? 1u : 0u); sx++) {
+                    UINT32 px = x + (UINT32)col * scale + sx + dx;
+
+                    if (px < bi->fb_width) base[(UINT64)py * stride + px] = color;
+                }
+            }
+        }
+    }
+    if (flags & 4) {
+        UINT32 py = y + 7 * scale + 1;
+
+        if (py < bi->fb_height) {
+            for (UINT32 px = x; px < x + 5 * scale && px < bi->fb_width; px++)
+                base[(UINT64)py * stride + px] = color;
+        }
+    }
+    fb_dirty = 1;
+}
+
 static void browser_draw_window(void)
 {
     UINT32 bx, by, bw, bh, vx, vy, vw, vh;
@@ -542,7 +869,6 @@ static void browser_draw_window(void)
 
     browser_rect(&bx, &by, &bw, &bh);
     browser_view(&vx, &vy, &vw, &vh);
-
     wm_draw_frame(APP_BROWSER, "BROWSER", fb_rgb(0, 190, 255));
 
     /* address bar */
@@ -555,9 +881,6 @@ static void browser_draw_window(void)
         int n = brow_edit_len;
 
         if ((UINT32)n > maxc) n = (int)maxc;
-        if (n == 0 && !brow_fresh) {
-            /* nothing typed yet */
-        }
         if (brow_edit[0] == 0) {
             const char *hint = "TYPE URL AND PRESS ENTER";
             UINT32 sc2 = text_color;
@@ -572,38 +895,45 @@ static void browser_draw_window(void)
             for (int i = 0; i < n; i++) {
                 draw_glyph(brow_edit[i], ax + (UINT32)i * 12, ay, 2, fb_rgb(230, 236, 255));
             }
-            if (n < (int)maxc && ((ticks / 50) & 1))
+            if (n < (int)maxc && ((ticks / 50) & 1) && brow_focus_input == 0)
                 fb_rect(ax + (UINT32)n * 12, ay, 8, 14, fb_rgb(0, 190, 255));
         }
     }
 
     /* page viewport */
-    fb_rect(vx, vy, vw, vh, fb_rgb(240, 242, 248));
+    fb_rect(vx, vy, vw, vh, brow_page_bg);
     {
         UINT32 y = vy + 4;
-        UINT32 left = vx + 6;
 
         for (int i = brow_scroll; i < brow_nlines; i++) {
-            UINT8 style = brow_lines[i].style;
-            UINT32 scale = brow_scale(style);
-            UINT32 lh = brow_lh(style);
-            UINT32 color = brow_color(style);
+            BR_LINE *L = &brow_lines[i];
+            UINT32 ty;
 
-            if (y + 7 * scale > vy + vh) break;
-            if (y >= vy) {
-                int n = brow_lines[i].len;
-
-                for (int k = 0; k < n; k++) {
-                    UINT32 gx = left + (UINT32)k * 6 * scale;
-
-                    if (gx + 5 * scale > vx + vw - 10) break;
-                    draw_glyph(brow_lines[i].text[k], gx, y, scale, color);
-                }
+            y += L->pre_px;
+            ty = y;
+            if (y + L->lh > vy + vh) break;
+            if (L->has_line_bg) {
+                fb_rect(vx + 4, ty, vw > 20 ? vw - 18 : 1, L->lh, L->line_bg);
             }
-            y += lh;
+            UINT32 avail = (vw > (UINT32)(16 + L->pad_left + L->pad_right + 10))
+                           ? vw - 16 - L->pad_left - L->pad_right - 10 : 16;
+            UINT32 x = vx + 6 + L->pad_left;
+
+            if (L->align == 1 && L->w < avail) x += (avail - L->w) / 2;
+            else if (L->align == 2 && L->w < avail) x += avail - L->w;
+            for (int k = 0; k < (int)L->len; k++) {
+                UINT32 scale = L->scale[k];
+                UINT32 cw = 6 * scale;
+                UINT32 fl = L->flags[k];
+
+                if (x + cw > vx + vw - 12) break;
+                if (fl & 8) fb_rect(x, ty, cw, 7 * scale + 2, L->bg[k]);
+                bdraw_glyph(L->ch[k], x, ty, scale, L->fg[k], fl);
+                x += cw;
+            }
+            y = ty + L->lh;
         }
     }
-
     /* scrollbar */
     {
         int maxs = browser_max_scroll();
@@ -620,20 +950,24 @@ static void browser_draw_window(void)
             fb_rect(track_x, thumb_y, 6, thumb_h, fb_rgb(110, 130, 170));
         }
     }
-
     cur_x = sx; cur_y = sy; text_color = sc; text_scale = ss;
 }
+
+/* ---- window open, navigation, input ---- */
 
 static void browser_open(void)
 {
     if (brow_inited) return;
     brow_inited = 1;
-    brow_html_cap = 256 * 1024 - 2;
+    brow_html_cap = BROW_HTML_CAP;
+    b_arena_cap = BROW_ARENA_SIZE;
+    b_arena = (UINT8 *)kmalloc_pages((BROW_ARENA_SIZE + 4095) / 4096);
     brow_html = (UINT8 *)kmalloc_pages((brow_html_cap + 2 + 4095) / 4096);
-    brow_lines = (BROW_LINE *)kmalloc_pages((sizeof(BROW_LINE) * BROW_MAX_LINES + 4095) / 4096);
-    if (!brow_html || !brow_lines) {
-        brow_html = 0;
-        brow_lines = 0;
+    brow_css_buf = (UINT8 *)kmalloc_pages((brow_html_cap + 2 + 4095) / 4096);
+    brow_js_buf = (UINT8 *)kmalloc_pages((brow_html_cap + 2 + 4095) / 4096);
+    brow_lines = (BR_LINE *)kmalloc_pages((sizeof(BR_LINE) * BROW_MAX_LINES + 4095) / 4096);
+    if (!b_arena || !brow_html || !brow_css_buf || !brow_js_buf || !brow_lines) {
+        b_arena = 0; brow_html = 0; brow_lines = 0;
         slog("[browser] no memory\n");
         return;
     }
@@ -641,14 +975,65 @@ static void browser_open(void)
     brow_edit_len = 0;
     brow_fresh = 1;
     brow_has_html = 0;
+    brow_focus_input = 0;
     browser_show_message("PLASMA BROWSER",
-        "A MINIMAL TEXT WEB BROWSER OVER E1000 + ARP/IPV4/DNS/TCP/HTTP. "
-        "NO CSS, JS, IMAGES OR HTTPS YET. TRY HTTP://INFO.CERN.CH/ OR "
-        "HTTP://10.0.2.2:8000/");
+        "HTML + CSS + JAVASCRIPT ENGINE OVER E1000 + ARP/IPV4/DNS/TCP/HTTP.");
     slog("[browser] ready, buffer ");
     slog_dec(brow_html_cap);
     slog(" bytes, ");
     slog_dec(BROW_MAX_LINES);
+    slog(" lines\n");
+}
+
+static void brow_apply_navigation(const char *norm, const char *final, int status, UINT32 got)
+{
+    int i = 0;
+
+    while (final[i] && i < BROW_URL_MAX - 1) { brow_url[i] = final[i]; i++; }
+    if (i == 0) {
+        i = 0;
+        while (norm[i] && i < BROW_URL_MAX - 1) { brow_url[i] = norm[i]; i++; }
+    }
+    brow_url[i] = 0;
+    brow_edit_len = i;
+    for (int k = 0; k <= i; k++) brow_edit[k] = brow_url[k];
+    brow_fresh = 1;
+
+    b_arena_used = 0;
+    dom_stack = 0; dom_stack_cap = 0; dom_stack_n = 0;
+    css_rules = 0;
+    brow_doc = 0;
+    brow_focus_input = 0;
+    brow_ext_css_count = 0;
+    brow_ext_js_count = 0;
+
+    BNode *doc = dom_new_node(NODE_DOC);
+
+    if (doc) html_parse_range(doc, (const char *)brow_html, got);
+    brow_doc = doc;
+    brow_has_html = doc ? 1 : 0;
+
+    if (doc) {
+        css_rule_order = 0;
+        brow_parse_css_tree(doc);
+        css_compute_all(doc);
+        js_reset(doc, brow_url);
+        brow_run_scripts_tree(doc);
+        css_compute_all(doc);
+        js_fire_doc_event("DOMContentLoaded");
+        js_fire_doc_event("load");
+        css_compute_all(doc);
+    }
+    brow_scroll = 0;
+    layout_doc();
+    slog("[browser] GET ");
+    slog(brow_url);
+    slog(" -> ");
+    slog_dec((UINT64)status);
+    slog(", ");
+    slog_dec(got);
+    slog(" bytes, ");
+    slog_dec((UINT64)brow_nlines);
     slog(" lines\n");
 }
 
@@ -662,7 +1047,6 @@ static void browser_navigate(const char *url)
     if (!brow_inited) browser_open();
     if (!brow_html || !brow_lines) return;
 
-    /* copy printable ASCII only; trim surrounding whitespace/control bytes */
     {
         char clean[BROW_URL_MAX];
         int cn = 0, lead = 1, last = -1;
@@ -679,8 +1063,6 @@ static void browser_navigate(const char *url)
         }
         if (last < 0) clean[0] = 0;
         else clean[last + 1] = 0;
-
-        /* default scheme: bare host/path means http://; lowercase the scheme */
         int has_scheme = 0;
         char c0 = clean[0], c1 = clean[1], c2 = clean[2], c3 = clean[3], c4 = clean[4];
 
@@ -692,21 +1074,18 @@ static void browser_navigate(const char *url)
         int skip = 0;
 
         if (c0 == 'h' && c1 == 't' && c2 == 't' && c3 == 'p' && c4 == ':' &&
-            clean[5] == '/' && clean[6] == '/') {
-            has_scheme = 1;
-            skip = 7;
-        } else if (c0 == 'h' && c1 == 't' && c2 == 't' && c3 == 'p' && c4 == 's' &&
-                   clean[5] == ':' && clean[6] == '/' && clean[7] == '/') {
-            has_scheme = 1;
-            skip = 8;
+            clean[5] == '/' && clean[6] == '/') { has_scheme = 1; skip = 7; }
+        else if (c0 == 'h' && c1 == 't' && c2 == 't' && c3 == 'p' && c4 == 's' &&
+                 clean[5] == ':' && clean[6] == '/' && clean[7] == '/') {
+            has_scheme = 1; skip = 8;
+        }
+        if (has_scheme && c4 == 's') {
             norm[n++] = 'h'; norm[n++] = 't'; norm[n++] = 't'; norm[n++] = 'p';
             norm[n++] = 's'; norm[n++] = ':'; norm[n++] = '/'; norm[n++] = '/';
+        } else if (has_scheme) {
+            norm[n++] = 'h'; norm[n++] = 't'; norm[n++] = 't'; norm[n++] = 'p';
+            norm[n++] = ':'; norm[n++] = '/'; norm[n++] = '/';
         } else {
-            const char *pre = "http://";
-
-            while (*pre && n < (int)sizeof norm - 1) norm[n++] = *pre++;
-        }
-        if (has_scheme && skip == 7) {
             const char *pre = "http://";
 
             while (*pre && n < (int)sizeof norm - 1) norm[n++] = *pre++;
@@ -718,18 +1097,14 @@ static void browser_navigate(const char *url)
     slog("[browser] GET ");
     slog(norm);
     slog("\n");
-
     {
         char body[220];
+        int bn = 0;
+        const char *pre = "FETCHING ";
 
-        n = 0;
-        {
-            const char *pre = "FETCHING ";
-
-            while (*pre && n < (int)sizeof body - 1) body[n++] = *pre++;
-        }
-        for (int i = 0; norm[i] && n < (int)sizeof body - 1; i++) body[n++] = norm[i];
-        body[n] = 0;
+        while (*pre && bn < (int)sizeof body - 1) body[bn++] = *pre++;
+        for (int i = 0; norm[i] && bn < (int)sizeof body - 1; i++) body[bn++] = norm[i];
+        body[bn] = 0;
         browser_show_message("LOADING...", body);
         brow_repaint = 1;
         if (app_visible(APP_BROWSER)) window_repaint();
@@ -738,26 +1113,7 @@ static void browser_navigate(const char *url)
     rc = net_http_fetch(norm, brow_html, brow_html_cap, &got, &status, final, (int)sizeof final);
     if (rc == 0) {
         brow_html_len = got;
-        brow_has_html = 1;
-        {
-            int i = 0;
-
-            while (final[i] && i < BROW_URL_MAX - 1) { brow_url[i] = final[i]; i++; }
-            brow_url[i] = 0;
-            brow_edit_len = i;
-            for (int k = 0; k <= i; k++) brow_edit[k] = brow_url[k];
-            brow_fresh = 1;
-        }
-        browser_parse_html((const char *)brow_html, brow_html_len);
-        slog("[browser] GET ");
-        slog(brow_url);
-        slog(" -> ");
-        slog_dec((UINT64)status);
-        slog(", ");
-        slog_dec(brow_html_len);
-        slog(" bytes, ");
-        slog_dec((UINT64)brow_nlines);
-        slog(" lines\n");
+        brow_apply_navigation(norm, final, status, got);
     } else {
         const char *why;
 
@@ -794,24 +1150,176 @@ static void browser_navigate(const char *url)
 static void browser_reflow(void)
 {
     if (!brow_inited || !brow_lines) return;
-    if (brow_has_html && brow_html) {
-        int keep = brow_nlines > 0 ? brow_scroll : 0;
+    if (brow_has_html && brow_doc) {
+        int keep = brow_scroll;
 
-        browser_parse_html((const char *)brow_html, brow_html_len);
+        css_compute_all(brow_doc);
+        layout_doc();
         brow_scroll = keep;
-        {
-            int maxs = browser_max_scroll();
+        int maxs = browser_max_scroll();
 
-            if (brow_scroll > maxs) brow_scroll = maxs;
-        }
+        if (brow_scroll > maxs) brow_scroll = maxs;
+    } else {
+        int keep = brow_scroll;
+
+        msg_layout();
+        brow_scroll = keep;
+        int maxs = browser_max_scroll();
+
+        if (brow_scroll > maxs) brow_scroll = maxs;
     }
     brow_repaint = 1;
+}
+
+static BNode *browser_hit_node(int mx, int my)
+{
+    UINT32 vx, vy, vw, vh;
+
+    browser_view(&vx, &vy, &vw, &vh);
+    if (mx < (int)vx || mx >= (int)(vx + vw) || my < (int)vy || my >= (int)(vy + vh)) return 0;
+    UINT32 y = vy + 4;
+
+    for (int i = brow_scroll; i < brow_nlines; i++) {
+        BR_LINE *L = &brow_lines[i];
+        UINT32 ty = y + L->pre_px;
+
+        if ((UINT32)my >= ty && (UINT32)my < ty + L->lh) {
+            UINT32 avail = (vw > (UINT32)(16 + L->pad_left + L->pad_right + 10))
+                           ? vw - 16 - L->pad_left - L->pad_right - 10 : 16;
+            UINT32 x = vx + 6 + L->pad_left;
+
+            if (L->align == 1 && L->w < avail) x += (avail - L->w) / 2;
+            else if (L->align == 2 && L->w < avail) x += avail - L->w;
+            for (int k = 0; k < (int)L->len; k++) {
+                UINT32 cw = 6u * L->scale[k];
+
+                if ((UINT32)mx >= x && (UINT32)mx < x + cw) return L->src[k];
+                x += cw;
+            }
+            return 0;
+        }
+        y = ty + L->lh;
+        if (y >= vy + vh) break;
+    }
+    return 0;
+}
+
+static BNode *brow_ancestor(BNode *n, const char *tag)
+{
+    while (n) {
+        if (n->type == NODE_ELEM && b_streq(n->tag, tag)) return n;
+        n = n->parent;
+    }
+    return 0;
+}
+
+static void browser_click(UINT32 mx, UINT32 my)
+{
+    if (!brow_inited) return;
+    UINT32 bx, by, bw, bh;
+
+    browser_rect(&bx, &by, &bw, &bh);
+    if (mx >= bx + 12 && mx < bx + bw - 12 && my >= by + 44 && my < by + 70) {
+        brow_focus_input = 0;
+        brow_repaint = 1;
+        return;
+    }
+    BNode *n = browser_hit_node((int)mx, (int)my);
+
+    if (!n) { brow_focus_input = 0; return; }
+    BNode *inp = brow_ancestor(n, "input");
+
+    if (inp) {
+        const char *ty = dom_attr_val(inp, "type");
+
+        if (ty && b_strieq_n(ty, "checkbox", 8)) {
+            inp->checked = inp->checked ? 0 : 1;
+            if (inp->checked) dom_set_attr(inp, "checked", "checked"); else dom_remove_attr(inp, "checked");
+            js_dispatch_event(inp, "click");
+            js_dispatch_event(inp, "change");
+            brow_rerender_dom();
+            return;
+        }
+        if (!ty || !b_strieq_n(ty, "hidden", 6)) brow_focus_input = inp;
+        js_dispatch_event(inp, "click");
+        brow_rerender_dom();
+        return;
+    }
+    BNode *ta = brow_ancestor(n, "textarea");
+
+    if (ta) {
+        brow_focus_input = ta;
+        js_dispatch_event(ta, "click");
+        brow_rerender_dom();
+        return;
+    }
+    BNode *a = brow_ancestor(n, "a");
+
+    if (a) {
+        const char *href = dom_attr_val(a, "href");
+
+        if (href && *href && !b_strieq_n(href, "javascript:", 11) && href[0] != '#') {
+            char rurl[BROW_URL_MAX + 64];
+
+            url_resolve(brow_url, href, rurl, sizeof rurl);
+            if (b_strieq_n(rurl, "http://", 7) || b_strieq_n(rurl, "https://", 8)) {
+                slog("[browser] link -> ");
+                slog(rurl);
+                slog("\n");
+                browser_navigate(rurl);
+                return;
+            }
+        }
+    }
+    brow_focus_input = 0;
+    js_dispatch_event(n, "click");
+    brow_rerender_dom();
+}
+
+static void brow_input_edit(BNode *inp, UINT8 sc, char c)
+{
+    if (!inp) return;
+    if (!inp->has_input_val) {
+        const char *v = dom_attr_val(inp, "value");
+
+        inp->has_input_val = 1;
+        int n = 0;
+
+        while (v && v[n] && n < 127) { inp->input_val[n] = v[n]; n++; }
+        inp->input_val[n] = 0;
+    }
+    int len = (int)b_strlen(inp->input_val);
+
+    if (sc == 0x0E) {
+        if (len > 0) inp->input_val[len - 1] = 0;
+        brow_rerender_dom();
+        return;
+    }
+    if (c == '\n') {
+        js_dispatch_event(inp, "change");
+        BNode *form = brow_ancestor(inp, "form");
+
+        if (form) js_dispatch_event(form, "submit");
+        else js_dispatch_event(inp, "click");
+        brow_rerender_dom();
+        return;
+    }
+    if (!c || (UINT8)c < 32 || (UINT8)c >= 127) return;
+    if (len < 124) {
+        inp->input_val[len] = c;
+        inp->input_val[len + 1] = 0;
+        brow_rerender_dom();
+    }
 }
 
 static void browser_kbd(UINT8 sc, char c)
 {
     if (!brow_inited) browser_open();
-    if (sc == 0x0E) {                            /* backspace */
+    if (brow_focus_input) {
+        brow_input_edit(brow_focus_input, sc, c);
+        return;
+    }
+    if (sc == 0x0E) {
         if (brow_fresh) {
             brow_edit_len = 0;
             brow_edit[0] = 0;
@@ -830,7 +1338,7 @@ static void browser_kbd(UINT8 sc, char c)
             slog("[browser] enter ");
             slog(brow_pending);
             slog("\n");
-            brow_go = 1;                         /* main loop does the blocking fetch */
+            brow_go = 1;
         }
         return;
     }
@@ -856,6 +1364,9 @@ static void browser_repaint_if_needed(void)
         for (int i = 0; i < BROW_URL_MAX; i++) url[i] = brow_pending[i];
         browser_navigate(url);
         brow_repaint = 1;
+    }
+    if (brow_inited && brow_has_html && brow_doc) {
+        if (js_process_timers()) brow_rerender_dom();
     }
     if (brow_repaint) {
         brow_repaint = 0;

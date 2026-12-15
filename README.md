@@ -410,20 +410,57 @@ Closed since the first kernel version:
   background under it saved and restored on every move, so it can be lifted and
   redrawn without leaving ghosts; it clips at the screen edges so an absolute
   pointer can reach the last pixel.
-- **Web browser (text/HTML)** - the taskbar `BROWSER` app (or `browse [url]`
-  in the terminal; `fetch <url>` also prints a page) is a real HTTP client and
-  text renderer in the kernel: e1000 NIC driver, ARP, IPv4, UDP/DNS, TCP and
-  HTTP/1.0 `GET` (Content-Length and chunked transfer decoding, 256 KiB page
-  buffer, redirects followed, no TLS/HTTPS, no CSS/JS/images). HTML is
-  parsed to wrapped styled lines (h1-h3, paragraphs, lists, <br>, <hr>,
-  entities; script/style/head skipped) and drawn with the 5x7 font; the address
-  bar is editable (type + Enter), the wheel scrolls the page, and the title-bar
-  close box returns to the terminal. QEMU/VirtualBox user-mode NAT uses
-  10.0.2.15 / gateway 10.0.2.2 / DNS 10.0.2.3; `run-qemu.sh` now passes
-  `-netdev user,id=n0 -device e1000,netdev=n0`. Logs `[net]`/`[browser]` lines
-  (`[browser] GET url -> 200, N bytes, M lines`). Verified with a local HTTP
-  server and real sites (info.cern.ch, neverssl.com, example.com) at
-  1280x800 and 1920x1080.
+- **Web browser (HTML + CSS + JavaScript)** - the taskbar `BROWSER` app (or
+  `browse [url]` in the terminal; `fetch <url>` also prints a page) is a real
+  HTTP client and a from-scratch engine in the kernel:
+  - **Network/fetch**: e1000 NIC, ARP, IPv4, UDP/DNS, TCP, HTTP/1.0 `GET`
+    with Content-Length + chunked decoding, 256 KiB page buffer, redirects.
+    QEMU/VirtualBox user-mode NAT uses 10.0.2.15 / gateway 10.0.2.2 / DNS
+    10.0.2.3.
+  - **HTML**: DOM tree parser (void/self-closing tags, implicit `p`/`li`/
+    `tr`/`td` closing, comments/doctype, raw script/style/title/textarea,
+    named + numeric entity decoding); elements rendered as styled wrapped
+    text: headings, paragraphs, div/span, lists (`ul`/`ol`/`li` with bullets
+    or numbers), tables (`tr`/`td`/`th` with cell separation), links, bold/
+    italic/underline, `<pre>` whitespace, `<hr>`, `<img>` as `[img: alt]`,
+    inputs/checkboxes/textareas/selects/buttons (`[value]`, `[x]`), and
+    clickable `<a href>` navigation (relative/absolute URL resolution).
+  - **CSS**: inline `style=""`, `<style>` blocks and external
+    `<link rel="stylesheet">` fetched over HTTP (up to 6). Selectors: tag,
+    `*`, `.class`, `#id`, `[attr]`/`[attr=val]`, compound, descendant
+    (space) and child (`>`) combinators, comma lists; specificity/order
+    cascade + `!important` stripping. Properties: `color`,
+    `background`/`background-color` (named, `#rgb`, `#rrggbb`, `rgb()`),
+    `font-size` (px/pt/em/rem/%/keywords), `font-weight`, `font-style`,
+    `text-decoration`, `text-align`, `display` (inline/block/none),
+    `margin*`, `padding*`, `white-space`, `visibility`, `opacity`; inherited
+    vs non-inherited props, UA defaults, JS `element.style` overrides.
+    Renderer draws per-cell foreground/background, bold/italic/underline and
+    CSS font scale; block backgrounds span the line.
+  - **JavaScript**: lexer + AST parser + interpreter with `var`/`let`/`const`,
+    function declarations/expressions and arrow functions, closures, `if`/
+    `else`, `while`, `for`, `return`/`break`/`continue`, arrays, objects,
+    string methods, `Math`, `setTimeout`/`setInterval`/`clear*`, `Date.now`,
+    `parseInt`/`parseFloat`/`isNaN`/`String`/`Number`/`Boolean`, plus DOM
+    APIs: `document.getElementById/querySelector/querySelectorAll/
+    getElementsByTagName/getElementsByClassName/createElement/createTextNode/
+    write`, `textContent`/`innerHTML`/`value`/`checked`/attributes/`className`/
+    `classList`/`style`/`children`/`parentNode`/`appendChild`/`removeChild`/
+    `insertBefore`/`remove`/`addEventListener`/inline `onclick`/`oninput`/
+    `onchange`/`onsubmit`/`onload`, `.click()`, event objects with
+    `preventDefault`/`stopPropagation`, and document/window load events.
+    Clicking inputs focuses them (typed text edits their value), clicking
+    buttons runs inline `onclick`/listeners, and timers update the page.
+    Web-page scripts run after parsing (inline + external `src` over HTTP,
+    up to 6), then CSS/re-layout is recomputed.
+  - **Limits**: HTTP only (no TLS/HTTPS), JPEG/PNG/GIF images are not
+    decoded, CSS flex/grid/position/float/animations/@media are ignored,
+    JS numbers are 64-bit integers (no floats), no `eval`/`async`/`await`/
+    classes/modules/fetch/XHR/localStorage, and layout is text-flow (no
+    arbitrary boxes). Address bar is editable (type + Enter); wheel scrolls;
+    clicking the address bar refocuses URL entry.
+  - Logs: `[browser] GET url -> 200, N bytes, M lines`, `[browser] css ...`,
+    `[browser] script ...`, `[js] ...`, `[net] ...`.
 - **Wi-Fi app** - the taskbar `WIFI` app (`wifi` command) scans continuously
   while open and lists networks 5 GHz first, 2.4 GHz below with an amber
   `! 2.4GHZ - WARNING: SLOWER` tag. Click a network to connect: open networks

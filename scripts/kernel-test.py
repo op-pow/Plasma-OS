@@ -60,8 +60,96 @@ BROWSER_LONG = b"""<!doctype html><html><body>
 ) + b"</body></html>"
 
 
+
+ENG_CSS = b"""
+body { background: #f4f6fb; color: #202840; font-size: 18px; margin: 10px; }
+h1 { color: #1b3fa0; font-size: 32px; margin-bottom: 6px; }
+.sub { color: #b02070; font-weight: bold; }
+#box { background-color: #ffd050; padding-left: 12px; margin-top: 8px; }
+#box p { color: #005a20; }
+ul.nav li { color: #6030c0; }
+table td { background-color: #e0f0ff; }
+.btn { background: #30b060; color: white; font-weight: bold; }
+"""
+
+ENG_JS = b"""
+var clicks = 0;
+function bump() {
+  clicks = clicks + 1;
+  var name = document.getElementById('who').value;
+  document.getElementById('out').textContent = 'Hello ' + (name || 'world') + '! clicks=' + clicks;
+  document.getElementById('box').style.backgroundColor = '#80e0ff';
+  document.getElementById('box').classList.add('sub');
+  var list = [];
+  for (var i = 0; i < 4; i++) { if (i % 2 === 0) list.push(i * i); }
+  document.getElementById('arr').textContent = 'squares: ' + list.join(',');
+  console.log('bump', name, clicks, list.join(','));
+}
+setTimeout(function() {
+  document.getElementById('timer').textContent = 'timer fired after 250ms';
+  console.log('timer fired', 250);
+}, 250);
+"""
+
+ENG_PAGE = b"""<!doctype html>
+<html><head><title>Engine Test</title>
+<link rel="stylesheet" href="/eng.css">
+<style>
+.hi { color: #d03030; font-weight: bold; }
+</style>
+</head>
+<body>
+<h1>Plasma Engine Test</h1>
+<p class="sub">Styled paragraph with <span class="hi">red span</span> and <em>italic</em> and <b>bold</b>.</p>
+<div id="box"><p>CSS #id child paragraph (green text).</p>
+<p style="color:#804000; text-align:center">Inline style centered brown</p></div>
+<h2>Lists &amp; Tables</h2>
+<ul class="nav"><li>Alpha<li>Beta</li><li>Gamma</li></ul>
+<table><tr><th>Name</th><th>Value</th></tr><tr><td>One</td><td>1</td></tr><tr><td>Two</td><td>2</td></tr></table>
+<p>Input: <input id="who" type="text" value="Plasma" size="12"> <button id="go" class="btn" onclick="bump()">Go</button></p>
+<p id="out">JS output goes here</p>
+<p id="arr">array test</p>
+<p id="timer">timer pending</p>
+<div id="added"></div>
+<a href="/page2.html">A link to page 2</a>
+<script src="/eng.js"></script>
+<script>
+var el = document.createElement('p');
+el.textContent = 'created by inline script';
+el.style.color = '#008080';
+document.getElementById('added').appendChild(el);
+document.getElementById('out').textContent = 'ready';
+console.log('inline', document.getElementById('out').textContent);
+</script>
+</body></html>"""
+
+
 class BrowserHandler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/eng.css":
+            body = ENG_CSS
+            self.send_response(200)
+            self.send_header("Content-Type", "text/css")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/eng.js":
+            body = ENG_JS
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/eng.html":
+            body = ENG_PAGE
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path.startswith("/redir"):
             host = self.headers.get("Host", "10.0.2.2")
             body = b"redirecting"
@@ -343,6 +431,27 @@ def main():
             time.sleep(0.2)
         time.sleep(0.8)
 
+        print("HTML/CSS/JS engine page: render, external CSS/JS, timer, click handler")
+        type_text(qmp, f"{burl}/eng.html\n", delay=0.05)
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            if f"[browser] GET {burl}/eng.html -> 200" in SERIAL.read_text(errors="replace"):
+                break
+            time.sleep(0.2)
+        time.sleep(1.0)                  # 250ms timer fires
+        eng1_ppm = BUILD / "kernel-eng1.ppm"
+        qmp.screendump(eng1_ppm)
+        Image.open(eng1_ppm).save(BUILD / "kernel-eng1.png")
+        click_px(340, 536)               # click input (browser at 200,120)
+        time.sleep(0.5)
+        type_text(qmp, "Ada", delay=0.12)
+        time.sleep(0.5)
+        click_px(463, 536)               # click GO button after input grew
+        time.sleep(0.8)
+        eng2_ppm = BUILD / "kernel-eng2.ppm"
+        qmp.screendump(eng2_ppm)
+        Image.open(eng2_ppm).save(BUILD / "kernel-eng2.png")
+
         print("wifi app: scan, open join, wpa2 dialog, enterprise dialog, persistence")
         click_px(560, 1052)          # taskbar WIFI
         time.sleep(1.0)
@@ -496,6 +605,29 @@ def main():
     browser_redirect = (f"[net] redirect -> {burl}/page2.html" in serial and
                         f"[browser] GET {burl}/page2.html -> 200, {len(BROWSER_PAGE)} bytes" in serial)
 
+    def color_counts(path):
+        from collections import Counter
+
+        if not path.exists():
+            return Counter()
+        with Image.open(path) as img:
+            rgb = img.convert("RGB")
+            return Counter(rgb.crop((210, 190, 1790, 950)).get_flattened_data())
+
+    eng1_colors = color_counts(BUILD / "kernel-eng1.png")
+    eng2_colors = color_counts(BUILD / "kernel-eng2.png")
+    css_colors = [(27, 63, 160), (176, 32, 112), (255, 208, 80), (0, 90, 32),
+                  (224, 240, 255), (48, 176, 96), (208, 48, 48), (128, 64, 0), (0, 128, 128)]
+    eng_css_ok = all(eng1_colors.get(c, 0) > 100 for c in css_colors)
+    eng_js_ok = ("[browser] script inline " in serial and
+                 f"[browser] script {burl}/eng.js -> 200" in serial and
+                 "[js] inline ready" in serial and
+                 "[js] timer fired 250" in serial and
+                 "[js] bump PlasmaAda 1 0,4" in serial and
+                 "[js] error" not in serial and "[js] syntax error" not in serial)
+    eng_click_ok = (eng2_colors.get((128, 224, 255), 0) > 1000 and
+                    eng2_colors.get((255, 208, 80), 0) == 0)
+
     wifi_scanned = scans_b > scans_a and scans_a >= 1
     wifi_open_join = '[wifi] connect "PlasmaGuest" (open) -> connected' in serial
     wifi_wpa2 = ('[wifi] prompt wpa2 "HomeNet"' in serial and
@@ -633,6 +765,9 @@ def main():
         ("taskbar switched apps and browser close returned to terminal", browser_switch),
         ("browser reports https as unsupported (no TLS)", browser_https_err),
         ("shell browse follows an absolute HTTP redirect without URL corruption", browser_redirect),
+        ("CSS rules, selectors, colors, backgrounds and inline styles render", eng_css_ok),
+        ("external JS, inline JS, setTimeout and DOM updates run without errors", eng_js_ok),
+        ("clicking input/button runs the JS handler and restyles the DOM", eng_click_ok),
         ("wifi app scans continuously and flags 2.4 GHz networks with a warning",
          wifi_scanned and wifi_warning_pixels()),
         ("wifi joins an open 5 GHz network on click", wifi_open_join),

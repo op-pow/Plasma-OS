@@ -294,6 +294,7 @@ static void browser_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h);
 static void browser_open(void);
 static void browser_kbd(UINT8 sc, char c);
 static void browser_scroll(int delta);
+static void browser_click(UINT32 mx, UINT32 my);
 static void browser_reflow(void);
 static void browser_repaint_if_needed(void);
 static void input_wheel(int wheel);
@@ -3255,6 +3256,8 @@ static void window_mouse_update(void)
                         drag_off_y = mouse_y - (int)ty;
                     } else if (hit == APP_WIFI) {
                         wifi_click(mouse_x, mouse_y);
+                    } else if (hit == APP_BROWSER) {
+                        browser_click((UINT32)mouse_x, (UINT32)mouse_y);
                     }
                 }
             }
