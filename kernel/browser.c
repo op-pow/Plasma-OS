@@ -835,8 +835,12 @@ static void bdraw_glyph(char c, UINT32 x, UINT32 y, UINT32 scale, UINT32 color, 
     for (int col = 0; col < 5; col++) {
         UINT8 bits = FONT[gi][col];
 
-        for (int row = 0; row < 7; row++) {
-            if (!(bits & (1u << row))) continue;
+        for (int row = 0; row < 8; row++) {
+            if (row < 7) {
+                if (!(bits & (1u << row))) continue;
+            } else {
+                if (!((gi >= 55 && gi < 81) && (FONT_DESC[gi - 55][col] & 1))) continue;
+            }
             UINT32 dx = italic ? (UINT32)(((7 - row) * scale) / 4) : 0;
 
             for (UINT32 sy = 0; sy < scale; sy++) {
@@ -852,7 +856,7 @@ static void bdraw_glyph(char c, UINT32 x, UINT32 y, UINT32 scale, UINT32 color, 
         }
     }
     if (flags & 4) {
-        UINT32 py = y + 7 * scale + 1;
+        UINT32 py = y + 8 * scale + 1;
 
         if (py < bi->fb_height) {
             for (UINT32 px = x; px < x + 5 * scale && px < bi->fb_width; px++)
@@ -869,7 +873,7 @@ static void browser_draw_window(void)
 
     browser_rect(&bx, &by, &bw, &bh);
     browser_view(&vx, &vy, &vw, &vh);
-    wm_draw_frame(APP_BROWSER, "BROWSER", fb_rgb(0, 190, 255));
+    wm_draw_frame(APP_BROWSER, "Browser", fb_rgb(0, 190, 255));
 
     /* address bar */
     fb_rect(bx + 12, by + 44, bw - 24, 26, fb_rgb(14, 16, 34));
@@ -882,7 +886,7 @@ static void browser_draw_window(void)
 
         if ((UINT32)n > maxc) n = (int)maxc;
         if (brow_edit[0] == 0) {
-            const char *hint = "TYPE URL AND PRESS ENTER";
+            const char *hint = "Type URL and press Enter";
             UINT32 sc2 = text_color;
 
             text_color = fb_rgb(90, 100, 140);
@@ -976,8 +980,8 @@ static void browser_open(void)
     brow_fresh = 1;
     brow_has_html = 0;
     brow_focus_input = 0;
-    browser_show_message("PLASMA BROWSER",
-        "HTML + CSS + JAVASCRIPT ENGINE OVER E1000 + ARP/IPV4/DNS/TCP/HTTP.");
+    browser_show_message("Plasma Browser",
+        "HTML + CSS + JavaScript engine over e1000 + ARP/IPv4/DNS/TCP/HTTP.");
     slog("[browser] ready, buffer ");
     slog_dec(brow_html_cap);
     slog(" bytes, ");

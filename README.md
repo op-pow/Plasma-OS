@@ -410,7 +410,7 @@ Closed since the first kernel version:
   background under it saved and restored on every move, so it can be lifted and
   redrawn without leaving ghosts; it clips at the screen edges so an absolute
   pointer can reach the last pixel.
-- **Web browser (HTML + CSS + JavaScript)** - the taskbar `BROWSER` app (or
+- **Web browser (HTML + CSS + JavaScript)** - the launcher `Browser` app (or
   `browse [url]` in the terminal; `fetch <url>` also prints a page) is a real
   HTTP client and a from-scratch engine in the kernel:
   - **Network/fetch**: e1000 NIC, ARP, IPv4, UDP/DNS, TCP, HTTP/1.0 `GET`
@@ -461,7 +461,7 @@ Closed since the first kernel version:
     clicking the address bar refocuses URL entry.
   - Logs: `[browser] GET url -> 200, N bytes, M lines`, `[browser] css ...`,
     `[browser] script ...`, `[js] ...`, `[net] ...`.
-- **Wi-Fi app** - the taskbar `WIFI` app (`wifi` command) scans continuously
+- **Wi-Fi app** - the launcher `WiFi` app (`wifi` command) scans continuously
   while open and lists networks 5 GHz first, 2.4 GHz below with an amber
   `! 2.4GHZ - WARNING: SLOWER` tag. Click a network to connect: open networks
   join immediately, WPA2/WPA3 ask for a password (min 8 chars, masked), and
@@ -473,21 +473,51 @@ Closed since the first kernel version:
   GHz and open/WPA2/WPA3/enterprise because QEMU and VirtualBox emulate
   Ethernet NICs, not 802.11 hardware; a real card would also need a chipset
   driver and a WPA2/WPA3 supplicant. Logs `[wifi]` lines.
-- **Multi-window manager (terminal, browser, wifi, taskbar)** - every app has
-  its own window with all three title-bar boxes: minimize (hides it), maximize
-  (toggles full screen above the taskbar) and close (hides and marks it
-  closed; app state like the browser page and wifi connection is kept). All
-  apps can be open at once and layer on each other in a z-order; clicking any
-  visible part of a window behind brings it to the front, and the taskbar
-  buttons open/restore/bring-to-front/ignore apps with lit/dim state. Every
-  window can be dragged independently by its title bar (1:1 with the pointer,
-  clamped above the taskbar; maximized windows do not drag; console text
-  follows the terminal frame). The taskbar buttons read the left mouse button
-  from PS/2 packet byte 0 bit 0 and the virtio-tablet `EV_KEY` `BTN_LEFT`
-  (0x110). Window-manager logs: `[wm] focus <app>`, `[wm] window dropped at
-  X,Y`, `[wm] maximize 1/0`, `[wm] minimize`, `[wm] close`, `[wm] taskbar ->
-  open/restore/ignored/terminal`, `[wm] browser open/restore/minimize/maximize/
-  close`, `[wm] wifi ...`, `[wm] <app> -> front`.
+- **App launcher (Windows key / taskbar logo)** - tapping the Windows key
+  (press+release with no other modifier/key held) toggles a start menu above
+  the taskbar; clicking the `Plasma OS` taskbar wordmark does the same. It has
+  a search field (type to filter by app name or keywords; Backspace edits),
+  Up/Down/Tab move the selection, Enter launches, Esc closes the launcher
+  instead of halting the machine, and clicking a row launches it (clicking
+  outside closes). Apps: Terminal, Browser, WiFi, Settings. Win+letter combos
+  are consumed (they neither type into the focused app nor toggle the
+  launcher); global shortcuts (Ctrl+R reboot, Ctrl+D fault test,
+  Ctrl+Shift+Alt+Win+J shutdown, Esc halt when the launcher is closed) still
+  win over launcher state. Logs `[launcher] open/close/launch <App>`.
+- **Taskbar shows only open apps, in open order** - there are no permanent
+  Terminal/Browser/WiFi shortcuts; a button appears when an app is launched
+  (boot starts with Terminal open) and is removed when its window is closed.
+  Buttons are laid out left-to-right in the order apps were opened (oldest
+  first); reopening a closed app appends it to the right. Clicking a button
+  restores a minimized window, brings a visible-but-behind window to the
+  front, or is ignored when it is already focused; icons are per app and
+  WiFi keeps its green connected accent. Taskbar buttons read the left mouse
+  button from PS/2 packet byte 0 bit 0 and the virtio-tablet `EV_KEY`
+  `BTN_LEFT` (0x110).
+- **Settings app** - clickable rows: Display resolution toggles between
+  1920x1080 and 1280x800 (same bochs-dispi mode switch as `mode WxH`, layout
+  reflows), Wallpaper cycles four gradients (Midnight, Ocean, Sunset,
+  Forest), and an About row. Logs `[settings] resolution -> WxH` and
+  `[settings] wallpaper -> <name>`; state lives in the kernel and applies
+  live to the desktop.
+- **Multi-window manager (Terminal, Browser, WiFi, Settings)** - every app
+  has its own window with all three title-bar boxes: minimize (hides it),
+  maximize (toggles full screen above the taskbar) and close (hides and
+  removes its taskbar button; app state like the browser page and wifi
+  connection is kept). All apps can be open at once and layer on each other
+  in a z-order; clicking any visible part of a window behind brings it to the
+  front. Every window can be dragged independently by its title bar (1:1 with
+  the pointer, clamped above the taskbar; maximized windows do not drag;
+  console text follows the terminal frame). Logs: `[wm] focus <app>`,
+  `[wm] window dropped at X,Y`, `[wm] <app> open/restore/minimize/maximize
+  1|0/close/front/ignored`, `[wm] <app> -> front`.
+- **Bitmap font: uppercase + lowercase** - the 5x7 glyph table now has all 26
+  lowercase letters alongside A-Z, digits and punctuation, with a consistent
+  baseline, ascenders, a descender row below the baseline for g/j/p/q/y, and
+  fixed punctuation glyphs (period/comma/colon/question mark/exclamation/
+  quotes/asterisk at their proper baselines). Window titles, taskbar labels
+  and the launcher use mixed case (`Terminal`, `Browser`, `WiFi`,
+  `Settings`, `Plasma OS`), and the browser draws the same glyphs.
 - **Terminal shell** - the window is a real terminal emulator for the kernel's
   own shell, prompt `plasma> `, with line editing (backspace), a 16-entry
   history and built-ins: `help`, `clear`, `echo`, `uname`, `whoami`, `date`

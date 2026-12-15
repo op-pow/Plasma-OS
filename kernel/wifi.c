@@ -338,7 +338,7 @@ static void wifi_draw_window(void)
     wifi_rect(&bx, &by, &bw, &bh);
     wifi_list_rect(&lx, &ly, &lw, &lh);
 
-    wm_draw_frame(APP_WIFI, "WIFI", connected ? fb_rgb(70, 230, 140) : fb_rgb(0, 190, 255));
+    wm_draw_frame(APP_WIFI, "WiFi", connected ? fb_rgb(70, 230, 140) : fb_rgb(0, 190, 255));
     {
         const char *scan = "SCANNING";
         UINT32 dots = (ticks / 25) % 4;

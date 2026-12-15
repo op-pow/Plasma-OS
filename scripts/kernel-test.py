@@ -260,9 +260,9 @@ def main():
         type_text(qmp, "uname\n", delay=0.08)
         time.sleep(0.8)
 
-        def click_px(px, py):
-            ax = round(px * 32767 / 1919)
-            ay = round(py * 32767 / 1079)
+        def click_px(px, py, w=1920, h=1080):
+            ax = round(px * 32767 / (w - 1))
+            ay = round(py * 32767 / (h - 1))
             qmp.cmd("input-send-event", {"events": [
                 {"type": "abs", "data": {"axis": "x", "value": ax}},
                 {"type": "abs", "data": {"axis": "y", "value": ay}}]})
@@ -290,6 +290,22 @@ def main():
             qmp.cmd("input-send-event", {"events": [
                 {"type": "btn", "data": {"down": False, "button": "left"}}]})
             time.sleep(0.45)
+
+        def key_tap(name):
+            qmp.hmp(f"sendkey {name}")
+            time.sleep(0.35)
+
+        def win_key():
+            key_tap("meta_l")
+            time.sleep(0.15)
+
+        def launcher_launch(query):
+            win_key()
+            time.sleep(0.25)
+            type_text(qmp, query, delay=0.06)
+            time.sleep(0.3)
+            key_tap("ret")
+            time.sleep(0.6)
 
         print("nudging the ps/2 mouse through QMP")
         for _ in range(6):
@@ -323,12 +339,39 @@ def main():
 
         # window is now at (259,180): minimize, taskbar restore, taskbar no-op,
         # close, taskbar reopen
-        print("window buttons + taskbar terminal app")
+        print("window buttons + launcher reopen terminal")
         click_px(1789, 197)          # minimize
-        click_px(266, 1052)          # taskbar -> restore
-        click_px(266, 1052)          # taskbar -> ignored (normal)
-        click_px(1837, 197)          # close
-        click_px(266, 1052)          # taskbar -> open
+        click_px(266, 1052)          # taskbar restore
+        click_px(266, 1052)          # taskbar ignored (normal)
+        click_px(1837, 197)          # close -> taskbar button disappears
+        # closed apps have no taskbar buttons: clicking old browser/wifi slots is inert
+        seg = len(SERIAL.read_text(errors="replace"))
+        click_px(410, 1052)
+        click_px(560, 1052)
+        time.sleep(0.4)
+        empty_taskbar_ok = "[wm]" not in SERIAL.read_text(errors="replace")[seg:]
+        win_key()                     # open launcher
+        time.sleep(0.25)
+        type_text(qmp, "term", delay=0.08)
+        time.sleep(0.3)
+        key_tap("ret")                # launch Terminal
+        time.sleep(0.7)
+        # Esc closes the launcher instead of halting the machine
+        win_key()
+        time.sleep(0.3)
+        key_tap("esc")
+        time.sleep(0.4)
+        halted_before = "halted by ESC" in SERIAL.read_text(errors="replace")
+        # Win+A combo must not open the launcher or type into the focused app
+        before_open = SERIAL.read_text(errors="replace").count("[launcher] open")
+        before_typed = SERIAL.read_text(errors="replace").count("[typed]")
+        qmp.cmd("send-key", {"keys": [
+            {"type": "qcode", "data": "meta_l"},
+            {"type": "qcode", "data": "a"}], "hold-time": 150})
+        time.sleep(0.6)
+        after_open = SERIAL.read_text(errors="replace").count("[launcher] open")
+        after_typed = SERIAL.read_text(errors="replace").count("[typed]")
+        win_combo_ok = (after_open == before_open and after_typed == before_typed)
 
         print("typing 60 newlines to force the console to scroll")
         type_text(qmp, "\n" * 60, delay=0.02)
@@ -453,8 +496,8 @@ def main():
         Image.open(eng2_ppm).save(BUILD / "kernel-eng2.png")
 
         print("wifi app: scan, open join, wpa2 dialog, enterprise dialog, persistence")
-        click_px(560, 1052)          # taskbar WIFI
-        time.sleep(1.0)
+        launcher_launch("wifi")
+        time.sleep(0.4)
         w1_ppm = BUILD / "kernel-wifi1.ppm"
         qmp.screendump(w1_ppm)
         Image.open(w1_ppm).save(BUILD / "kernel-wifi1.png")
@@ -482,10 +525,10 @@ def main():
         w3_ppm = BUILD / "kernel-wifi3.ppm"
         qmp.screendump(w3_ppm)
         Image.open(w3_ppm).save(BUILD / "kernel-wifi3.png")
-        click_px(1818, 167)          # wifi close box
+        click_px(1818, 167)          # wifi close box -> taskbar button disappears
         time.sleep(0.8)
-        click_px(560, 1052)          # reopen wifi app
-        time.sleep(1.2)
+        launcher_launch("wifi")      # reopen from launcher
+        time.sleep(0.5)
         w4_ppm = BUILD / "kernel-wifi4.ppm"
         qmp.screendump(w4_ppm)
         Image.open(w4_ppm).save(BUILD / "kernel-wifi4.png")
@@ -517,14 +560,14 @@ def main():
         time.sleep(0.5)
         click_px(410, 1052)          # taskbar BROWSER restore
         time.sleep(0.5)
-        click_px(1778, 137)          # close
+        click_px(1778, 137)          # close -> leaves the taskbar
         time.sleep(0.5)
-        click_px(410, 1052)          # reopen
-        time.sleep(0.5)
+        launcher_launch("browser")   # reopen from launcher -> new taskbar order
+        time.sleep(0.3)
 
         print("independent dragging: browser, wifi, terminal")
         drag_px(800, 137, 900, 157)  # browser 200,120 -> 300,140
-        click_px(560, 1052)          # wifi taskbar -> front
+        click_px(410, 1052)          # wifi taskbar -> front (order T, W, B)
         drag_px(800, 167, 700, 187)  # wifi 240,150 -> 140,170
         click_px(266, 1052)          # terminal taskbar -> front
         drag_px(760, 107, 700, 117)  # terminal 160,90 -> 100,100
@@ -538,13 +581,13 @@ def main():
         time.sleep(0.4)
         click_px(266, 1052)          # taskbar restore
         time.sleep(0.4)
-        click_px(1678, 117)          # close
+        click_px(1678, 117)          # close -> leaves the taskbar
         time.sleep(0.4)
-        click_px(266, 1052)          # taskbar open
-        time.sleep(0.4)
+        launcher_launch("term")      # reopen from launcher -> new taskbar order
+        time.sleep(0.2)
 
         print("wifi: maximize/restore, minimize/restore, close/reopen (connection kept)")
-        click_px(560, 1052)          # wifi front
+        click_px(266, 1052)          # wifi front (order W, B, T)
         time.sleep(0.4)
         click_px(1694, 187)          # wifi maximize (at 140,170)
         time.sleep(0.5)
@@ -555,15 +598,74 @@ def main():
         time.sleep(0.4)
         click_px(1670, 187)          # minimize
         time.sleep(0.4)
-        click_px(560, 1052)          # taskbar restore
+        click_px(266, 1052)          # taskbar restore (wifi at slot 0)
         time.sleep(0.4)
-        click_px(1718, 187)          # close
+        click_px(1718, 187)          # close -> leaves the taskbar
         time.sleep(0.4)
-        click_px(560, 1052)          # reopen
-        time.sleep(0.8)
+        launcher_launch("wifi")      # reopen from launcher
+        time.sleep(0.5)
         mfinal_ppm = BUILD / "kernel-multi-final.ppm"
         qmp.screendump(mfinal_ppm)
         Image.open(mfinal_ppm).save(BUILD / "kernel-multi-final.png")
+
+        print("launcher keyboard selection (Down/Up/Down/Enter -> Browser)")
+        win_key()
+        time.sleep(0.4)
+        key_tap("down")
+        key_tap("up")
+        key_tap("down")
+        key_tap("ret")
+        time.sleep(0.8)
+
+        print("launcher mouse click row 4 -> Settings; taskbar open-order check")
+        win_key()
+        time.sleep(0.5)
+        l_ppm = BUILD / "kernel-launcher.ppm"
+        qmp.screendump(l_ppm)
+        Image.open(l_ppm).save(BUILD / "kernel-launcher.png")
+        click_px(150, 984)           # Settings row in the launcher
+        time.sleep(1.0)
+        s_ppm = BUILD / "kernel-settings.ppm"
+        qmp.screendump(s_ppm)
+        Image.open(s_ppm).save(BUILD / "kernel-settings.png")
+        tseg = len(SERIAL.read_text(errors="replace"))
+        click_px(266, 1052)          # browser slot (open order: browser, terminal, wifi, settings)
+        click_px(410, 1052)          # terminal slot
+        click_px(560, 1052)          # wifi slot
+        click_px(704, 1052)          # settings slot
+        time.sleep(0.6)
+        taskbar_seg = SERIAL.read_text(errors="replace")[tseg:]
+
+        print("settings: wallpaper row + resolution toggle 1920 -> 1280 -> 1920")
+        click_px(500, 400)           # wallpaper row (Ocean)
+        time.sleep(0.8)
+        wl_ppm = BUILD / "kernel-wallpaper.ppm"
+        qmp.screendump(wl_ppm)
+        Image.open(wl_ppm).save(BUILD / "kernel-wallpaper.png")
+        click_px(500, 330)           # resolution row -> 1280x800
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if "[mode] dispi write 1280x800" in SERIAL.read_text(errors="replace"):
+                break
+            time.sleep(0.2)
+        time.sleep(1.4)
+        m1280_ppm = BUILD / "kernel-settings-1280.ppm"
+        qmp.screendump(m1280_ppm)
+        Image.open(m1280_ppm).save(BUILD / "kernel-settings-1280.png")
+        with Image.open(m1280_ppm) as img:
+            settings_1280_size = img.size
+        click_px(500, 310, 1280, 800)  # resolution row at 1280 layout -> back to 1920
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if "[mode] dispi write 1920x1080" in SERIAL.read_text(errors="replace"):
+                break
+            time.sleep(0.2)
+        time.sleep(1.6)
+        click_px(1858, 197)          # settings close box (default 1920 position)
+        time.sleep(0.6)
+        cl_ppm = BUILD / "kernel-settings-closed.ppm"
+        qmp.screendump(cl_ppm)
+        Image.open(cl_ppm).save(BUILD / "kernel-settings-closed.png")
 
         qmp.cmd("quit")
         browser_srv.shutdown()
@@ -600,7 +702,7 @@ def main():
     m_bl = re.search(re.escape(f"[browser] GET {burl}/long -> 200, ") + r"(\d+) bytes, (\d+) lines", serial)
     browser_nav = (f"[browser] enter {burl}/long" in serial and bool(m_bl))
     browser_scrolled = ("[browser] scroll -> " in after_scroll and after_scroll != before_scroll)
-    browser_switch = ("[wm] taskbar -> terminal" in serial and "[wm] browser close" in serial)
+    browser_switch = ("[wm] terminal -> front" in serial and "[wm] browser close" in serial)
     browser_https_err = "https://example.com/ -> error 2" in serial
     browser_redirect = (f"[net] redirect -> {burl}/page2.html" in serial and
                         f"[browser] GET {burl}/page2.html -> 200, {len(BROWSER_PAGE)} bytes" in serial)
@@ -675,11 +777,44 @@ def main():
         "[wm] browser maximize 1" in serial and "[wm] browser maximize 0" in serial and
         "[wm] browser minimize" in serial and "[wm] browser restore" in serial and
         "[wm] browser close" in serial and
-        "[wm] maximize 1" in serial and "[wm] maximize 0" in serial and
-        "[wm] minimize" in serial and "[wm] taskbar -> restore" in serial and
-        "[wm] close" in serial and "[wm] taskbar -> open" in serial and
+        "[wm] terminal maximize 1" in serial and "[wm] terminal maximize 0" in serial and
+        "[wm] terminal minimize" in serial and "[wm] terminal restore" in serial and
+        "[wm] terminal close" in serial and
+        "[wm] terminal open" in serial and
         "[wm] wifi maximize 1" in serial and "[wm] wifi maximize 0" in serial and
         "[wm] wifi minimize" in serial and "[wm] wifi restore" in serial)
+
+    launcher_ok = ("[launcher] open" in serial and "[launcher] close" in serial and
+                   "[launcher] launch Terminal" in serial and
+                   "[launcher] launch WiFi" in serial and
+                   "[launcher] launch Browser" in serial and
+                   "[launcher] launch Settings" in serial)
+    launcher_esc_ok = (not halted_before and "halted by ESC" not in serial)
+    # taskbar sorted by first-open order at the point all 4 apps are open
+    want_order = ["[wm] browser -> front", "[wm] terminal -> front",
+                  "[wm] wifi -> front", "[wm] settings -> front"]
+    opos = []
+    for w in want_order:
+        idx = taskbar_seg.find(w)
+        opos.append(idx)
+    taskbar_order_ok = all(p >= 0 for p in opos) and opos == sorted(opos)
+    taskbar_only_open_ok = empty_taskbar_ok and ("[wm] wifi open" in serial)
+
+    def wallpaper_ocean():
+        pth = BUILD / "kernel-wallpaper.png"
+        if not pth.exists():
+            return False
+        with Image.open(pth) as img:
+            rgb = img.convert("RGB")
+            return rgb.getpixel((5, 540)) == (9, 51, 63)
+
+    settings_ok = ("[wm] settings open" in serial and
+                   "[settings] wallpaper -> Ocean" in serial and
+                   "[settings] resolution -> 1280x800" in serial and
+                   "[settings] resolution -> 1920x1080" in serial and
+                   settings_1280_size == (1280, 800) and
+                   "[wm] settings close" in serial and wallpaper_ocean())
+    font_lowercase = "[gfx] font 81 glyphs (uppercase + lowercase)" in serial
 
     def wifi_warning_pixels():
         if not (BUILD / "kernel-wifi1.png").exists():
@@ -787,11 +922,16 @@ def main():
         ("tablet abs event moved the cursor", "[tablet] moved to" in serial),
         ("terminal window dragged by its title bar", "[wm] window dropped at" in serial),
         ("shell runs commands (uname)", "[shell] uname" in serial),
-        ("minimize button hides the window", "[wm] minimize" in serial),
-        ("taskbar restores minimized window", "[wm] taskbar -> restore" in serial),
-        ("taskbar click ignored while normal", "[wm] taskbar -> ignored" in serial),
-        ("close button closes the window", "[wm] close" in serial),
-        ("taskbar reopens closed window", "[wm] taskbar -> open" in serial),
+        ("minimize button hides the window", "[wm] terminal minimize" in serial),
+        ("taskbar restores minimized window", "[wm] terminal restore" in serial),
+        ("taskbar click ignored while normal", "[wm] terminal -> ignored" in serial),
+        ("close button closes the window and removes its taskbar button", "[wm] terminal close" in serial),
+        ("launcher reopens a closed window", "[launcher] launch Terminal" in serial and "[wm] terminal open" in serial),
+        ("Windows key opens/closes launcher; Esc closes it without halting", launcher_ok and launcher_esc_ok),
+        ("Win+letter combo does not open launcher or type into apps", win_combo_ok),
+        ("taskbar only has buttons for open apps, sorted by open order", taskbar_only_open_ok and taskbar_order_ok),
+        ("settings app changes wallpaper and toggles resolution 1920/1280", settings_ok),
+        ("font has lowercase and uppercase glyphs", font_lowercase),
         ("mouse wheel scrolled the console back", wheel_scrolled),
         ("wheel clamps at the live bottom (view 0)", wheel_bottom_ok),
         ("post-boot display change detected", "[gfx] display changed to 1280x800" in serial),

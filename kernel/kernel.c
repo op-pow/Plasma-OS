@@ -168,31 +168,87 @@ static const UINT8 FONT[][5] = {
     { 0x36, 0x49, 0x49, 0x49, 0x36 }, /* 8 */
     { 0x06, 0x49, 0x49, 0x29, 0x1E }, /* 9 */
     { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* space */
-    { 0x00, 0x03, 0x03, 0x00, 0x00 }, /* . */
+    { 0x00, 0x60, 0x60, 0x00, 0x00 }, /* . */
     { 0x08, 0x08, 0x08, 0x08, 0x08 }, /* - */
-    { 0x00, 0x36, 0x00, 0x36, 0x00 }, /* : */
+    { 0x00, 0x6C, 0x6C, 0x00, 0x00 }, /* : */
     { 0x20, 0x10, 0x08, 0x04, 0x02 }, /* / */
-    { 0x00, 0x41, 0x22, 0x14, 0x08 }, /* > */
-    { 0x08, 0x14, 0x22, 0x41, 0x00 }, /* < */
+    { 0x22, 0x14, 0x08, 0x00, 0x00 }, /* > */
+    { 0x08, 0x14, 0x22, 0x00, 0x01 }, /* < */
     { 0x14, 0x14, 0x14, 0x14, 0x14 }, /* = */
     { 0x00, 0x1C, 0x22, 0x41, 0x00 }, /* ( */
     { 0x00, 0x41, 0x22, 0x1C, 0x00 }, /* ) */
     { 0x08, 0x08, 0x3E, 0x08, 0x08 }, /* + */
-    { 0x23, 0x13, 0x08, 0x64, 0x62 }, /* % */
+    { 0x43, 0x33, 0x08, 0x66, 0x61 }, /* % */
     { 0x00, 0x00, 0x7F, 0x00, 0x00 }, /* | */
-    { 0x00, 0x50, 0x30, 0x00, 0x00 }, /* ? */
-    { 0x00, 0x07, 0x00, 0x00, 0x00 }, /* ' */
-    { 0x20, 0x50, 0x48, 0x44, 0x20 }, /* ! */
-    { 0x42, 0x25, 0x18, 0x25, 0x42 }, /* * */
+    { 0x02, 0x01, 0x51, 0x09, 0x06 }, /* ? */
+    { 0x00, 0x03, 0x00, 0x00, 0x00 }, /* ' */
+    { 0x00, 0x00, 0x5F, 0x00, 0x00 }, /* ! */
+    { 0x14, 0x08, 0x3E, 0x08, 0x14 }, /* * */
     { 0x36, 0x49, 0x55, 0x22, 0x50 }, /* & */
-    { 0x00, 0x07, 0x00, 0x07, 0x00 }, /* " */
+    { 0x00, 0x03, 0x00, 0x03, 0x00 }, /* \" */
+    { 0x20, 0x54, 0x54, 0x54, 0x78 }, /* a */
+    { 0x7F, 0x44, 0x44, 0x44, 0x38 }, /* b */
+    { 0x38, 0x44, 0x44, 0x44, 0x00 }, /* c */
+    { 0x7C, 0x44, 0x44, 0x44, 0x3B }, /* d */
+    { 0x38, 0x54, 0x54, 0x54, 0x18 }, /* e */
+    { 0x04, 0x7E, 0x05, 0x05, 0x00 }, /* f */
+    { 0x38, 0x44, 0x44, 0x44, 0x78 }, /* g */
+    { 0x7F, 0x04, 0x04, 0x04, 0x78 }, /* h */
+    { 0x00, 0x44, 0x7D, 0x40, 0x00 }, /* i */
+    { 0x00, 0x00, 0x04, 0x7D, 0x00 }, /* j */
+    { 0x7F, 0x10, 0x28, 0x44, 0x00 }, /* k */
+    { 0x00, 0x41, 0x7F, 0x40, 0x00 }, /* l */
+    { 0x7C, 0x04, 0x78, 0x04, 0x78 }, /* m */
+    { 0x7C, 0x04, 0x04, 0x04, 0x78 }, /* n */
+    { 0x38, 0x44, 0x44, 0x44, 0x38 }, /* o */
+    { 0x7C, 0x44, 0x44, 0x44, 0x38 }, /* p */
+    { 0x38, 0x44, 0x44, 0x44, 0x7C }, /* q */
+    { 0x7C, 0x08, 0x04, 0x04, 0x00 }, /* r */
+    { 0x48, 0x54, 0x54, 0x54, 0x24 }, /* s */
+    { 0x04, 0x3F, 0x44, 0x44, 0x00 }, /* t */
+    { 0x3C, 0x40, 0x40, 0x40, 0x7C }, /* u */
+    { 0x1C, 0x20, 0x40, 0x20, 0x1C }, /* v */
+    { 0x3C, 0x40, 0x30, 0x40, 0x3C }, /* w */
+    { 0x44, 0x28, 0x10, 0x28, 0x44 }, /* x */
+    { 0x1C, 0x20, 0x20, 0x20, 0x7C }, /* y */
+    { 0x44, 0x64, 0x54, 0x4C, 0x44 }, /* z */
+};
+
+/* row 7 (below baseline) bits for lowercase descenders */
+static const UINT8 FONT_DESC[26][5] = {
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* a */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* b */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* c */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* d */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* e */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* f */
+    { 0x00, 0x00, 0x00, 0x00, 0x01 }, /* g */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* h */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* i */
+    { 0x00, 0x01, 0x01, 0x00, 0x00 }, /* j */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* k */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* l */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* m */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* n */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* o */
+    { 0x01, 0x00, 0x00, 0x00, 0x00 }, /* p */
+    { 0x00, 0x00, 0x00, 0x00, 0x01 }, /* q */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* r */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* s */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* t */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* u */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* v */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* w */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* x */
+    { 0x00, 0x01, 0x01, 0x01, 0x00 }, /* y */
+    { 0x00, 0x00, 0x00, 0x00, 0x00 }, /* z */
 };
 
 #define GLYPH_COUNT ((int)(sizeof FONT / sizeof FONT[0]))
 
 static int glyph_index(char c)
 {
-    if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+    if (c >= 'a' && c <= 'z') return 55 + (c - 'a');
     if (c >= 'A' && c <= 'Z') return c - 'A';
     if (c >= '0' && c <= '9') return 26 + (c - '0');
 
@@ -251,6 +307,16 @@ static void draw_glyph(char c, UINT32 x, UINT32 y, UINT32 scale, UINT32 color)
                 }
             }
         }
+        if (gi >= 55 && gi < 81 && (FONT_DESC[gi - 55][col] & 1)) {
+            for (UINT32 sy = 0; sy < scale; sy++) {
+                UINT32 py = y + 7 * scale + sy;
+                if (py >= bi->fb_height) continue;
+                for (UINT32 sx = 0; sx < scale; sx++) {
+                    UINT32 px = x + (UINT32)col * scale + sx;
+                    if (px < bi->fb_width) base[(UINT64)py * stride + px] = color;
+                }
+            }
+        }
     }
     fb_dirty = 1;
 }
@@ -269,10 +335,11 @@ static int nthreads;
  * keys and the wheel. Each window can be dragged by its title bar, and all
  * windows use the same margins so the console geometry derives from the
  * terminal's rect, not from constants. */
-#define APP_TERM    0
-#define APP_BROWSER 1
-#define APP_WIFI    2
-#define APP_N       3
+#define APP_TERM     0
+#define APP_BROWSER  1
+#define APP_WIFI     2
+#define APP_SETTINGS 3
+#define APP_N        4
 
 typedef struct {
     int open;                   /* launched / visible (0 = closed) */
@@ -283,8 +350,10 @@ typedef struct {
 } WIN;
 
 static WIN wins[APP_N];
-static int wm_z[APP_N] = { APP_BROWSER, APP_WIFI, APP_TERM };  /* bottom -> top */
+static int wm_z[APP_N] = { APP_BROWSER, APP_WIFI, APP_SETTINGS, APP_TERM };  /* bottom -> top */
 static int focused = APP_TERM;
+static int wm_open_seq[APP_N];  /* taskbar order: sequence when app was opened */
+static int wm_open_counter;
 static int win_drag;            /* app + 1 while dragging a title bar */
 static int drag_btn_prev, drag_off_x, drag_off_y;
 static int mouse_btn;           /* left button, from ps/2 or virtio tablet */
@@ -306,6 +375,21 @@ static void wifi_scroll_by(int delta);
 static void wifi_poll(void);
 static void wifi_relayout(void);
 static int wifi_is_connected(void);
+static void settings_draw_window(void);
+static void settings_open(void);
+static void settings_click(int mx, int my);
+static void settings_relayout(void);
+static int launcher_open;
+static char launcher_query[32];
+static int launcher_query_len;
+static int launcher_sel;
+static int wallpaper_theme;
+static void launcher_draw(void);
+static void launcher_toggle(void);
+static int launcher_mouse_press(int mx, int my);
+static void launcher_kbd(UINT8 sc, char c);
+static int launcher_ext_key(UINT8 sc);
+static void launcher_close(void);
 
 static int app_visible(int app)
 {
@@ -353,8 +437,8 @@ static void app_rect(int app, UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
     tw = sw > 2 * mx ? sw - 2 * mx : sw;
     th = sh > top + bot ? sh - top - bot : 100;
     if (!wins[app].placed) {
-        UINT32 ox = app == APP_BROWSER ? 40 : (app == APP_WIFI ? 80 : 0);
-        UINT32 oy = app == APP_BROWSER ? 30 : (app == APP_WIFI ? 60 : 0);
+        UINT32 ox = app == APP_BROWSER ? 40 : (app == APP_WIFI ? 80 : (app == APP_SETTINGS ? 120 : 0));
+        UINT32 oy = app == APP_BROWSER ? 30 : (app == APP_WIFI ? 60 : (app == APP_SETTINGS ? 90 : 0));
 
         wins[app].x = (int)(mx + ox);
         wins[app].y = (int)(top + oy);
@@ -399,29 +483,69 @@ static void title_btn_rects(UINT32 tx, UINT32 ty, UINT32 tw,
     *minx = *maxx - 4 - 20;
 }
 
-/* the taskbar terminal app button; click behaviour lives in the mouse handler */
-static void taskbar_term_btn(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
+/* taskbar: only open apps get buttons, sorted by the order they were first
+ * opened (oldest left). The launcher/logo area is 0..190 on the left. */
+static const char APP_STRBLOB[] = "Terminal\0Browser\0WiFi\0Settings\0App\0";
+static const char APP_KEYBLOB[] = "terminal\0browser\0wifi\0settings\0app\0";
+
+static const char *app_title(int app)
 {
-    *x = 196;
-    *y = bi->fb_height - PANEL_H + 8;
-    *w = 140;
-    *h = PANEL_H - 16;
+    int off = 31;
+
+    if (app == APP_TERM) off = 0;
+    else if (app == APP_BROWSER) off = 9;
+    else if (app == APP_WIFI) off = 17;
+    else if (app == APP_SETTINGS) off = 22;
+    return APP_STRBLOB + off;
 }
 
-static void taskbar_browser_btn(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
+static const char *app_key(int app)
 {
-    *x = 344;
-    *y = bi->fb_height - PANEL_H + 8;
-    *w = 150;
-    *h = PANEL_H - 16;
+    int off = 31;
+
+    if (app == APP_TERM) off = 0;
+    else if (app == APP_BROWSER) off = 9;
+    else if (app == APP_WIFI) off = 17;
+    else if (app == APP_SETTINGS) off = 22;
+    return APP_KEYBLOB + off;
 }
 
-static void taskbar_wifi_btn(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
+static int taskbar_order_apps(int *out)
 {
-    *x = 500;
-    *y = bi->fb_height - PANEL_H + 8;
-    *w = 120;
-    *h = PANEL_H - 16;
+    int n = 0;
+
+    for (int a = 0; a < APP_N; a++) {
+        if (!wins[a].open) continue;
+        int pos = n;
+
+        while (pos > 0 && wm_open_seq[out[pos - 1]] > wm_open_seq[a]) {
+            out[pos] = out[pos - 1];
+            pos--;
+        }
+        out[pos] = a;
+        n++;
+    }
+    return n;
+}
+
+#define TASKBAR_BTN_W 140
+#define TASKBAR_BTN_GAP 4
+
+static int taskbar_app_btn(int app, UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
+{
+    int order[APP_N];
+    int n = taskbar_order_apps(order);
+
+    for (int i = 0; i < n; i++) {
+        if (order[i] == app) {
+            *x = 196 + (UINT32)i * (TASKBAR_BTN_W + TASKBAR_BTN_GAP);
+            *y = bi->fb_height - PANEL_H + 8;
+            *w = TASKBAR_BTN_W;
+            *h = PANEL_H - 16;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static UINT32 console_left(void)
@@ -1077,7 +1201,7 @@ static void smp_start_aps(void)
 static volatile UINT64 ticks;
 static volatile UINT64 irq1_count;
 static int timer_logged;
-static int shift_down, ctrl_down, alt_down, gui_down, gui_prefix;
+static int shift_down, ctrl_down, alt_down, gui_down, gui_prefix, gui_tap;
 
 
 static UINT64 heap_base, heap_next, heap_end, heap_pages_total;
@@ -2839,6 +2963,29 @@ static void wm_draw_frame(int app, const char *title, UINT32 accent)
     }
 }
 
+static void wallpaper_rgb(int theme, UINT32 y, UINT32 h, UINT8 *r, UINT8 *g, UINT8 *b)
+{
+    UINT32 t = h ? (UINT32)((UINT64)y * 100 / h) : 0;
+
+    if (theme == 1) {          /* Ocean */
+        *r = (UINT8)(4 + t * 10 / 100);
+        *g = (UINT8)(22 + t * 58 / 100);
+        *b = (UINT8)(38 + t * 50 / 100);
+    } else if (theme == 2) {   /* Sunset */
+        *r = (UINT8)(40 + t * 42 / 100);
+        *g = (UINT8)(10 + t * 24 / 100);
+        *b = (UINT8)(45 + t * 18 / 100);
+    } else if (theme == 3) {   /* Forest */
+        *r = (UINT8)(6 + t * 12 / 100);
+        *g = (UINT8)(22 + t * 36 / 100);
+        *b = (UINT8)(18 + t * 18 / 100);
+    } else {                   /* Midnight */
+        *r = (UINT8)(8 + t * 14 / 100);
+        *g = (UINT8)(10 + t * 10 / 100);
+        *b = (UINT8)(26 + t * 34 / 100);
+    }
+}
+
 static void desktop_draw(void)
 {
     UINT32 w = bi->fb_width, h = bi->fb_height;
@@ -2846,10 +2993,9 @@ static void desktop_draw(void)
 
     /* wallpaper: a vertical gradient, band by band */
     for (UINT32 y = 0; y < h; y++) {
-        UINT8 r = (UINT8)(8 + (UINT64)y * 14 / h);
-        UINT8 g = (UINT8)(10 + (UINT64)y * 10 / h);
-        UINT8 b = (UINT8)(26 + (UINT64)y * 34 / h);
+        UINT8 r, g, b;
 
+        wallpaper_rgb(wallpaper_theme, y, h, &r, &g, &b);
         fb_rect(0, y, w, 1, fb_rgb(r, g, b));
     }
 
@@ -2867,13 +3013,50 @@ static void desktop_draw(void)
             browser_draw_window();
         } else if (app == APP_WIFI) {
             wifi_draw_window();
+        } else if (app == APP_SETTINGS) {
+            settings_draw_window();
         } else {
-            wm_draw_frame(APP_TERM, "TERMINAL", fb_rgb(0, 190, 255));
+            wm_draw_frame(APP_TERM, "Terminal", fb_rgb(0, 190, 255));
             console_redraw();
         }
     }
+    if (launcher_open) launcher_draw();
 
     cur_x = sx; cur_y = sy; text_color = sc; text_scale = ss;
+}
+
+static void taskbar_app_icon(int app, UINT32 bx, UINT32 by, UINT32 edge, UINT32 body, int lit)
+{
+    if (app == APP_TERM) {
+        fb_rect(bx + 12, by + 11, 18, 14, lit ? fb_rgb(160, 220, 255) : fb_rgb(90, 100, 140));
+        fb_rect(bx + 14, by + 13, 14, 10, body);
+        fb_rect(bx + 16, by + 16, 2, 2, edge);
+        fb_rect(bx + 18, by + 18, 2, 2, edge);
+        fb_rect(bx + 16, by + 20, 2, 2, edge);
+    } else if (app == APP_BROWSER) {
+        UINT32 ic = lit ? fb_rgb(160, 220, 255) : fb_rgb(90, 100, 140);
+
+        fb_rect(bx + 12, by + 11, 18, 14, ic);
+        fb_rect(bx + 13, by + 13, 16, 10, body);
+        fb_rect(bx + 15, by + 16, 12, 2, ic);
+        fb_rect(bx + 15, by + 13, 2, 10, ic);
+        fb_rect(bx + 25, by + 13, 2, 10, ic);
+        fb_rect(bx + 20, by + 13, 2, 10, ic);
+    } else if (app == APP_WIFI) {
+        fb_rect(bx + 19, by + 22, 4, 4, edge);
+        fb_rect(bx + 15, by + 18, 12, 2, edge);
+        fb_rect(bx + 12, by + 14, 18, 2, edge);
+    } else {                   /* settings: gear-like block with spokes */
+        UINT32 ic = lit ? fb_rgb(180, 210, 255) : fb_rgb(90, 100, 140);
+
+        fb_rect(bx + 14, by + 14, 14, 14, ic);
+        fb_rect(bx + 17, by + 17, 8, 8, body);
+        fb_rect(bx + 19, by + 19, 4, 4, ic);
+        fb_rect(bx + 19, by + 10, 4, 4, ic);
+        fb_rect(bx + 19, by + 28, 4, 4, ic);
+        fb_rect(bx + 10, by + 19, 4, 4, ic);
+        fb_rect(bx + 28, by + 19, 4, 4, ic);
+    }
 }
 
 static void panel_text(void)
@@ -2882,91 +3065,49 @@ static void panel_text(void)
     UINT32 w = bi->fb_width, h = bi->fb_height;
     UINT32 bx, by, bw, bh;
     char clock[9];
+    int order[APP_N];
+    int n = taskbar_order_apps(order);
 
     fb_rect(0, h - PANEL_H + 2, w, PANEL_H - 2, fb_rgb(16, 16, 38));
 
-    text_scale = 3;
-    cur_x = 20;
-    cur_y = h - PANEL_H + 17;
-    text_color = fb_rgb(190, 220, 255);
-    print("PLASMA OS");
-
-    /* terminal app button: lit while the terminal is the visible app */
+    /* launcher button (PLASMA OS wordmark); clicking it toggles the launcher */
+    if (launcher_open) fb_rect(0, h - PANEL_H + 2, 190, PANEL_H - 2, fb_rgb(26, 34, 70));
+    if (launcher_open) fb_rect(0, h - PANEL_H, 190, 2, fb_rgb(120, 200, 255));
+    if (launcher_open) fb_rect(0, h - PANEL_H + PANEL_H - 2, 190, 2, fb_rgb(120, 200, 255));
     {
-        int lit = app_visible(APP_TERM);
-        UINT32 edge = lit ? fb_rgb(0, 190, 255) : fb_rgb(60, 72, 108);
-        UINT32 body = lit ? fb_rgb(30, 30, 70) : fb_rgb(22, 22, 46);
+        UINT32 gx = 18, gy = h - PANEL_H + 20;
+        UINT32 gc = launcher_open ? fb_rgb(190, 235, 255) : fb_rgb(150, 190, 255);
 
-        taskbar_term_btn(&bx, &by, &bw, &bh);
-        fb_rect(bx, by, bw, 2, edge);
-        fb_rect(bx, by + bh - 2, bw, 2, edge);
-        fb_rect(bx, by, 2, bh, edge);
-        fb_rect(bx + bw - 2, by, 2, bh, edge);
-        fb_rect(bx + 2, by + 2, bw - 4, bh - 4, body);
-        /* little terminal icon: box with a prompt chevron */
-        fb_rect(bx + 12, by + 11, 18, 14, lit ? fb_rgb(160, 220, 255) : fb_rgb(90, 100, 140));
-        fb_rect(bx + 14, by + 13, 14, 10, body);
-        fb_rect(bx + 16, by + 16, 2, 2, edge);
-        fb_rect(bx + 18, by + 18, 2, 2, edge);
-        fb_rect(bx + 16, by + 20, 2, 2, edge);
+        fb_rect(gx, gy, 5, 5, gc);
+        fb_rect(gx + 8, gy, 5, 5, gc);
+        fb_rect(gx, gy + 8, 5, 5, gc);
+        fb_rect(gx + 8, gy + 8, 5, 5, gc);
+    }
+    wm_title_text(42, h - PANEL_H + 17, "Plasma OS", 2, launcher_open ? fb_rgb(225, 242, 255) : fb_rgb(190, 220, 255));
 
-        cur_x = bx + 38;
-        cur_y = by + 13;
-        text_scale = 2;
-        text_color = lit ? fb_rgb(220, 235, 255) : fb_rgb(120, 132, 168);
-        print("TERMINAL");
+    /* one taskbar button per open app, oldest-opened first */
+    for (int i = 0; i < n; i++) {
+        int app = order[i];
+        UINT32 edge, body;
+        int lit = app_visible(app);
+        int conn = (app == APP_WIFI && wifi_is_connected());
 
-        /* browser app button: lit while the browser is the active app */
-        lit = app_visible(APP_BROWSER);
-        edge = lit ? fb_rgb(0, 190, 255) : fb_rgb(60, 72, 108);
-        body = lit ? fb_rgb(30, 30, 70) : fb_rgb(22, 22, 46);
-        taskbar_browser_btn(&bx, &by, &bw, &bh);
-        fb_rect(bx, by, bw, 2, edge);
-        fb_rect(bx, by + bh - 2, bw, 2, edge);
-        fb_rect(bx, by, 2, bh, edge);
-        fb_rect(bx + bw - 2, by, 2, bh, edge);
-        fb_rect(bx + 2, by + 2, bw - 4, bh - 4, body);
-        /* little globe icon: box with meridians */
-        fb_rect(bx + 12, by + 11, 18, 14, lit ? fb_rgb(160, 220, 255) : fb_rgb(90, 100, 140));
-        fb_rect(bx + 13, by + 16, 16, 2, body);
-        fb_rect(bx + 14, by + 13, 2, 10, body);
-        fb_rect(bx + 26, by + 13, 2, 10, body);
-        fb_rect(bx + 14, by + 12, 14, 12, lit ? fb_rgb(160, 220, 255) : fb_rgb(90, 100, 140));
-        fb_rect(bx + 15, by + 13, 12, 10, body);
-        fb_rect(bx + 13, by + 17, 16, 2, lit ? fb_rgb(160, 220, 255) : fb_rgb(90, 100, 140));
-        fb_rect(bx + 20, by + 13, 2, 10, lit ? fb_rgb(160, 220, 255) : fb_rgb(90, 100, 140));
-
-        cur_x = bx + 42;
-        cur_y = by + 13;
-        text_scale = 2;
-        text_color = lit ? fb_rgb(220, 235, 255) : fb_rgb(120, 132, 168);
-        print("BROWSER");
-
-        /* wifi app button: green accent while a network stays connected */
-        {
-            int wconn = wifi_is_connected();
-            int wlit = app_visible(APP_WIFI);
-            UINT32 wedge = wlit ? fb_rgb(0, 190, 255)
-                                : (wconn ? fb_rgb(70, 230, 140) : fb_rgb(60, 72, 108));
-            UINT32 wbody = wlit ? fb_rgb(30, 30, 70) : fb_rgb(22, 22, 46);
-
-            taskbar_wifi_btn(&bx, &by, &bw, &bh);
-            fb_rect(bx, by, bw, 2, wedge);
-            fb_rect(bx, by + bh - 2, bw, 2, wedge);
-            fb_rect(bx, by, 2, bh, wedge);
-            fb_rect(bx + bw - 2, by, 2, bh, wedge);
-            fb_rect(bx + 2, by + 2, bw - 4, bh - 4, wbody);
-            /* little wifi icon: dot + two arcs */
-            fb_rect(bx + 19, by + 22, 4, 4, wedge);
-            fb_rect(bx + 15, by + 18, 12, 2, wedge);
-            fb_rect(bx + 12, by + 14, 18, 2, wedge);
-            cur_x = bx + 40;
-            cur_y = by + 13;
-            text_scale = 2;
-            text_color = wlit ? fb_rgb(220, 235, 255)
-                              : (wconn ? fb_rgb(160, 245, 195) : fb_rgb(120, 132, 168));
-            print("WIFI");
+        if (!taskbar_app_btn(app, &bx, &by, &bw, &bh)) continue;
+        if (app == APP_WIFI) {
+            edge = lit ? fb_rgb(0, 190, 255) : (conn ? fb_rgb(70, 230, 140) : fb_rgb(60, 72, 108));
+        } else {
+            edge = lit ? fb_rgb(0, 190, 255) : fb_rgb(60, 72, 108);
         }
+        if (focused == app && lit) edge = fb_rgb(120, 225, 255);
+        body = lit ? fb_rgb(30, 30, 70) : fb_rgb(22, 22, 46);
+        fb_rect(bx, by, bw, 2, edge);
+        fb_rect(bx, by + bh - 2, bw, 2, edge);
+        fb_rect(bx, by, 2, bh, edge);
+        fb_rect(bx + bw - 2, by, 2, bh, edge);
+        fb_rect(bx + 2, by + 2, bw - 4, bh - 4, body);
+        taskbar_app_icon(app, bx, by, edge, body, lit);
+        wm_title_text(bx + 38, by + 13, app_title(app), 2,
+                      lit ? fb_rgb(220, 235, 255) : (conn ? fb_rgb(160, 245, 195) : fb_rgb(120, 132, 168)));
     }
 
     clock_text(clock);
@@ -3074,38 +3215,72 @@ static void window_repaint(void)
     gfx_present();
 }
 
-static void wm_taskbar_click(int app)
+static void wm_app_init(int app)
 {
+    if (app == APP_BROWSER) browser_open();
+    else if (app == APP_WIFI) wifi_open();
+    else if (app == APP_SETTINGS) settings_open();
+}
+
+/* launch/open an app (from the launcher, shell command or taskbar) */
+static void wm_launch_app(int app)
+{
+    if (app < 0 || app >= APP_N) return;
     if (!wins[app].open) {
         wins[app].open = 1;
         wins[app].min = 0;
+        wm_open_seq[app] = ++wm_open_counter;
         wm_bring_front(app);
         focused = app;
-        if (app == APP_BROWSER) browser_open();
-        else if (app == APP_WIFI) wifi_open();
-        if (app == APP_TERM) slog("[wm] taskbar -> open\n");
-        else if (app == APP_BROWSER) slog("[wm] browser open\n");
-        else slog("[wm] wifi open\n");
+        wm_app_init(app);
+        slog("[wm] ");
+        slog(app_key(app));
+        slog(" open\n");
         window_repaint();
     } else if (wins[app].min) {
         wins[app].min = 0;
         wm_bring_front(app);
         focused = app;
-        if (app == APP_TERM) slog("[wm] taskbar -> restore\n");
-        else if (app == APP_BROWSER) slog("[wm] browser restore\n");
-        else slog("[wm] wifi restore\n");
+        slog("[wm] ");
+        slog(app_key(app));
+        slog(" restore\n");
         window_repaint();
     } else if (focused != app) {
         wm_bring_front(app);
         focused = app;
-        if (app == APP_TERM) slog("[wm] taskbar -> terminal\n");
-        else if (app == APP_BROWSER) slog("[wm] browser -> front\n");
-        else slog("[wm] wifi -> front\n");
+        slog("[wm] ");
+        slog(app_key(app));
+        slog(" -> front\n");
         window_repaint();
     } else {
-        if (app == APP_TERM) slog("[wm] taskbar -> ignored\n");
-        else if (app == APP_BROWSER) slog("[wm] browser -> ignored\n");
-        else slog("[wm] wifi -> ignored\n");
+        slog("[wm] ");
+        slog(app_key(app));
+        slog(" -> ignored\n");
+    }
+}
+
+static void wm_taskbar_click(int app)
+{
+    if (!wins[app].open) return;
+    if (wins[app].min) {
+        wins[app].min = 0;
+        wm_bring_front(app);
+        focused = app;
+        slog("[wm] ");
+        slog(app_key(app));
+        slog(" restore\n");
+        window_repaint();
+    } else if (focused != app) {
+        wm_bring_front(app);
+        focused = app;
+        slog("[wm] ");
+        slog(app_key(app));
+        slog(" -> front\n");
+        window_repaint();
+    } else {
+        slog("[wm] ");
+        slog(app_key(app));
+        slog(" -> ignored\n");
     }
 }
 
@@ -3129,14 +3304,10 @@ static void wm_close_app(int app)
     wins[app].open = 0;
     wins[app].min = 0;
     win_drag = 0;
-    if (app == APP_TERM) {
-        slog("[wm] close\n");
-    } else if (app == APP_BROWSER) {
-        slog("[wm] browser close\n");
-    } else {
-        slog("[wm] wifi close\n");
-        if (wifi_is_connected()) slog("[wifi] connection kept in background\n");
-    }
+    slog("[wm] ");
+    slog(app_key(app));
+    slog(" close\n");
+    if (app == APP_WIFI && wifi_is_connected()) slog("[wifi] connection kept in background\n");
     wm_refocus();
     window_repaint();
 }
@@ -3145,9 +3316,9 @@ static void wm_minimize_app(int app)
 {
     wins[app].min = 1;
     win_drag = 0;
-    if (app == APP_TERM) slog("[wm] minimize\n");
-    else if (app == APP_BROWSER) slog("[wm] browser minimize\n");
-    else slog("[wm] wifi minimize\n");
+    slog("[wm] ");
+    slog(app_key(app));
+    slog(" minimize\n");
     wm_refocus();
     window_repaint();
 }
@@ -3156,21 +3327,14 @@ static void wm_maximize_app(int app)
 {
     wins[app].max = !wins[app].max;
     win_drag = 0;
-    if (app == APP_TERM) {
-        slog("[wm] maximize ");
-        slog_dec((UINT64)wins[app].max);
-        slog("\n");
-    } else if (app == APP_BROWSER) {
-        slog("[wm] browser maximize ");
-        slog_dec((UINT64)wins[app].max);
-        slog("\n");
-    } else {
-        slog("[wm] wifi maximize ");
-        slog_dec((UINT64)wins[app].max);
-        slog("\n");
-    }
+    slog("[wm] ");
+    slog(app_key(app));
+    slog(" maximize ");
+    slog_dec((UINT64)wins[app].max);
+    slog("\n");
     if (app == APP_BROWSER) browser_reflow();
     else if (app == APP_WIFI) wifi_relayout();
+    else if (app == APP_SETTINGS) settings_relayout();
     window_repaint();
 }
 
@@ -3185,27 +3349,29 @@ static void window_mouse_update(void)
     if (pressed) {
         UINT32 bx, by, bw, bh;
 
-        /* taskbar is on top of every window */
-        taskbar_term_btn(&bx, &by, &bw, &bh);
-        if (mouse_x >= (int)bx && mouse_x < (int)(bx + bw) &&
-            mouse_y >= (int)by && mouse_y < (int)(by + bh)) {
-            wm_taskbar_click(APP_TERM);
+        gui_tap = 0;
+        /* the launcher overlay is above everything */
+        if (launcher_mouse_press(mouse_x, mouse_y)) {
             drag_btn_prev = mouse_btn;
             return;
         }
-        taskbar_browser_btn(&bx, &by, &bw, &bh);
-        if (mouse_x >= (int)bx && mouse_x < (int)(bx + bw) &&
-            mouse_y >= (int)by && mouse_y < (int)(by + bh)) {
-            wm_taskbar_click(APP_BROWSER);
+        /* taskbar launcher button (left wordmark area) */
+        if (mouse_x >= 0 && mouse_x < 190 &&
+            mouse_y >= (int)(bi->fb_height - PANEL_H)) {
+            launcher_toggle();
             drag_btn_prev = mouse_btn;
             return;
         }
-        taskbar_wifi_btn(&bx, &by, &bw, &bh);
-        if (mouse_x >= (int)bx && mouse_x < (int)(bx + bw) &&
-            mouse_y >= (int)by && mouse_y < (int)(by + bh)) {
-            wm_taskbar_click(APP_WIFI);
-            drag_btn_prev = mouse_btn;
-            return;
+        /* taskbar buttons exist only for open apps, sorted by open order */
+        for (int a = 0; a < APP_N; a++) {
+            if (!wins[a].open) continue;
+            if (!taskbar_app_btn(a, &bx, &by, &bw, &bh)) continue;
+            if (mouse_x >= (int)bx && mouse_x < (int)(bx + bw) &&
+                mouse_y >= (int)by && mouse_y < (int)(by + bh)) {
+                wm_taskbar_click(a);
+                drag_btn_prev = mouse_btn;
+                return;
+            }
         }
 
         {
@@ -3218,9 +3384,8 @@ static void window_mouse_update(void)
                     focused = hit;
                     win_drag = 0;
                     slog("[wm] focus ");
-                    if (hit == APP_TERM) slog("terminal\n");
-                    else if (hit == APP_BROWSER) slog("browser\n");
-                    else slog("wifi\n");
+                    slog(app_key(hit));
+                    slog("\n");
                     window_repaint();
                     drag_btn_prev = mouse_btn;
                     return;
@@ -3258,6 +3423,8 @@ static void window_mouse_update(void)
                         wifi_click(mouse_x, mouse_y);
                     } else if (hit == APP_BROWSER) {
                         browser_click((UINT32)mouse_x, (UINT32)mouse_y);
+                    } else if (hit == APP_SETTINGS) {
+                        settings_click(mouse_x, mouse_y);
                     }
                 }
             }
@@ -4124,6 +4291,7 @@ static void gfx_relayout(void)
     }
     if (app_visible(APP_BROWSER)) browser_reflow();
     if (app_visible(APP_WIFI)) wifi_relayout();
+    if (app_visible(APP_SETTINGS)) settings_relayout();
     desktop_draw();
     panel_text();
     cur_drawn = 0;
@@ -4261,6 +4429,8 @@ static void poweroff(void)
 #include "net.c"
 #include "browser.c"
 #include "wifi.c"
+#include "settings.c"
+#include "launcher.c"
 
 static void input_wheel(int wheel)
 {
@@ -4645,22 +4815,15 @@ static void sh_execute(const char *line)
         console_print(sh_8ball(h));
         console_putc('\n');
     } else if (gtest_same(cmd, "wifi")) {
-        wins[APP_WIFI].open = 1;
-        wins[APP_WIFI].min = 0;
-        wm_bring_front(APP_WIFI);
-        focused = APP_WIFI;
         console_dirty = 0;
-        wifi_open();
-        slog("[wm] wifi open\n");
+        wm_launch_app(APP_WIFI);
         wifi_relayout();
-    } else if (gtest_same(cmd, "browse") || gtest_same(cmd, "browser")) {
-        browser_open();
-        wins[APP_BROWSER].open = 1;
-        wins[APP_BROWSER].min = 0;
-        wm_bring_front(APP_BROWSER);
-        focused = APP_BROWSER;
+    } else if (gtest_same(cmd, "settings")) {
         console_dirty = 0;
-        slog("[wm] browser open\n");
+        wm_launch_app(APP_SETTINGS);
+    } else if (gtest_same(cmd, "browse") || gtest_same(cmd, "browser")) {
+        console_dirty = 0;
+        wm_launch_app(APP_BROWSER);
         if (arg[0]) browser_navigate(arg);
         brow_repaint = 1;
     } else if (gtest_same(cmd, "gtest")) {
@@ -4729,28 +4892,39 @@ static void kbd_key(UINT8 sc)
     if (sc == 0xE0) { gui_prefix = 1; return; }
     if (gui_prefix) {
         gui_prefix = 0;
-        if (sc == 0x38) { alt_down = 1; return; }            /* right alt */
+        if (sc == 0x38) { alt_down = 1; gui_tap = 0; return; }    /* right alt */
         if (sc == 0xB8) { alt_down = 0; return; }
-        if (sc == 0x5B || sc == 0x5C) { gui_down = 1; return; }   /* win keys */
-        if (sc == 0xDB || sc == 0xDC) { gui_down = 0; return; }
-        return;                                             /* other extended */
+        if (sc == 0x5B || sc == 0x5C) {                          /* win keys */
+            if (!gui_down) {
+                if (!shift_down && !ctrl_down && !alt_down) gui_tap = 1;
+                else gui_tap = 0;
+            }
+            gui_down = 1;
+            return;
+        }
+        if (sc == 0xDB || sc == 0xDC) {                          /* win release */
+            int tap = gui_tap;
+
+            gui_tap = 0;
+            gui_down = 0;
+            if (tap) launcher_toggle();
+            return;
+        }
+        gui_tap = 0;                 /* any other extended key breaks the tap */
+        if (launcher_open) (void)launcher_ext_key(sc);
+        return;                                               /* other extended */
     }
 
-    if (sc == 0x2A || sc == 0x36) { shift_down = 1; return; }
+    if (sc == 0x2A || sc == 0x36) { shift_down = 1; gui_tap = 0; return; }
     if (sc == 0xAA || sc == 0xB6) { shift_down = 0; return; }
-    if (sc == 0x1D) { ctrl_down = 1; return; }
+    if (sc == 0x1D) { ctrl_down = 1; gui_tap = 0; return; }
     if (sc == 0x9D) { ctrl_down = 0; return; }
-    if (sc == 0x38) { alt_down = 1; return; }                /* left alt */
+    if (sc == 0x38) { alt_down = 1; gui_tap = 0; return; }      /* left alt */
     if (sc == 0xB8) { alt_down = 0; return; }
     if (sc & 0x80) return;                  /* key release */
 
-    /* CTRL+SHIFT+ALT+WIN+J: hard shutdown, not a reboot */
-    if (sc == 0x24 && shift_down && ctrl_down && alt_down && gui_down) {
-        slog("[kernel] ctrl+shift+alt+win+j -> power off\n");
-        poweroff();
-    }
-
-    if (sc == 0x01) {                       /* ESC halts */
+    if (sc == 0x01) {                       /* ESC closes launcher, else halts */
+        if (launcher_open) { launcher_close(); return; }
         slog("[kernel] halted by ESC\n");
         fb_rect(0, bi->fb_height - 90, bi->fb_width, 90, fb_rgb(50, 40, 0));
         text_color = fb_rgb(255, 210, 130);
@@ -4765,6 +4939,13 @@ static void kbd_key(UINT8 sc)
     if (shift_down) {
         if (KBD_SHIFT[sc]) c = KBD_SHIFT[sc];
         else if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+    }
+    gui_tap = 0;                    /* a real key press cancels a Win tap */
+
+    /* CTRL+SHIFT+ALT+WIN+J: hard shutdown, not a reboot */
+    if (sc == 0x24 && shift_down && ctrl_down && alt_down && gui_down) {
+        slog("[kernel] ctrl+shift+alt+win+j -> power off\n");
+        poweroff();
     }
 
     if (ctrl_down && (c == 'r' || c == 'R')) {
@@ -4783,6 +4964,16 @@ static void kbd_key(UINT8 sc)
             : : : "rax", "rcx", "rdx", "cc");
     }
 
+    if (gui_down) {                         /* Win+key combo: don't type into apps */
+        gui_tap = 0;
+        return;
+    }
+
+    if (launcher_open) {                    /* typing searches the launcher */
+        launcher_kbd(sc, c);
+        return;
+    }
+
     if (focused == APP_BROWSER) {           /* typing goes to the browser URL bar */
         browser_kbd(sc, c);
         return;
@@ -4791,6 +4982,7 @@ static void kbd_key(UINT8 sc)
         wifi_kbd(sc, c);
         return;
     }
+    if (focused == APP_SETTINGS) return;    /* settings is mouse driven */
     if (focused != APP_TERM) return;        /* no focused app */
 
     if (sc == 0x0E) {                       /* backspace edits the line */
@@ -4883,7 +5075,11 @@ void kmain(BOOT_INFO *info)
      * then the desktop is drawn once */
     gfx_init();
     boot_splash();
+    slog("[gfx] font ");
+    slog_dec((UINT64)GLYPH_COUNT);
+    slog(" glyphs (uppercase + lowercase)\n");
     wins[APP_TERM].open = 1;
+    wm_open_seq[APP_TERM] = ++wm_open_counter;
     focused = APP_TERM;
     desktop_draw();
 

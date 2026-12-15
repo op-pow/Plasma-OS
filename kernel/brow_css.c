@@ -95,16 +95,6 @@ static int css_parse_color(const char *s, UINT32 *out)
         }
         return 0;
     }
-    static const struct { const char *n; UINT32 c; } names[] = {
-        {"black", 0x000000}, {"white", 0xFFFFFF}, {"red", 0xFF0000}, {"green", 0x008000},
-        {"blue", 0x0000FF}, {"yellow", 0xFFFF00}, {"cyan", 0x00FFFF}, {"aqua", 0x00FFFF},
-        {"magenta", 0xFF00FF}, {"fuchsia", 0xFF00FF}, {"gray", 0x808080}, {"grey", 0x808080},
-        {"silver", 0xC0C0C0}, {"maroon", 0x800000}, {"olive", 0x808000}, {"lime", 0x00FF00},
-        {"navy", 0x000080}, {"purple", 0x800080}, {"teal", 0x008080}, {"orange", 0xFFA500},
-        {"pink", 0xFFC0CB}, {"brown", 0xA52A2A}, {"gold", 0xFFD700}, {"indigo", 0x4B0082},
-        {"violet", 0xEE82EE}, {"lightgray", 0xD3D3D3}, {"lightgrey", 0xD3D3D3},
-        {"darkgray", 0xA9A9A9}, {"darkgrey", 0xA9A9A9}, {"transparent", 0xFFFFFF},
-    };
     char nm[24];
 
     int i = 0;
@@ -120,12 +110,37 @@ static int css_parse_color(const char *s, UINT32 *out)
     if (b_streq(nm, "transparent") || b_streq(nm, "none") || b_streq(nm, "inherit") ||
         b_streq(nm, "initial") || b_streq(nm, "unset"))
         return 0;
-    for (UINT32 k = 0; k < sizeof(names) / sizeof(names[0]); k++) {
-        if (b_streq(nm, names[k].n)) {
-            *out = fb_rgb((UINT8)(names[k].c >> 16), (UINT8)((names[k].c >> 8) & 0xFF), (UINT8)(names[k].c & 0xFF));
-            return 1;
-        }
-    }
+    UINT32 rgb;
+    int ok = 1;
+
+    if (b_streq(nm, "black")) rgb = 0x000000;
+    else if (b_streq(nm, "white")) rgb = 0xFFFFFF;
+    else if (b_streq(nm, "red")) rgb = 0xFF0000;
+    else if (b_streq(nm, "green")) rgb = 0x008000;
+    else if (b_streq(nm, "blue")) rgb = 0x0000FF;
+    else if (b_streq(nm, "yellow")) rgb = 0xFFFF00;
+    else if (b_streq(nm, "cyan") || b_streq(nm, "aqua")) rgb = 0x00FFFF;
+    else if (b_streq(nm, "magenta") || b_streq(nm, "fuchsia")) rgb = 0xFF00FF;
+    else if (b_streq(nm, "gray") || b_streq(nm, "grey")) rgb = 0x808080;
+    else if (b_streq(nm, "silver")) rgb = 0xC0C0C0;
+    else if (b_streq(nm, "maroon")) rgb = 0x800000;
+    else if (b_streq(nm, "olive")) rgb = 0x808000;
+    else if (b_streq(nm, "lime")) rgb = 0x00FF00;
+    else if (b_streq(nm, "navy")) rgb = 0x000080;
+    else if (b_streq(nm, "purple")) rgb = 0x800080;
+    else if (b_streq(nm, "teal")) rgb = 0x008080;
+    else if (b_streq(nm, "orange")) rgb = 0xFFA500;
+    else if (b_streq(nm, "pink")) rgb = 0xFFC0CB;
+    else if (b_streq(nm, "brown")) rgb = 0xA52A2A;
+    else if (b_streq(nm, "gold")) rgb = 0xFFD700;
+    else if (b_streq(nm, "indigo")) rgb = 0x4B0082;
+    else if (b_streq(nm, "violet")) rgb = 0xEE82EE;
+    else if (b_streq(nm, "lightgray") || b_streq(nm, "lightgrey")) rgb = 0xD3D3D3;
+    else if (b_streq(nm, "darkgray") || b_streq(nm, "darkgrey")) rgb = 0xA9A9A9;
+    else { ok = 0; rgb = 0; }
+    if (!ok) return 0;
+    *out = fb_rgb((UINT8)(rgb >> 16), (UINT8)((rgb >> 8) & 0xFF), (UINT8)(rgb & 0xFF));
+    return 1;
     return 0;
 }
 
