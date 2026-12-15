@@ -19,6 +19,8 @@ import shutil
 import subprocess
 import sys
 import time
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -41,9 +43,51 @@ def black_fraction(path):
         return sum(1 for p in rgb.get_flattened_data() if p == (0, 0, 0)) / total
 
 
+BROWSER_PAGE = b"""<!doctype html><html><head><title>Test</title></head><body>
+<h1>Hello Browser</h1>
+<p>This page was served over HTTP to the PlasmaOS browser.</p>
+<h2>List</h2>
+<ul><li>First item<li>Second item<li>Third item</ul>
+<p>Wrapped paragraph: the quick brown fox jumps over the lazy dog while the
+PlasmaOS kernel renders text from HTML with a tiny 5x7 font.</p>
+</body></html>"""
+
+BROWSER_LONG = b"""<!doctype html><html><body>
+<h1>Long Page</h1>
+""" + b"".join(
+    b"<p>Paragraph %d: scrolling with the mouse wheel should move this text up.</p>" % i
+    for i in range(1, 70)
+) + b"</body></html>"
+
+
+class BrowserHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/long"):
+            body = BROWSER_LONG
+        else:
+            body = BROWSER_PAGE
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def start_browser_server():
+    srv = ThreadingHTTPServer(("0.0.0.0", 0), BrowserHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, srv.server_address[1]
+
+
 def main():
     if not (BUILD / "BOOTX64.EFI").exists():
         sys.exit("build/BOOTX64.EFI missing - run make")
+    browser_srv, bport = start_browser_server()
+    burl = f"http://10.0.2.2:{bport}"
 
     subprocess.run([str(ROOT / "scripts" / "mkesp.sh")], check=True,
                    stdout=subprocess.DEVNULL)
@@ -57,7 +101,8 @@ def main():
         "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
         "-drive", f"if=pflash,format=raw,file={VARS}",
         "-drive", f"format=raw,file={BUILD / 'plasma-esp.img'}",
-        "-net", "none", "-device", "VGA,edid=on,xres=1920,yres=1080",
+        "-netdev", "user,id=n0", "-device", "e1000,netdev=n0",
+        "-device", "VGA,edid=on,xres=1920,yres=1080",
         "-device", "virtio-tablet-pci", "-display", "none",
         "-serial", f"file:{SERIAL}",
         "-qmp", f"unix:{SOCK},server=on,wait=off",
@@ -216,7 +261,90 @@ def main():
         with Image.open(back_ppm) as img:
             back_size = img.size
 
+        print(f"opening the web browser (browse {burl}/)")
+        type_text(qmp, f"browse {burl}/\n", delay=0.05)
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            if f"[browser] GET {burl}/ -> 200" in SERIAL.read_text(errors="replace"):
+                break
+            time.sleep(0.2)
+        time.sleep(0.8)
+        b1_ppm = BUILD / "kernel-browser1.ppm"
+        qmp.screendump(b1_ppm)
+        Image.open(b1_ppm).save(BUILD / "kernel-browser1.png")
+
+        print("navigating to the long page from the address bar")
+        type_text(qmp, f"{burl}/long\n", delay=0.05)
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            if f"[browser] GET {burl}/long -> 200" in SERIAL.read_text(errors="replace"):
+                break
+            time.sleep(0.2)
+        time.sleep(0.8)
+        print("scrolling the browser page with the wheel")
+        before_scroll = SERIAL.read_text(errors="replace")
+        for _ in range(5):
+            qmp.cmd("input-send-event", {"events": [
+                {"type": "btn", "data": {"down": True, "button": "wheel-down"}},
+                {"type": "btn", "data": {"down": False, "button": "wheel-down"}}]})
+            time.sleep(0.06)
+        time.sleep(0.8)
+        b2_ppm = BUILD / "kernel-browser2.ppm"
+        qmp.screendump(b2_ppm)
+        Image.open(b2_ppm).save(BUILD / "kernel-browser2.png")
+        after_scroll = SERIAL.read_text(errors="replace")
+
+        print("switching apps with the taskbar (terminal / browser / close)")
+        click_px(266, 1052)          # taskbar TERMINAL
+        time.sleep(0.6)
+        click_px(410, 1052)          # taskbar BROWSER
+        time.sleep(0.6)
+        click_px(1738, 102)          # browser close box -> terminal
+        time.sleep(0.6)
+        print("https error path")
+        type_text(qmp, "browse https://example.com/\n", delay=0.05)
+        time.sleep(1.5)
+
+        print("wifi app: scan, open join, wpa2 dialog, enterprise dialog, persistence")
+        click_px(560, 1052)          # taskbar WIFI
+        time.sleep(1.0)
+        w1_ppm = BUILD / "kernel-wifi1.ppm"
+        qmp.screendump(w1_ppm)
+        Image.open(w1_ppm).save(BUILD / "kernel-wifi1.png")
+        scans_a = SERIAL.read_text(errors="replace").count("[wifi] scan ")
+        time.sleep(2.5)
+        scans_b = SERIAL.read_text(errors="replace").count("[wifi] scan ")
+        click_px(500, 195)           # row 0: first 5 GHz network (open)
+        time.sleep(0.8)
+        w2_ppm = BUILD / "kernel-wifi2.ppm"
+        qmp.screendump(w2_ppm)
+        Image.open(w2_ppm).save(BUILD / "kernel-wifi2.png")
+        click_px(500, 251)           # row 1: WPA2 network
+        time.sleep(0.6)
+        type_text(qmp, "abc\n", delay=0.05)
+        time.sleep(0.5)
+        type_text(qmp, "correcthorse\n", delay=0.05)
+        time.sleep(0.8)
+        click_px(500, 363)           # row 3: enterprise network
+        time.sleep(0.6)
+        type_text(qmp, "alice", delay=0.05)
+        qmp.hmp("sendkey tab")
+        time.sleep(0.2)
+        type_text(qmp, "business123\n", delay=0.05)
+        time.sleep(0.8)
+        w3_ppm = BUILD / "kernel-wifi3.ppm"
+        qmp.screendump(w3_ppm)
+        Image.open(w3_ppm).save(BUILD / "kernel-wifi3.png")
+        click_px(1738, 102)          # wifi close box
+        time.sleep(0.8)
+        click_px(560, 1052)          # reopen wifi app
+        time.sleep(1.2)
+        w4_ppm = BUILD / "kernel-wifi4.ppm"
+        qmp.screendump(w4_ppm)
+        Image.open(w4_ppm).save(BUILD / "kernel-wifi4.png")
+
         qmp.cmd("quit")
+        browser_srv.shutdown()
     finally:
         try:
             qemu.wait(timeout=15)
@@ -244,6 +372,54 @@ def main():
 
     vfs_readme = vfs_matches("README.MD", "/README.MD")
     vfs_nested = vfs_matches("EFI/BOOT/BOOTX64.EFI", "/EFI/BOOT/BOOTX64.EFI")
+
+    m_b = re.search(re.escape(f"[browser] GET {burl}/ -> 200, ") + r"(\d+) bytes, (\d+) lines", serial)
+    browser_loaded = bool(m_b) and int(m_b.group(1)) == len(BROWSER_PAGE) and int(m_b.group(2)) >= 5
+    m_bl = re.search(re.escape(f"[browser] GET {burl}/long -> 200, ") + r"(\d+) bytes, (\d+) lines", serial)
+    browser_nav = (f"[browser] enter {burl}/long" in serial and bool(m_bl))
+    browser_scrolled = ("[browser] scroll -> " in after_scroll and after_scroll != before_scroll)
+    browser_switch = ("[wm] taskbar -> terminal" in serial and "[wm] browser close" in serial)
+    browser_https_err = "https://example.com/ -> error 2" in serial
+
+    wifi_scanned = scans_b > scans_a and scans_a >= 1
+    wifi_open_join = '[wifi] connect "PlasmaGuest" (open) -> connected' in serial
+    wifi_wpa2 = ('[wifi] prompt wpa2 "HomeNet"' in serial and
+                 "[wifi] password too short" in serial and
+                 '[wifi] connect "HomeNet" (wpa2) -> connected' in serial)
+    wifi_ent = ('[wifi] prompt enterprise "CorpNet"' in serial and
+                '[wifi] connect "CorpNet" (enterprise) -> connected' in serial)
+    wifi_persist = ('[wm] wifi close' in serial and
+                    "[wifi] connection kept in background" in serial and
+                    '[wifi] open, connected to "CorpNet"' in serial)
+
+    def wifi_warning_pixels():
+        if not (BUILD / "kernel-wifi1.png").exists():
+            return False
+        with Image.open(BUILD / "kernel-wifi1.png") as img:
+            rgb = img.convert("RGB")
+            amber = 0
+            for y in range(150, 920, 2):
+                for x in range(180, 1740, 2):
+                    r, g, b = rgb.getpixel((x, y))
+                    if r > 200 and 130 < g < 230 and b < 130:
+                        amber += 1
+            return amber > 100
+
+    def browser_pixels():
+        if not (BUILD / "kernel-browser1.png").exists():
+            return False
+        with Image.open(BUILD / "kernel-browser1.png") as img:
+            rgb = img.convert("RGB")
+            # page viewport around the middle of the window: light background + dark text
+            light = dark = 0
+            for y in range(220, 900, 2):
+                for x in range(200, 1700, 2):
+                    r, g, b = rgb.getpixel((x, y))
+                    if r > 220 and g > 220 and b > 220:
+                        light += 1
+                    elif r < 80 and g < 80 and b < 120:
+                        dark += 1
+            return light > 5000 and dark > 150
 
     m_splash = re.search(r"\[boot\] splash done (\d+) frames", serial)
     splash_ran = ("[boot] splash: spinning CD, 4s" in serial and bool(m_splash)
@@ -293,6 +469,18 @@ def main():
         ("monitor mode read from the firmware: 1920x1080", "[kernel] entry reached, monitor mode 1920x1080" in serial),
         ("own modeset: 1920x1080x32 through bochs dispi", "[gfx] own modeset 1920x1080x32" in serial),
         ("backbuffer for the compositor", "[gfx] backbuffer" in serial),
+        ("e1000 nic found with QEMU user networking", "[net] e1000" in serial and "link up" in serial),
+        ("browser fetched and rendered the test page over HTTP", browser_loaded and browser_pixels()),
+        ("browser address bar navigated to a second page", browser_nav),
+        ("browser wheel scrolled the long page", browser_scrolled),
+        ("taskbar switched apps and browser close returned to terminal", browser_switch),
+        ("browser reports https as unsupported (no TLS)", browser_https_err),
+        ("wifi app scans continuously and flags 2.4 GHz networks with a warning",
+         wifi_scanned and wifi_warning_pixels()),
+        ("wifi joins an open 5 GHz network on click", wifi_open_join),
+        ("wifi asks for a WPA2 password (rejects short, accepts valid)", wifi_wpa2),
+        ("wifi enterprise asks for username + password", wifi_ent),
+        ("wifi connection survives closing and reopening the app", wifi_persist),
         ("4 s spinning-CD boot splash ran", splash_ran),
         ("splash frames show a silver disc that rotates", splash_spin()),
         ("ps/2 mouse moved the cursor", "[mouse] moved after" in serial),

@@ -178,7 +178,7 @@ if (Test-Path -LiteralPath $dataImg) {
     $qemuArgs += @('-drive', "format=raw,file=$(Q $dataImg),if=ide,index=1")
 }
 $qemuArgs += @('-device', 'virtio-tablet-pci')
-$qemuArgs += @('-net', 'none', '-vga', 'std')
+$qemuArgs += @('-netdev', 'user,id=n0', '-device', 'e1000,netdev=n0', '-vga', 'std')
 if ($Nographic) { $qemuArgs += '-nographic' }
 else { $qemuArgs += @('-display', 'gtk') }
 if ($ExtraArgs) { $qemuArgs += $ExtraArgs }

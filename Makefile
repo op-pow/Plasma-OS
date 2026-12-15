@@ -29,7 +29,7 @@ KERNEL_BLOB = $(BUILD)/kernel_blob.c
 
 all: $(EFI)
 
-$(KERNEL_BLOB): kernel/kernel.c kernel/ap.S kernel/link.ld scripts/mkkernel.sh scripts/embed.py $(wildcard include/*.h)
+$(KERNEL_BLOB): $(wildcard kernel/*.c) $(wildcard kernel/*.h) kernel/ap.S kernel/link.ld scripts/mkkernel.sh scripts/embed.py $(wildcard include/*.h)
 	@mkdir -p $(BUILD)
 	./scripts/mkkernel.sh
 

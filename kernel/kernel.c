@@ -184,6 +184,8 @@ static const UINT8 FONT[][5] = {
     { 0x00, 0x07, 0x00, 0x00, 0x00 }, /* ' */
     { 0x20, 0x50, 0x48, 0x44, 0x20 }, /* ! */
     { 0x42, 0x25, 0x18, 0x25, 0x42 }, /* * */
+    { 0x36, 0x49, 0x55, 0x22, 0x50 }, /* & */
+    { 0x00, 0x07, 0x00, 0x07, 0x00 }, /* " */
 };
 
 #define GLYPH_COUNT ((int)(sizeof FONT / sizeof FONT[0]))
@@ -217,6 +219,8 @@ static int glyph_index(char c)
     case '\'': return 50;
     case '!': return 51;
     case '*': return 52;
+    case '&': return 53;
+    case '"': return 54;
     default:  return 36;
     }
 }
@@ -269,6 +273,24 @@ static int win_min;                 /* 1 = minimized */
 static int win_max;                 /* 1 = maximized */
 static int win_drag, drag_btn_prev, drag_off_x, drag_off_y;
 static int mouse_btn;               /* left button, from ps/2 or virtio tablet */
+static int active_app;              /* 0 = terminal, 1 = browser */
+
+static void browser_draw_window(void);
+static void browser_rect(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h);
+static void browser_open(void);
+static void browser_kbd(UINT8 sc, char c);
+static void browser_scroll(int delta);
+static void browser_reflow(void);
+static void browser_repaint_if_needed(void);
+static void input_wheel(int wheel);
+static void wifi_draw_window(void);
+static void wifi_open(void);
+static void wifi_kbd(UINT8 sc, char c);
+static void wifi_click(int mx, int my);
+static void wifi_scroll_by(int delta);
+static void wifi_poll(void);
+static void wifi_relayout(void);
+static int wifi_is_connected(void);
 
 static int win_visible(void)
 {
@@ -332,6 +354,22 @@ static void taskbar_term_btn(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
     *x = 196;
     *y = bi->fb_height - PANEL_H + 8;
     *w = 140;
+    *h = PANEL_H - 16;
+}
+
+static void taskbar_browser_btn(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
+{
+    *x = 344;
+    *y = bi->fb_height - PANEL_H + 8;
+    *w = 150;
+    *h = PANEL_H - 16;
+}
+
+static void taskbar_wifi_btn(UINT32 *x, UINT32 *y, UINT32 *w, UINT32 *h)
+{
+    *x = 500;
+    *y = bi->fb_height - PANEL_H + 8;
+    *w = 120;
     *h = PANEL_H - 16;
 }
 
@@ -2730,7 +2768,11 @@ static void desktop_draw(void)
     fb_rect(0, h - PANEL_H, w, 2, fb_rgb(0, 190, 255));
     fb_rect(0, h - PANEL_H + 2, w, PANEL_H - 2, fb_rgb(16, 16, 38));
 
-    if (win_visible()) {
+    if (active_app == 1) {
+        browser_draw_window();
+    } else if (active_app == 2) {
+        wifi_draw_window();
+    } else if (win_visible()) {
         /* terminal window: soft border, title bar, accent line, body */
         term_rect(&tx, &ty, &tw, &th);
         fb_rect(tx - 4, ty - 4, tw + 8, th + 8, fb_rgb(18, 18, 44));
@@ -2781,19 +2823,20 @@ static void panel_text(void)
     text_color = fb_rgb(190, 220, 255);
     print("PLASMA OS");
 
-    /* terminal app button: lit while the window is open and not minimized */
-    taskbar_term_btn(&bx, &by, &bw, &bh);
+    /* terminal app button: lit while the terminal is the visible app */
     {
-        UINT32 edge = win_visible() ? fb_rgb(0, 190, 255) : fb_rgb(60, 72, 108);
-        UINT32 body = win_visible() ? fb_rgb(30, 30, 70) : fb_rgb(22, 22, 46);
+        int lit = active_app == 0 && win_visible();
+        UINT32 edge = lit ? fb_rgb(0, 190, 255) : fb_rgb(60, 72, 108);
+        UINT32 body = lit ? fb_rgb(30, 30, 70) : fb_rgb(22, 22, 46);
 
+        taskbar_term_btn(&bx, &by, &bw, &bh);
         fb_rect(bx, by, bw, 2, edge);
         fb_rect(bx, by + bh - 2, bw, 2, edge);
         fb_rect(bx, by, 2, bh, edge);
         fb_rect(bx + bw - 2, by, 2, bh, edge);
         fb_rect(bx + 2, by + 2, bw - 4, bh - 4, body);
         /* little terminal icon: box with a prompt chevron */
-        fb_rect(bx + 12, by + 11, 18, 14, win_visible() ? fb_rgb(160, 220, 255) : fb_rgb(90, 100, 140));
+        fb_rect(bx + 12, by + 11, 18, 14, lit ? fb_rgb(160, 220, 255) : fb_rgb(90, 100, 140));
         fb_rect(bx + 14, by + 13, 14, 10, body);
         fb_rect(bx + 16, by + 16, 2, 2, edge);
         fb_rect(bx + 18, by + 18, 2, 2, edge);
@@ -2802,8 +2845,60 @@ static void panel_text(void)
         cur_x = bx + 38;
         cur_y = by + 13;
         text_scale = 2;
-        text_color = win_visible() ? fb_rgb(220, 235, 255) : fb_rgb(120, 132, 168);
+        text_color = lit ? fb_rgb(220, 235, 255) : fb_rgb(120, 132, 168);
         print("TERMINAL");
+
+        /* browser app button: lit while the browser is the active app */
+        lit = active_app == 1;
+        edge = lit ? fb_rgb(0, 190, 255) : fb_rgb(60, 72, 108);
+        body = lit ? fb_rgb(30, 30, 70) : fb_rgb(22, 22, 46);
+        taskbar_browser_btn(&bx, &by, &bw, &bh);
+        fb_rect(bx, by, bw, 2, edge);
+        fb_rect(bx, by + bh - 2, bw, 2, edge);
+        fb_rect(bx, by, 2, bh, edge);
+        fb_rect(bx + bw - 2, by, 2, bh, edge);
+        fb_rect(bx + 2, by + 2, bw - 4, bh - 4, body);
+        /* little globe icon: box with meridians */
+        fb_rect(bx + 12, by + 11, 18, 14, lit ? fb_rgb(160, 220, 255) : fb_rgb(90, 100, 140));
+        fb_rect(bx + 13, by + 16, 16, 2, body);
+        fb_rect(bx + 14, by + 13, 2, 10, body);
+        fb_rect(bx + 26, by + 13, 2, 10, body);
+        fb_rect(bx + 14, by + 12, 14, 12, lit ? fb_rgb(160, 220, 255) : fb_rgb(90, 100, 140));
+        fb_rect(bx + 15, by + 13, 12, 10, body);
+        fb_rect(bx + 13, by + 17, 16, 2, lit ? fb_rgb(160, 220, 255) : fb_rgb(90, 100, 140));
+        fb_rect(bx + 20, by + 13, 2, 10, lit ? fb_rgb(160, 220, 255) : fb_rgb(90, 100, 140));
+
+        cur_x = bx + 42;
+        cur_y = by + 13;
+        text_scale = 2;
+        text_color = lit ? fb_rgb(220, 235, 255) : fb_rgb(120, 132, 168);
+        print("BROWSER");
+
+        /* wifi app button: green accent while a network stays connected */
+        {
+            int wconn = wifi_is_connected();
+            int wlit = active_app == 2;
+            UINT32 wedge = wlit ? fb_rgb(0, 190, 255)
+                                : (wconn ? fb_rgb(70, 230, 140) : fb_rgb(60, 72, 108));
+            UINT32 wbody = wlit ? fb_rgb(30, 30, 70) : fb_rgb(22, 22, 46);
+
+            taskbar_wifi_btn(&bx, &by, &bw, &bh);
+            fb_rect(bx, by, bw, 2, wedge);
+            fb_rect(bx, by + bh - 2, bw, 2, wedge);
+            fb_rect(bx, by, 2, bh, wedge);
+            fb_rect(bx + bw - 2, by, 2, bh, wedge);
+            fb_rect(bx + 2, by + 2, bw - 4, bh - 4, wbody);
+            /* little wifi icon: dot + two arcs */
+            fb_rect(bx + 19, by + 22, 4, 4, wedge);
+            fb_rect(bx + 15, by + 18, 12, 2, wedge);
+            fb_rect(bx + 12, by + 14, 18, 2, wedge);
+            cur_x = bx + 40;
+            cur_y = by + 13;
+            text_scale = 2;
+            text_color = wlit ? fb_rgb(220, 235, 255)
+                              : (wconn ? fb_rgb(160, 245, 195) : fb_rgb(120, 132, 168));
+            print("WIFI");
+        }
     }
 
     clock_text(clock);
@@ -2906,7 +3001,7 @@ static void window_repaint(void)
 {
     cursor_restore();
     desktop_draw();
-    console_redraw();
+    if (active_app == 0) console_redraw();
     panel_text();
     cursor_draw();
     gfx_present();
@@ -2923,12 +3018,50 @@ static void window_mouse_update(void)
     if (pressed) {
         UINT32 bx, by, bw, bh;
 
+        taskbar_browser_btn(&bx, &by, &bw, &bh);
+        if (mouse_x >= (int)bx && mouse_x < (int)(bx + bw) &&
+            mouse_y >= (int)by && mouse_y < (int)(by + bh)) {
+            if (active_app != 1) {
+                active_app = 1;
+                browser_open();
+                console_dirty = 0;
+                slog("[wm] browser open\n");
+                window_repaint();
+            } else {
+                slog("[wm] browser -> ignored\n");
+            }
+            drag_btn_prev = mouse_btn;
+            return;
+        }
+
+        taskbar_wifi_btn(&bx, &by, &bw, &bh);
+        if (mouse_x >= (int)bx && mouse_x < (int)(bx + bw) &&
+            mouse_y >= (int)by && mouse_y < (int)(by + bh)) {
+            if (active_app != 2) {
+                active_app = 2;
+                wifi_open();
+                console_dirty = 0;
+                slog("[wm] wifi open\n");
+                window_repaint();
+            } else {
+                slog("[wm] wifi -> ignored\n");
+            }
+            drag_btn_prev = mouse_btn;
+            return;
+        }
+
         taskbar_term_btn(&bx, &by, &bw, &bh);
         if (mouse_x >= (int)bx && mouse_x < (int)(bx + bw) &&
             mouse_y >= (int)by && mouse_y < (int)(by + bh)) {
             /* taskbar terminal: open if closed, restore if minimized,
              * do nothing when it is already normal or maximized */
-            if (!win_open) {
+            if (active_app != 0) {
+                active_app = 0;
+                win_open = 1;
+                win_min = 0;
+                slog("[wm] taskbar -> terminal\n");
+                window_repaint();
+            } else if (!win_open) {
                 win_open = 1;
                 win_min = 0;
                 slog("[wm] taskbar -> open\n");
@@ -2944,7 +3077,31 @@ static void window_mouse_update(void)
             return;
         }
 
-        if (win_visible()) {
+        if (active_app == 1 || active_app == 2) {
+            UINT32 tx, ty, tw, th, minx, maxx, closex;
+
+            browser_rect(&tx, &ty, &tw, &th);
+            (void)th;
+            title_btn_rects(tx, ty, tw, &minx, &maxx, &closex);
+            (void)minx; (void)maxx;
+            if (mouse_y >= (int)(ty + 6) && mouse_y < (int)(ty + 28) &&
+                mouse_x >= (int)closex && mouse_x < (int)(closex + 20)) {
+                if (active_app == 2) {
+                    slog("[wm] wifi close\n");
+                    if (wifi_is_connected()) {
+                        slog("[wifi] connection kept in background\n");
+                    }
+                } else {
+                    slog("[wm] browser close\n");
+                }
+                active_app = 0;
+                win_open = 1;
+                win_min = 0;
+                window_repaint();
+            } else if (active_app == 2) {
+                wifi_click(mouse_x, mouse_y);
+            }
+        } else if (win_visible()) {
             UINT32 tx, ty, tw, th, minx, maxx, closex;
 
             term_rect(&tx, &ty, &tw, &th);
@@ -3168,7 +3325,7 @@ static void mouse_feed(UINT8 b)
         mouse_btn = mouse_byte[0] & 1;
         /* with a virtio-tablet both devices see wheel buttons: the tablet
          * reports REL_WHEEL, so the ps/2 copy is dropped to avoid 2x scroll */
-        if (wheel && !vt_ready) console_scroll(wheel);   /* 1 wheel notch = 1 line */
+        if (wheel && !vt_ready) input_wheel(wheel);   /* 1 wheel notch = 1 line */
     }
 }
 
@@ -3264,7 +3421,7 @@ static void virtio_input_event(UINT16 type, UINT16 code, UINT32 value)
             }
         }
     } else if (type == 2) {                      /* EV_REL */
-        if (code == 8 && value) console_scroll((int)value);   /* REL_WHEEL */
+        if (code == 8 && value) input_wheel((int)value);   /* REL_WHEEL */
     } else if (type == 1) {                      /* EV_KEY */
         if (code == 0x110) mouse_btn = value ? 1 : 0;   /* BTN_LEFT */
     }
@@ -3837,8 +3994,10 @@ static void worker_c(void) { slog("[worker] c\n"); for (;;) threads[3].counter++
 static void gfx_relayout(void)
 {
     win_placed = 0;
+    if (active_app == 1) browser_reflow();
+    if (active_app == 2) wifi_relayout();
     desktop_draw();
-    console_redraw();
+    if (active_app == 0) console_redraw();
     panel_text();
     cur_drawn = 0;
     cursor_draw();
@@ -3970,6 +4129,17 @@ static void poweroff(void)
 
     slog("[kernel] power off did not take - halting the CPU\n");
     for (;;) __asm__ __volatile__("cli; hlt");
+}
+
+#include "net.c"
+#include "browser.c"
+#include "wifi.c"
+
+static void input_wheel(int wheel)
+{
+    if (active_app == 2) wifi_scroll_by(wheel);
+    else if (active_app == 1) browser_scroll(wheel);
+    else console_scroll(wheel);
 }
 
 /* ---------------- kernel shell: the terminal's command interpreter ---------------- */
@@ -4181,6 +4351,9 @@ static void sh_help(void)
     console_print("  cat <file>      print a file\n");
     console_print("  history         command history\n");
     console_print("  8ball [q]       magic 8-ball\n");
+    console_print("  browse [url]    open the web browser\n");
+    console_print("  wifi            open the wi-fi app\n");
+    console_print("  fetch <url>     download an http:// page and print it\n");
     console_print("  gtest           flash colours through the screen\n");
     console_print("  mode WxH        set the display mode\n");
     console_print("  poweroff        power the machine off\n");
@@ -4344,11 +4517,55 @@ static void sh_execute(const char *line)
         for (int i = 0; arg[i]; i++) h = h * 31 + (UINT8)arg[i];
         console_print(sh_8ball(h));
         console_putc('\n');
+    } else if (gtest_same(cmd, "wifi")) {
+        active_app = 2;
+        wifi_open();
+        console_dirty = 0;
+        slog("[wm] wifi open\n");
+        wifi_relayout();
+    } else if (gtest_same(cmd, "browse") || gtest_same(cmd, "browser")) {
+        browser_open();
+        active_app = 1;
+        console_dirty = 0;
+        slog("[wm] browser open\n");
+        if (arg[0]) browser_navigate(arg);
+        brow_repaint = 1;
     } else if (gtest_same(cmd, "gtest")) {
         gtest_requested = 1;
     } else if (gtest_same(cmd, "mode")) {
         if (!mode_parse(line)) console_print("usage: mode WxH\n");
         else mode_requested = 1;
+    } else if (gtest_same(cmd, "fetch")) {
+        static UINT8 *fetch_buf;
+        UINT32 got = 0;
+        int status = 0, rc;
+        char final[256];
+
+        if (!fetch_buf) fetch_buf = (UINT8 *)kmalloc_pages(20);
+        if (!arg[0]) {
+            console_print("usage: fetch <http://host/path>\n");
+        } else if (!fetch_buf) {
+            console_print("fetch: out of memory\n");
+        } else {
+            rc = net_http_fetch(arg, fetch_buf, 20 * 4096 - 2, &got, &status, final, (int)sizeof final);
+            console_print("fetch rc=");
+            sh_dec((UINT64)(rc < 0 ? -rc : 0));
+            console_print(" status=");
+            sh_dec((UINT64)status);
+            console_print(" bytes=");
+            sh_dec(got);
+            console_putc('\n');
+            if (rc == 0) {
+                UINT32 n = got > 160 ? 160 : got;
+
+                for (UINT32 i = 0; i < n; i++) {
+                    char c = (char)fetch_buf[i];
+
+                    console_putc((c == '\n' || c == '\r' || c == '\t') ? ' ' : c);
+                }
+                if (got) console_putc('\n');
+            }
+        }
     } else if (gtest_same(cmd, "poweroff")) {
         poweroff();
     } else if (gtest_same(cmd, "reboot")) {
@@ -4431,6 +4648,15 @@ static void kbd_key(UINT8 sc)
             "xor %%rdx, %%rdx\n"
             "div %%rcx\n"
             : : : "rax", "rcx", "rdx", "cc");
+    }
+
+    if (active_app == 1) {                  /* typing goes to the browser URL bar */
+        browser_kbd(sc, c);
+        return;
+    }
+    if (active_app == 2) {                  /* wifi dialog fields */
+        wifi_kbd(sc, c);
+        return;
     }
 
     if (sc == 0x0E) {                       /* backspace edits the line */
@@ -4582,6 +4808,7 @@ void kmain(BOOT_INFO *info)
 
     mouse_init();
     virtio_input_init();
+    net_init();
 
     __asm__ __volatile__("sti");
     slog("[kernel] interrupts enabled\n");
@@ -4606,12 +4833,16 @@ void kmain(BOOT_INFO *info)
             gfx_check_display();
             shell_poll();
             window_mouse_update();
+            browser_repaint_if_needed();
+            wifi_poll();
             if (console_dirty) {
                 console_dirty = 0;
-                cursor_restore();
-                console_redraw();
-                cursor_draw();
-                fb_dirty = 1;
+                if (active_app == 0) {
+                    cursor_restore();
+                    console_redraw();
+                    cursor_draw();
+                    fb_dirty = 1;
+                }
             }
             if (gtest_requested) {
                 gtest_requested = 0;

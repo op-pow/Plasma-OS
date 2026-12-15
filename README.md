@@ -410,6 +410,31 @@ Closed since the first kernel version:
   background under it saved and restored on every move, so it can be lifted and
   redrawn without leaving ghosts; it clips at the screen edges so an absolute
   pointer can reach the last pixel.
+- **Web browser (text/HTML)** - the taskbar `BROWSER` app (or `browse [url]`
+  in the terminal; `fetch <url>` also prints a page) is a real HTTP client and
+  text renderer in the kernel: e1000 NIC driver, ARP, IPv4, UDP/DNS, TCP and
+  HTTP/1.0 `GET` (redirects followed, no TLS/HTTPS, no CSS/JS/images). HTML is
+  parsed to wrapped styled lines (h1-h3, paragraphs, lists, <br>, <hr>,
+  entities; script/style/head skipped) and drawn with the 5x7 font; the address
+  bar is editable (type + Enter), the wheel scrolls the page, and the title-bar
+  close box returns to the terminal. QEMU/VirtualBox user-mode NAT uses
+  10.0.2.15 / gateway 10.0.2.2 / DNS 10.0.2.3; `run-qemu.sh` now passes
+  `-netdev user,id=n0 -device e1000,netdev=n0`. Logs `[net]`/`[browser]` lines
+  (`[browser] GET url -> 200, N bytes, M lines`). Verified with a local HTTP
+  server and real sites (info.cern.ch, neverssl.com, example.com) at
+  1280x800 and 1920x1080.
+- **Wi-Fi app** - the taskbar `WIFI` app (`wifi` command) scans continuously
+  while open and lists networks 5 GHz first, 2.4 GHz below with an amber
+  `! 2.4GHZ - WARNING: SLOWER` tag. Click a network to connect: open networks
+  join immediately, WPA2/WPA3 ask for a password (min 8 chars, masked), and
+  WPA2/WPA3 Enterprise ask for username + password (Tab/click switches fields;
+  Enter or CONNECT submits, CANCEL closes). The connected network moves to the
+  top as a green CONNECTED row and the connection stays active after the app
+  closes; reopening shows it connected at the top with a green taskbar accent.
+  The radio is a virtual backend with 10 built-in test networks covering 5/2.4
+  GHz and open/WPA2/WPA3/enterprise because QEMU and VirtualBox emulate
+  Ethernet NICs, not 802.11 hardware; a real card would also need a chipset
+  driver and a WPA2/WPA3 supplicant. Logs `[wifi]` lines.
 - **Window controls + taskbar app** - the terminal title bar carries three
   boxes: minimize (hides the window), maximize (toggles full screen above the
   taskbar) and close (hides the window and marks it closed). The taskbar

@@ -46,7 +46,8 @@ def main():
         "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
         "-drive", f"if=pflash,format=raw,file={VARS}",
         "-cdrom", str(ISO),
-        "-net", "none", "-vga", "std", "-display", "none",
+        "-netdev", "user,id=n0", "-device", "e1000,netdev=n0",
+        "-vga", "std", "-display", "none",
         "-serial", f"file:{SERIAL}",
         "-qmp", f"unix:{SOCK},server=on,wait=off",
     ]
