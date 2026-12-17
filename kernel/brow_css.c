@@ -937,7 +937,7 @@ static void css_ua_defaults(BNode *n, BStyle *st)
     if (b_streq(t, "div") || b_streq(t, "p") || b_streq(t, "section") || b_streq(t, "article") ||
         b_streq(t, "header") || b_streq(t, "footer") || b_streq(t, "nav") || b_streq(t, "main") ||
         b_streq(t, "aside") || b_streq(t, "ul") || b_streq(t, "ol") || b_streq(t, "li") ||
-        b_streq(t, "table") || b_streq(t, "tr") || b_streq(t, "form") || b_streq(t, "fieldset") ||
+        b_streq(t, "table") || b_streq(t, "tr") || b_streq(t, "form") || b_streq(t, "fieldset") || 
         b_streq(t, "figure") || b_streq(t, "figcaption") || b_streq(t, "dl") || b_streq(t, "dt") ||
         b_streq(t, "dd") || b_streq(t, "address") || b_streq(t, "html") || b_streq(t, "body"))
         st->display = 1;
@@ -965,6 +965,13 @@ static void css_ua_defaults(BNode *n, BStyle *st)
         st->bg = fb_rgb(220, 224, 235); st->has_bg = 1; st->pad_left = 4; st->pad_right = 4;
     }
     if (b_streq(t, "hr")) { st->display = 1; st->margin_top = 8; st->margin_bottom = 8; }
+    if (b_streq(t, "center")) { st->display = 1; st->align = 1; }
+    const char *halign = dom_attr_val(n, "align");
+    if (halign) {
+        if (b_strieq_n(halign, "center", 6)) st->align = 1;
+        else if (b_strieq_n(halign, "right", 5)) st->align = 2;
+        else if (b_strieq_n(halign, "left", 4)) st->align = 0;
+    }
 }
 
 static void css_apply_inline_text(BNode *n, BStyle *st, UINT32 pri, UINT32 *prio)
