@@ -210,6 +210,105 @@ POS_HTML = b"""<!doctype html><html><body style="background-color:#ffffff">
 </body></html>"""
 
 
+
+PROBE_HTML = b"""<!doctype html>
+<html><head><title>Probe</title>
+<style>
+body { background:#f4f6fb; color:#202840; font-size:18px; margin:10px; }
+#wrap { width:700px; margin:0 auto; background:#ffffff; padding:12px; }
+.row { display:flex; gap:12px; align-items:center; }
+.card { width:190px; height:54px; background:#d8e8ff; padding-left:8px; }
+#rel { position:relative; left:40px; top:6px; background:#ffe0a0; width:220px; }
+#abs { position:absolute; left:40px; top:80px; width:120px; height:40px; background:#ff80c0; }
+.tpl { color:#2060b0; }
+</style></head>
+<body>
+<div id="wrap">
+<h1>Probe Page</h1>
+<div class="row"><div class="card">Card A</div><div class="card">Card B</div><div class="card">Card C</div></div>
+<div id="rel">Relative box</div>
+<div id="abs">Abs box</div>
+<p id="js1">waiting</p>
+<p id="js2">waiting</p>
+<p id="js3">waiting</p>
+<p id="js4">waiting</p>
+<button id="btn" onclick="clicked()">Run JS</button>
+<div style="position:relative;height:90px;background:#e0f0ff;margin-top:8px">
+  <div id="abs2" style="position:absolute;left:20px;top:10px;width:110px;height:28px;background:#ff9900">AbsRel</div>
+</div>
+<div style="padding:8px;background:#d0f0d0">Padded block<br>line two</div>
+</div>
+<script>
+console.log('PROBE start');
+var half = 1 / 2;
+var math = Math.round(12.345 * 100) / 100;
+var pi = Math.floor(Math.PI * 100) / 100;
+console.log('PROBE nums', half, math, pi, 0.1 + 0.2);
+const name = 'Plasma';
+let tpl = `hello ${name} ${2 + 3}`;
+console.log('PROBE tpl', tpl);
+class Counter {
+  constructor(start) { this.n = start || 0; }
+  inc(by) { this.n += by || 1; return this.n; }
+}
+var c = new Counter(5);
+console.log('PROBE class', c.inc(), c.inc(3));
+var caught = 'none';
+try { throw new Error('boom'); } catch (e) { caught = e.message; } finally { caught += '+fin'; }
+console.log('PROBE try', caught);
+var out = '';
+switch (2) { case 1: out='one'; break; case 2: out='two'; break; default: out='other'; }
+console.log('PROBE switch', out);
+var sum = 0;
+for (var x of [1, 2, 3, 4]) sum += x;
+console.log('PROBE forof', sum);
+var obj = { a: 1, b: 2, c: 3 };
+console.log('PROBE keys', Object.keys(obj).join(','), JSON.stringify(obj));
+var arr = [1, 2, 3, 4, 5];
+var mapped = arr.map(v => v * 2).filter(v => v > 4).reduce((a, b) => a + b, 0);
+console.log('PROBE arr', mapped);
+function sumAll(...xs) { return xs.reduce((a, b) => a + b, 0); }
+var base = { x: 1, y: 2 };
+var copy = { ...base, z: 3 };
+var inkeys = [];
+for (var ik in base) inkeys.push(ik);
+console.log('PROBE rest', sumAll(1, 2, 3, 4), JSON.stringify(copy), inkeys.join(','), [...arr].length);
+var sp = [1, 2, 3, 4];
+var removed = sp.splice(1, 2, 9);
+console.log('PROBE methods', removed.join(','), sp.join(','), [1,2,3].fill(7,1).join(','), Array.from('abc').join('-'));
+console.log('PROBE methods2', (12.345).toFixed(2), Math.trunc(3.9), 'hello'.at(-1), String.fromCharCode(80, 79));
+localStorage.setItem('probeKey', 'storeVal');
+console.log('PROBE storage', localStorage.getItem('probeKey'));
+const { a, b } = obj;
+const [p1, p2] = [10, 20];
+console.log('PROBE destr', a, b, p1, p2);
+function greet(who = 'world') { return 'hi ' + who; }
+console.log('PROBE default', greet(), greet('ada'));
+var s = 'abc';
+console.log('PROBE str', s.padStart(5, '-'), 'a,b,c'.split(',').reverse().join('|'));
+document.getElementById('js1').textContent = tpl;
+document.getElementById('js2').textContent = 'class=' + c.n + ' try=' + caught;
+document.getElementById('js3').textContent = 'arr=' + mapped;
+document.getElementById('js4').textContent = 'objkeys=' + Object.keys(obj).join(',');
+async function loadData() {
+  const r = await fetch('/data.txt');
+  const t = await r.text();
+  console.log('PROBE fetch await', r.status, t);
+}
+loadData();
+fetch('/data.txt').then(r => r.text()).then(t => console.log('PROBE fetch then', t));
+Promise.resolve(42).then(v => console.log('PROBE promise', v + 1));
+console.log('PROBE more', [1,2,3].at(-1), 'a-b-c'.split('-').lastIndexOf('b'), Math.trunc(-3.9), (0.5).toFixed(2));
+console.log('PROBE regex', /^\d+$/.test('12345'), /^[a-z]+$/.test('abc'), /foo/.test('barfoo'), /x+/.exec('axxxb')[0], 'hello123'.match(/\d+/)[0], 'abc'.search(/b/));
+console.log('PROBE regex2', new RegExp('a+b').test('xaab'), 'a1b22'.replace(/\d+/g, '#'), 'foo'.replace(/o/g, '0'));
+function clicked() {
+  document.getElementById('js1').textContent = 'clicked ok';
+  console.log('PROBE clicked');
+}
+</script>
+</body></html>
+"""
+
 class BrowserHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/pic.png":
@@ -232,6 +331,22 @@ class BrowserHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(IMG_HTML)))
             self.end_headers()
             self.wfile.write(IMG_HTML)
+            return
+        if self.path == "/data.txt":
+            body = b"hello-fetch"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/probe.html":
+            body = PROBE_HTML
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         if self.path == "/eng.css":
             body = ENG_CSS
@@ -700,6 +815,18 @@ def main():
             time.sleep(0.2)
         time.sleep(0.8)
 
+        print("modern HTML/CSS/JS page: flex layout, classes, template literals, builtins")
+        type_text(qmp, f"{burl}/probe.html\n", delay=0.05)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if f"[browser] GET {burl}/probe.html -> 200" in SERIAL.read_text(errors="replace"):
+                break
+            time.sleep(0.2)
+        time.sleep(1.0)
+        probe_ppm = BUILD / "kernel-probe.ppm"
+        qmp.screendump(probe_ppm)
+        Image.open(probe_ppm).save(BUILD / "kernel-probe.png")
+
         print("wifi app: scan, open join, wpa2 dialog, enterprise dialog, persistence")
         launcher_launch("wifi")
         time.sleep(0.4)
@@ -968,6 +1095,71 @@ def main():
                     rgb.getpixel((780, 530)) == (0, 255, 255) and
                     rgb.getpixel((1010, 220)) == (0, 255, 0))
 
+    probe_js_ok = (
+        "[js] PROBE nums 0.5 12.35 3.14 0.3" in serial and
+        "[js] PROBE tpl hello Plasma 5" in serial and
+        "[js] PROBE class 6 9" in serial and
+        "[js] PROBE try boom+fin" in serial and
+        "[js] PROBE switch two" in serial and
+        "[js] PROBE forof 10" in serial and
+        "[js] PROBE keys a,b,c" in serial and
+        "[js] PROBE arr 24" in serial and
+        "[js] PROBE rest 10" in serial and
+        "[js] PROBE methods 2,3 1,9,4 1,7,7 a-b-c" in serial and
+        "[js] PROBE methods2 12.35 3 o PO" in serial and
+        "[js] PROBE storage storeVal" in serial and
+        "[js] PROBE destr 1 2 10 20" in serial and
+        "[js] PROBE default hi world hi ada" in serial and
+        "[js] PROBE str --abc c|b|a" in serial and
+        "[js] PROBE fetch await 200 hello-fetch" in serial and
+        "[js] PROBE fetch then hello-fetch" in serial and
+        "[js] PROBE promise 43" in serial and
+        "[js] PROBE more 3 1 -3 0.50" in serial and
+        "[js] PROBE regex true true true xxx 123 1" in serial and
+        "[js] PROBE regex2 true a#b# f00" in serial)
+
+    def probe_layout_ok():
+        pth = BUILD / "kernel-probe.png"
+        if not pth.exists():
+            return False
+        with Image.open(pth) as img:
+            rgb = img.convert("RGB")
+            w, h = rgb.size
+            def count_near(target, tol=6):
+                n = 0
+                pts = []
+                for y in range(150, min(h, 1000), 2):
+                    for x in range(140, min(w, 1820), 2):
+                        p = rgb.getpixel((x, y))
+                        if all(abs(p[k] - target[k]) <= tol for k in range(3)):
+                            n += 1; pts.append((x, y))
+                return n, pts
+            cn, cpts = count_near((216, 232, 255))
+            rn, _ = count_near((255, 224, 160))
+            an, _ = count_near((255, 128, 192))
+            _, ppts = count_near((224, 240, 255))
+            on, opts = count_near((255, 153, 0))
+            gn, _ = count_near((208, 240, 208))
+            if cn < 800 or rn < 300 or an < 200 or on < 200 or gn < 300 or len(ppts) < 500:
+                return False
+            if opts:
+                # abs child must sit inside the positioned parent box
+                px0 = min(x for x, y in ppts); px1 = max(x for x, y in ppts)
+                py0 = min(y for x, y in ppts); py1 = max(y for x, y in ppts)
+                ox0 = min(x for x, y in opts); ox1 = max(x for x, y in opts)
+                oy0 = min(y for x, y in opts); oy1 = max(y for x, y in opts)
+                if not (ox0 > px0 + 4 and ox1 < px1 - 4 and oy0 > py0 + 2 and oy1 < py1 - 2):
+                    return False
+            ys = [y for _, y in cpts]
+            xs = sorted(set(x for x, _ in cpts))
+            if not ys or (max(ys) - min(ys)) > 120 or (max(xs) - min(xs)) < 400:
+                return False
+            clusters = 1
+            for i in range(1, len(xs)):
+                if xs[i] - xs[i - 1] > 5:
+                    clusters += 1
+            return clusters >= 3
+
     wifi_scanned = scans_b > scans_a and scans_a >= 1
     wifi_open_join = '[wifi] connect "PlasmaGuest" (open) -> connected' in serial
     wifi_wpa2 = ('[wifi] prompt wpa2 "HomeNet"' in serial and
@@ -1171,6 +1363,8 @@ def main():
         ("HTTPS TLS 1.3 handshake + fetch", https_ok),
         ("PNG HD image fetched, decoded and drawn", image_png_ok),
         ("CSS absolute/fixed boxes positioned correctly", position_boxes_ok()),
+        ("modern JS: doubles, templates, classes, try/catch, switch, for-of, destructuring, defaults, rest/spread, JSON, Object/Array/String builtins, localStorage", probe_js_ok),
+        ("CSS flex row cards, centered width column, relative offset and overlays paint correctly", probe_layout_ok()),
         ("settings app changes wallpaper and toggles resolution 1920/1280", settings_ok),
         ("font has lowercase and uppercase glyphs", font_lowercase),
         ("mouse wheel scrolled the console back", wheel_scrolled),

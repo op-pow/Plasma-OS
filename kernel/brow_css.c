@@ -27,6 +27,8 @@ enum {
     P_COLOR, P_BG, P_DISPLAY, P_SCALE, P_BOLD, P_ITALIC, P_UNDERLINE,
     P_ALIGN, P_MARGIN_TOP, P_MARGIN_BOTTOM, P_PAD_LEFT, P_PAD_RIGHT, P_PRE,
     P_POS, P_POS_X, P_POS_Y, P_WIDTH, P_HEIGHT,
+    P_MARGIN_LEFT, P_MARGIN_RIGHT, P_PAD_TOP, P_PAD_BOTTOM,
+    P_FLEX, P_FLEX_DIR, P_JUSTIFY, P_ALIGN_ITEMS, P_GAP, P_BORDER,
     P_COUNT
 };
 
@@ -138,6 +140,26 @@ static int css_parse_color(const char *s, UINT32 *out)
     else if (b_streq(nm, "violet")) rgb = 0xEE82EE;
     else if (b_streq(nm, "lightgray") || b_streq(nm, "lightgrey")) rgb = 0xD3D3D3;
     else if (b_streq(nm, "darkgray") || b_streq(nm, "darkgrey")) rgb = 0xA9A9A9;
+    else if (b_streq(nm, "lightblue")) rgb = 0xADD8E6;
+    else if (b_streq(nm, "lightgreen")) rgb = 0x90EE90;
+    else if (b_streq(nm, "darkblue")) rgb = 0x00008B;
+    else if (b_streq(nm, "darkgreen")) rgb = 0x006400;
+    else if (b_streq(nm, "crimson")) rgb = 0xDC143C;
+    else if (b_streq(nm, "coral")) rgb = 0xFF7F50;
+    else if (b_streq(nm, "tomato")) rgb = 0xFF6347;
+    else if (b_streq(nm, "orange")) rgb = 0xFFA500;
+    else if (b_streq(nm, "beige")) rgb = 0xF5F5DC;
+    else if (b_streq(nm, "ivory")) rgb = 0xFFFFF0;
+    else if (b_streq(nm, "whitesmoke")) rgb = 0xF5F5F5;
+    else if (b_streq(nm, "gainsboro")) rgb = 0xDCDCDC;
+    else if (b_streq(nm, "slategray") || b_streq(nm, "slategrey")) rgb = 0x708090;
+    else if (b_streq(nm, "steelblue")) rgb = 0x4682B4;
+    else if (b_streq(nm, "royalblue")) rgb = 0x4169E1;
+    else if (b_streq(nm, "skyblue")) rgb = 0x87CEEB;
+    else if (b_streq(nm, "aliceblue")) rgb = 0xF0F8FF;
+    else if (b_streq(nm, "rebeccapurple")) rgb = 0x663399;
+    else if (b_streq(nm, "darkred")) rgb = 0x8B0000;
+    else if (b_streq(nm, "darkorange")) rgb = 0xFF8C00;
     else { ok = 0; rgb = 0; }
     if (!ok) return 0;
     *out = fb_rgb((UINT8)(rgb >> 16), (UINT8)((rgb >> 8) & 0xFF), (UINT8)(rgb & 0xFF));
@@ -244,6 +266,25 @@ static int css_has_word(const char *s, const char *w)
     return 0;
 }
 
+static int css_box4(const char *v, int out[4])
+{
+    int n = 0;
+    while (*v && n < 4) {
+        while (*v == ' ' || *v == '\t') v++;
+        if (!*v) break;
+        const char *st = v;
+        while (*v && *v != ' ' && *v != '\t' && *v != ';' && *v != '!') v++;
+        int len = (int)(v - st);
+        if (len <= 0) break;
+        const char *q = st;
+        int isauto = 0;
+        while (q < v && (*q == ' ' || *q == '\t')) q++;
+        if (v - q == 4 && b_strieq_n(q, "auto", 4)) isauto = 1;
+        out[n++] = isauto ? -1 : css_parse_len(st, 0);
+    }
+    return n;
+}
+
 static void css_apply_decl(BStyle *st, const char *prop, const char *val, UINT32 pri, UINT32 *prio)
 {
     char p[24];
@@ -296,8 +337,12 @@ static void css_apply_decl(BStyle *st, const char *prop, const char *val, UINT32
         if (pri >= prio[P_DISPLAY]) {
             prio[P_DISPLAY] = pri;
             if (b_strieq_n(val, "none", 4)) st->display = 2;
-            else if (b_strieq_n(val, "inline", 6) && !b_strieq_n(val, "inline-block", 12) &&
-                     !b_strieq_n(val, "inline-flex", 11) && !b_strieq_n(val, "inline-table", 12))
+            else if ((b_strieq_n(val, "inline-flex", 11) || b_strieq_n(val, "flex", 4)) &&
+                     (b_strieq_n(val, "flex", 4) || b_strieq_n(val, "inline-flex", 11))) {
+                st->display = 1; st->flex = 1;
+            } else if (b_strieq_n(val, "inline-block", 12)) {
+                st->display = 0; st->inline_block = 1;
+            } else if (b_strieq_n(val, "inline", 6) || b_strieq_n(val, "inline-table", 12))
                 st->display = 0;
             else if (b_strieq_n(val, "contents", 8)) st->display = st->display;
             else st->display = 1;
@@ -344,34 +389,99 @@ static void css_apply_decl(BStyle *st, const char *prop, const char *val, UINT32
         }
     } else if (b_streq(p, "margin-top") || b_streq(p, "margin-bottom") || b_streq(p, "margin") ||
                b_streq(p, "margin-left") || b_streq(p, "margin-right")) {
-        int v = css_parse_len(val, 0);
-
-        if (b_streq(p, "margin") && css_has_word(val, "auto")) st->mx_auto = 1;
-        if ((b_streq(p, "margin-left") || b_streq(p, "margin-right")) && css_has_word(val, "auto"))
-            st->mx_auto = 1;
-        if (v < 0) v = 0;
-        if (v > 400) v = 400;
-        if (b_streq(p, "margin-top") || b_streq(p, "margin")) {
-            if (pri >= prio[P_MARGIN_TOP]) { st->margin_top = (UINT16)v; prio[P_MARGIN_TOP] = pri; }
-        }
-        if (b_streq(p, "margin-bottom") || b_streq(p, "margin")) {
-            if (pri >= prio[P_MARGIN_BOTTOM]) { st->margin_bottom = (UINT16)v; prio[P_MARGIN_BOTTOM] = pri; }
+        if (b_streq(p, "margin")) {
+            if (css_has_word(val, "auto")) st->mx_auto = 1;
+            int b[4]; int n = css_box4(val, b);
+            if (n > 0) {
+                int top = b[0], right = n > 1 ? b[1] : b[0], bottom = n > 2 ? b[2] : b[0], left = n > 3 ? b[3] : right;
+                if (right < 0 || left < 0) { st->mx_auto = 1; if (right < 0) right = 0; if (left < 0) left = 0; }
+                if (left < 0) left = 0; if (right < 0) right = 0;
+                if (top < 0) top = 0; if (bottom < 0) bottom = 0;
+                if (top > 400) top = 400; if (bottom > 400) bottom = 400;
+                if (left > 400) left = 400; if (right > 400) right = 400;
+                if (pri >= prio[P_MARGIN_TOP]) { st->margin_top = (UINT16)top; prio[P_MARGIN_TOP] = pri; }
+                if (pri >= prio[P_MARGIN_BOTTOM]) { st->margin_bottom = (UINT16)bottom; prio[P_MARGIN_BOTTOM] = pri; }
+                if (pri >= prio[P_MARGIN_LEFT]) { st->margin_left = (UINT16)left; prio[P_MARGIN_LEFT] = pri; }
+                if (pri >= prio[P_MARGIN_RIGHT]) { st->margin_right = (UINT16)right; prio[P_MARGIN_RIGHT] = pri; }
+            }
+        } else {
+            int is_auto = css_has_word(val, "auto");
+            int v = css_parse_len(val, 0);
+            if (is_auto) { st->mx_auto = 1; v = 0; }
+            if (v < 0) v = 0;
+            if (v > 400) v = 400;
+            if (b_streq(p, "margin-top") && pri >= prio[P_MARGIN_TOP]) { st->margin_top = (UINT16)v; prio[P_MARGIN_TOP] = pri; }
+            if (b_streq(p, "margin-bottom") && pri >= prio[P_MARGIN_BOTTOM]) { st->margin_bottom = (UINT16)v; prio[P_MARGIN_BOTTOM] = pri; }
+            if (b_streq(p, "margin-left") && pri >= prio[P_MARGIN_LEFT]) { st->margin_left = (UINT16)v; prio[P_MARGIN_LEFT] = pri; }
+            if (b_streq(p, "margin-right") && pri >= prio[P_MARGIN_RIGHT]) { st->margin_right = (UINT16)v; prio[P_MARGIN_RIGHT] = pri; }
         }
     } else if (b_streq(p, "justify-content") || b_streq(p, "align-items") || b_streq(p, "place-items")) {
-        if (pri >= prio[P_ALIGN]) {
-            if (css_has_word(val, "center")) st->align = 1;
-            prio[P_ALIGN] = pri;
+        if (pri >= prio[P_JUSTIFY]) {
+            if (b_streq(p, "justify-content")) {
+                if (css_has_word(val, "center")) st->justify = 1;
+                else if (css_has_word(val, "end") || css_has_word(val, "right")) st->justify = 2;
+                else if (css_has_word(val, "between")) st->justify = 3;
+                else if (css_has_word(val, "around")) st->justify = 4;
+                else st->justify = 0;
+                if (!st->flex && css_has_word(val, "center")) st->align = 1;
+                prio[P_JUSTIFY] = pri;
+            } else {
+                if (css_has_word(val, "center")) st->align_items = 1;
+                else if (css_has_word(val, "end") || css_has_word(val, "flex-end")) st->align_items = 2;
+                else st->align_items = 0;
+                if (!st->flex && css_has_word(val, "center")) st->align = 1;
+                prio[P_ALIGN_ITEMS] = pri;
+            }
         }
-    } else if (b_streq(p, "padding-left") || b_streq(p, "padding-right") || b_streq(p, "padding")) {
-        int v = css_parse_len(val, 0);
-
-        if (v < 0) v = 0;
-        if (v > 400) v = 400;
-        if (b_streq(p, "padding-left") || b_streq(p, "padding")) {
-            if (pri >= prio[P_PAD_LEFT]) { st->pad_left = (UINT16)v; prio[P_PAD_LEFT] = pri; }
+    } else if (b_streq(p, "flex-direction")) {
+        if (pri >= prio[P_FLEX_DIR]) {
+            st->flex_col = (UINT8)(css_has_word(val, "column"));
+            prio[P_FLEX_DIR] = pri;
         }
-        if (b_streq(p, "padding-right") || b_streq(p, "padding")) {
-            if (pri >= prio[P_PAD_RIGHT]) { st->pad_right = (UINT16)v; prio[P_PAD_RIGHT] = pri; }
+    } else if (b_streq(p, "gap") || b_streq(p, "column-gap") || b_streq(p, "row-gap")) {
+        if (pri >= prio[P_GAP]) {
+            int v = css_parse_len(val, 0);
+            if (v < 0) v = 0; if (v > 200) v = 200;
+            st->gap = (UINT16)v;
+            prio[P_GAP] = pri;
+        }
+    } else if (b_streq(p, "border") || b_streq(p, "border-color") || b_streq(p, "border-width")) {
+        if (pri >= prio[P_BORDER]) {
+            if (css_has_word(val, "none") || (val[0] == '0' && (val[1] == 0 || val[1] == ' ' || val[1] == ';'))) {
+                st->has_border = 0;
+            } else {
+                UINT32 c;
+                st->has_border = 1;
+                st->border_w = 1;
+                if (b_streq(p, "border-width")) {
+                    int v = css_parse_len(val, 0);
+                    if (v > 0 && v < 16) st->border_w = (UINT16)v;
+                }
+                if (css_parse_color(val, &c)) st->border_color = c;
+                else if (st->border_color == 0) st->border_color = fb_rgb(120, 130, 150);
+            }
+            prio[P_BORDER] = pri;
+        }
+    } else if (b_streq(p, "padding-left") || b_streq(p, "padding-right") || b_streq(p, "padding") ||
+               b_streq(p, "padding-top") || b_streq(p, "padding-bottom")) {
+        if (b_streq(p, "padding")) {
+            int b[4]; int n = css_box4(val, b);
+            if (n > 0) {
+                int top = b[0], right = n > 1 ? b[1] : b[0], bottom = n > 2 ? b[2] : b[0], left = n > 3 ? b[3] : right;
+                if (top < 0) top = 0; if (bottom < 0) bottom = 0; if (left < 0) left = 0; if (right < 0) right = 0;
+                if (top > 400) top = 400; if (bottom > 400) bottom = 400; if (left > 400) left = 400; if (right > 400) right = 400;
+                if (pri >= prio[P_PAD_LEFT]) { st->pad_left = (UINT16)left; prio[P_PAD_LEFT] = pri; }
+                if (pri >= prio[P_PAD_RIGHT]) { st->pad_right = (UINT16)right; prio[P_PAD_RIGHT] = pri; }
+                if (pri >= prio[P_PAD_TOP]) { st->pad_top = (UINT16)top; prio[P_PAD_TOP] = pri; }
+                if (pri >= prio[P_PAD_BOTTOM]) { st->pad_bottom = (UINT16)bottom; prio[P_PAD_BOTTOM] = pri; }
+            }
+        } else {
+            int v = css_parse_len(val, 0);
+            if (v < 0) v = 0; if (v > 400) v = 400;
+            if (b_streq(p, "padding-left") && pri >= prio[P_PAD_LEFT]) { st->pad_left = (UINT16)v; prio[P_PAD_LEFT] = pri; }
+            if (b_streq(p, "padding-right") && pri >= prio[P_PAD_RIGHT]) { st->pad_right = (UINT16)v; prio[P_PAD_RIGHT] = pri; }
+            if (b_streq(p, "padding-top") && pri >= prio[P_PAD_TOP]) { st->pad_top = (UINT16)v; prio[P_PAD_TOP] = pri; }
+            if (b_streq(p, "padding-bottom") && pri >= prio[P_PAD_BOTTOM]) { st->pad_bottom = (UINT16)v; prio[P_PAD_BOTTOM] = pri; }
         }
     } else if (b_streq(p, "transform")) {
         if (css_has_word(val, "translate")) {
@@ -393,24 +503,39 @@ static void css_apply_decl(BStyle *st, const char *prop, const char *val, UINT32
             prio[P_POS] = pri;
         }
     } else if (b_streq(p, "left") || b_streq(p, "right") || b_streq(p, "top") || b_streq(p, "bottom")) {
-        int pct = 0, v = 0;
+        int pct = 0, v = 0, neg = 0;
         const char *q = val;
         while (*q == ' ' || *q == '\t') q++;
+        if (*q == '-') { neg = 1; q++; }
+        else if (*q == '+') q++;
         while (*q >= '0' && *q <= '9') { v = v * 10 + (*q - '0'); q++; }
         if (*q == '%') { pct = 1; }
-        else { v = css_parse_len(val, st->scale); }
+        else { v = css_parse_len(neg ? val + 1 : val, st->scale); if (v < 0) v = -v; }
         if (v < 0) v = 0;
         if (v > 2000) v = 2000;
+        int sv = neg ? -v : v;
         if (b_streq(p, "left") || b_streq(p, "right")) {
             if (pri >= prio[P_POS_X]) {
                 st->has_x = 1; st->x_right = (UINT8)b_streq(p, "right");
-                st->x_pct = (UINT8)pct; st->pos_x = (UINT16)v; prio[P_POS_X] = pri;
+                st->x_pct = (UINT8)pct; st->pos_x = (UINT16)(neg ? 0 : v);
+                st->rel_x = (INT16)(b_streq(p, "right") ? -sv : sv);
+                prio[P_POS_X] = pri;
             }
         } else {
             if (pri >= prio[P_POS_Y]) {
                 st->has_y = 1; st->y_bottom = (UINT8)b_streq(p, "bottom");
-                st->y_pct = (UINT8)pct; st->pos_y = (UINT16)v; prio[P_POS_Y] = pri;
+                st->y_pct = (UINT8)pct; st->pos_y = (UINT16)(neg ? 0 : v);
+                st->rel_y = (INT16)(b_streq(p, "bottom") ? -sv : sv);
+                prio[P_POS_Y] = pri;
             }
+        }
+    } else if (b_streq(p, "text-transform")) {
+        if (pri >= prio[P_ALIGN]) {
+            if (css_has_word(val, "uppercase")) st->text_transform = 1;
+            else if (css_has_word(val, "lowercase")) st->text_transform = 2;
+            else if (css_has_word(val, "capitalize")) st->text_transform = 3;
+            else st->text_transform = 0;
+            prio[P_ALIGN] = pri;
         }
     } else if (b_streq(p, "width") || b_streq(p, "height") || b_streq(p, "max-width")) {
         int pct = 0, v = 0;
@@ -796,6 +921,17 @@ static void css_ua_defaults(BNode *n, BStyle *st)
     st->x_center = 0;
     st->mx_auto = 0;
     st->pos_x = st->pos_y = st->box_w = st->box_h = 0;
+    st->margin_left = st->margin_right = 0;
+    st->pad_top = st->pad_bottom = 0;
+    st->flex = st->flex_col = 0;
+    st->justify = st->align_items = 0;
+    st->gap = 0;
+    st->has_border = 0;
+    st->border_w = 0;
+    st->border_color = 0;
+    st->rel_x = st->rel_y = 0;
+    st->text_transform = 0;
+    st->inline_block = 0;
     if (dom_is_skip_render(n)) { st->display = 2; return; }
     if (dom_attr(n, "hidden")) st->display = 2;
     if (b_streq(t, "div") || b_streq(t, "p") || b_streq(t, "section") || b_streq(t, "article") ||

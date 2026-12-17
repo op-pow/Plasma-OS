@@ -810,7 +810,7 @@ static int net_chunked_done(const UINT8 *b, UINT32 len)
 static int http_get(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_len,
                     int *status_out, char *redirect, int redirect_cap)
 {
-    char host[64], path[256];
+    char host[64], path[768];
     UINT8 ip[4], next[4], mac[6];
     UINT16 port;
     UINT16 sport;
@@ -818,7 +818,7 @@ static int http_get(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_len,
     int rc;
     UINT64 start, last_rx;
     UINT32 req_len, used = 0;
-    UINT8 req[512];
+    UINT8 req[1024];
     int got_syn = 0, fin = 0;
 
     *out_len = 0;
@@ -1159,7 +1159,7 @@ static int http_get(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_len,
 static int net_http_fetch(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_len,
                           int *status_out, char *final_url, int final_cap)
 {
-    char cur[256], next[256], loc[256];
+    char cur[768], next[768], loc[768];
     int rc = 0;
     UINT32 n = 0;
     int status = 0;
@@ -1181,7 +1181,7 @@ static int net_http_fetch(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_l
             next[ni] = 0;
             if (next[0] == '/') {
                 /* relative redirect: reuse the old scheme+host */
-                char host[64], path[256];
+                char host[64], path[768];
                 UINT16 port;
                 int p = 0;
 

@@ -2,7 +2,7 @@
 
 typedef struct JVal {
     UINT8 k;                     /* 0 undef, 1 null, 2 bool, 3 num, 4 str, 5 obj */
-    INT64 num;
+    double num;
     void *p;
 } JVal;
 
@@ -31,11 +31,16 @@ struct JObj {
     int len, cap;
     /* function */
     char *params[8];
+    AST *defaults[8];
     int nparams;
     char *name;
     AST *body;
     JScope *closure;
     UINT8 arrow;
+    UINT8 rest;
+    struct JObj *proto;
+    char *re_pat;
+    char *re_flags;
     /* native */
     JNativeFn native;
     int native_id;
@@ -46,7 +51,7 @@ struct JObj {
 
 enum {
     JK_PLAIN, JK_ARRAY, JK_FUNC, JK_NATIVE, JK_DOM, JK_DOC, JK_STYLE, JK_CLASSLIST,
-    JK_CONSOLE, JK_MATH, JK_WINDOW, JK_EVENT, JK_LOCATION
+    JK_CONSOLE, JK_MATH, JK_WINDOW, JK_EVENT, JK_LOCATION, JK_REGEX
 };
 
 typedef struct JBinding {
@@ -65,40 +70,50 @@ enum {
     A_NUM = 1, A_STR, A_IDENT, A_THIS, A_BOOL, A_NULL, A_UNDEF,
     A_BIN, A_UN, A_ASSIGN, A_UPDATE, A_CALL, A_MEMBER, A_INDEX, A_COND,
     A_ARRAY, A_OBJECT, A_FUNC, A_SEQ, A_VAR, A_IF, A_WHILE, A_FOR,
-    A_RETURN, A_BREAK, A_CONTINUE, A_BLOCK, A_EXPR, A_EMPTY
+    A_RETURN, A_BREAK, A_CONTINUE, A_BLOCK, A_EXPR, A_EMPTY,
+    A_NEW, A_CLASS, A_TRY, A_THROW, A_SWITCH, A_CASE, A_DO, A_FOR_OF,
+    A_DESTRUCT, A_TEMPLATE, A_SPREAD, A_REGEX
 };
 
 enum {
     OP_ADD = 1, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_SEQ, OP_SNE,
     OP_LT, OP_GT, OP_LE, OP_GE, OP_AND, OP_OR, OP_NOT, OP_NEG, OP_POS, OP_TYPEOF,
     OP_DELETE, OP_INC, OP_DEC, OP_ASSIGN, OP_ADDEQ, OP_SUBEQ, OP_MULEQ, OP_DIVEQ,
-    OP_MODEQ
+    OP_MODEQ, OP_POW, OP_BITAND, OP_BITOR, OP_BITXOR, OP_SHL, OP_SHR, OP_USHR,
+    OP_IN, OP_INSTANCEOF, OP_INV, OP_NULLISH, OP_AWAIT
 };
 
 struct AST {
     UINT8 t;
     UINT8 op;
     UINT8 flag;
+    UINT8 rest;
     long long num;
+    double dnum;
     char *s;
     AST *a, *b, *c, *d;
     AST *next;
     char *params[8];
+    AST *defaults[8];
     int nparams;
     char *name;
 };
 
 /* lexer tokens */
 enum {
-    TK_EOF = 0, TK_NUM = 1, TK_STR = 2, TK_ID = 3,
+    TK_EOF = 0, TK_NUM = 1, TK_STR = 2, TK_ID = 3, TK_TEMPLATE = 4,
     TOK_EQEQ = 301, TOK_NEQ, TOK_SEQ, TOK_SNE, TOK_LE, TOK_GE,
     TOK_AND, TOK_OR, TOK_INC, TOK_DEC, TOK_ADDEQ, TOK_SUBEQ, TOK_MULEQ,
-    TOK_DIVEQ, TOK_MODEQ, TOK_ARROW
+    TOK_DIVEQ, TOK_MODEQ, TOK_ARROW, TOK_POW, TOK_POWEQ, TOK_ANDAND, TOK_OROR,
+    TOK_BITAND, TOK_BITOR, TOK_BITXOR, TOK_SHL, TOK_SHR, TOK_USHR,
+    TOK_SHL_EQ, TOK_SHR_EQ, TOK_USHR_EQ, TOK_BITAND_EQ, TOK_BITOR_EQ, TOK_BITXOR_EQ,
+    TOK_NULLISH, TOK_OPTIONAL, TOK_SPREAD
 };
 
 typedef struct {
     int t;
     long long num;
+    double fnum;
     char *s;
     UINT32 n;
 } Tok;
@@ -113,6 +128,7 @@ static JVal js_this_cur;
 
 static JScope *js_global_scope;
 static JObj *js_global_obj, *js_doc_obj, *js_console_obj, *js_math_obj, *js_location_obj;
+static JObj *js_object_obj, *js_json_obj;
 static BNode *js_doc_root, *js_html_node, *js_body_node;
 static char js_page_url[BROW_URL_MAX];
 static JScope *js_cur_scope;
@@ -131,7 +147,7 @@ static void js_set_err(const char *m)
 static JVal jv_undef(void) { JVal v; v.k = 0; v.num = 0; v.p = 0; return v; }
 static JVal jv_null(void) { JVal v; v.k = 1; v.num = 0; v.p = 0; return v; }
 static JVal jv_bool(int b) { JVal v; v.k = 2; v.num = b ? 1 : 0; v.p = 0; return v; }
-static JVal jv_num(INT64 n) { JVal v; v.k = 3; v.num = n; v.p = 0; return v; }
+static JVal jv_num(double n) { JVal v; v.k = 3; v.num = n; v.p = 0; return v; }
 
 static JStr *js_mkstr(const char *s, UINT32 len)
 {
@@ -199,6 +215,47 @@ static void js_num_str(INT64 v, char *out)
     out[o] = 0;
 }
 
+static void js_dbl_str(double v, char *out)
+{
+    if (v != v) { out[0]='N'; out[1]='a'; out[2]='N'; out[3]=0; return; }
+    if (v > 1e308) { out[0]='I'; out[1]='n'; out[2]='f'; out[3]='i'; out[4]='n'; out[5]='i'; out[6]='t'; out[7]='y'; out[8]=0; return; }
+    if (v < -1e308) { out[0]='-'; out[1]='I'; out[2]='n'; out[3]='f'; out[4]='i'; out[5]='n'; out[6]='i'; out[7]='t'; out[8]='y'; out[9]=0; return; }
+    if (v == 0) { out[0]='0'; out[1]=0; return; }
+    int neg = v < 0;
+    if (neg) v = -v;
+    int p = 0;
+    if (neg) out[p++] = '-';
+    if (v >= 1e15) {
+        char tmp[40]; int t = 0;
+        while (v >= 1.0 && t < 30) { tmp[t++] = (char)('0' + ((long long)(v - (long long)(v / 10.0) * 10.0)) % 10); v /= 10.0; }
+        while (t > 0) out[p++] = tmp[--t];
+        out[p] = 0;
+        return;
+    }
+    long long ip = (long long)v;
+    double frac = v - (double)ip;
+    long long fi = 0;
+    if (frac > 0.0) {
+        fi = (long long)(frac * 1000000000000.0 + 0.5);
+        if (fi >= 1000000000000LL) { ip++; fi -= 1000000000000LL; }
+    }
+    char ib[32]; int il = 0;
+    if (ip == 0) ib[il++] = '0';
+    while (ip > 0) { ib[il++] = (char)('0' + (ip % 10)); ip /= 10; }
+    while (il > 0) out[p++] = ib[--il];
+    if (fi > 0) {
+        char fb[14];
+        for (int k = 11; k >= 0; k--) { fb[k] = (char)('0' + (fi % 10)); fi /= 10; }
+        int fl = 12;
+        while (fl > 0 && fb[fl - 1] == '0') fl--;
+        if (fl > 0) {
+            out[p++] = '.';
+            for (int k = 0; k < fl; k++) out[p++] = fb[k];
+        }
+    }
+    out[p] = 0;
+}
+
 /* ---- tokenizer ---- */
 
 static int js_is_id_start(char c)
@@ -245,7 +302,7 @@ static void js_next(void)
         return;
     }
     if ((c >= '0' && c <= '9') || (c == '.' && js_pos + 1 < js_src_len && js_src[js_pos + 1] >= '0' && js_src[js_pos + 1] <= '9')) {
-        INT64 v = 0;
+        double v = 0;
 
         if (c == '0' && js_pos + 1 < js_src_len && (js_src[js_pos + 1] == 'x' || js_src[js_pos + 1] == 'X')) {
             js_pos += 2;
@@ -257,22 +314,58 @@ static void js_next(void)
                 else if (x >= 'a' && x <= 'f') d = x - 'a' + 10;
                 else if (x >= 'A' && x <= 'F') d = x - 'A' + 10;
                 else break;
-                v = v * 16 + d;
+                v = v * 16.0 + d;
                 js_pos++;
             }
         } else {
             while (js_pos < js_src_len && js_src[js_pos] >= '0' && js_src[js_pos] <= '9') {
-                v = v * 10 + (js_src[js_pos] - '0');
+                v = v * 10.0 + (js_src[js_pos] - '0');
                 js_pos++;
             }
             if (js_pos < js_src_len && js_src[js_pos] == '.') {
-                /* integers only: consume fraction digits; approximate by keeping int part */
                 js_pos++;
-                while (js_pos < js_src_len && js_src[js_pos] >= '0' && js_src[js_pos] <= '9') js_pos++;
+                double div = 10.0;
+                while (js_pos < js_src_len && js_src[js_pos] >= '0' && js_src[js_pos] <= '9') {
+                    v += (js_src[js_pos] - '0') / div;
+                    div *= 10.0;
+                    js_pos++;
+                }
+            }
+            if (js_pos < js_src_len && (js_src[js_pos] == 'e' || js_src[js_pos] == 'E')) {
+                UINT32 save = js_pos;
+                js_pos++;
+                int eneg = 0;
+                if (js_pos < js_src_len && (js_src[js_pos] == '+' || js_src[js_pos] == '-')) { eneg = js_src[js_pos] == '-'; js_pos++; }
+                if (js_pos < js_src_len && js_src[js_pos] >= '0' && js_src[js_pos] <= '9') {
+                    int ex = 0;
+                    while (js_pos < js_src_len && js_src[js_pos] >= '0' && js_src[js_pos] <= '9') { ex = ex * 10 + (js_src[js_pos] - '0'); js_pos++; }
+                    for (int k = 0; k < ex && k < 400; k++) v = eneg ? v / 10.0 : v * 10.0;
+                } else js_pos = save;
             }
         }
         js_tok.t = TK_NUM;
-        js_tok.num = v;
+        js_tok.fnum = v;
+        js_tok.num = (long long)v;
+        return;
+    }
+    if (c == '`') {
+        UINT32 cap = 1024, len = 0;
+        char *buf = (char *)b_arena_alloc(cap);
+        js_pos++;
+        while (js_pos < js_src_len && js_src[js_pos] != '`') {
+            char x = js_src[js_pos++];
+            if (x == '\\' && js_pos < js_src_len) {
+                if (len + 2 < cap) { buf[len++] = x; buf[len++] = js_src[js_pos]; }
+                js_pos++;
+                continue;
+            }
+            if (len + 1 < cap) buf[len++] = x;
+        }
+        if (js_pos < js_src_len) js_pos++;
+        buf[len] = 0;
+        js_tok.t = TK_TEMPLATE;
+        js_tok.s = buf;
+        js_tok.n = len;
         return;
     }
     if (c == '"' || c == '\'') {
@@ -313,6 +406,7 @@ static void js_next(void)
     char n1 = js_pos < js_src_len ? js_src[js_pos] : 0;
     char n2 = js_pos + 1 < js_src_len ? js_src[js_pos + 1] : 0;
 
+    if (c == '.' && n1 == '.' && n2 == '.') { js_pos += 2; js_tok.t = TOK_SPREAD; return; }
     if (c == '=' && n1 == '=' && n2 == '=') { js_pos += 2; js_tok.t = TOK_SEQ; return; }
     if (c == '!' && n1 == '=' && n2 == '=') { js_pos += 2; js_tok.t = TOK_SNE; return; }
     if (c == '=' && n1 == '=') { js_pos++; js_tok.t = TOK_EQEQ; return; }
@@ -321,6 +415,27 @@ static void js_next(void)
     if (c == '>' && n1 == '=') { js_pos++; js_tok.t = TOK_GE; return; }
     if (c == '&' && n1 == '&') { js_pos++; js_tok.t = TOK_AND; return; }
     if (c == '|' && n1 == '|') { js_pos++; js_tok.t = TOK_OR; return; }
+    if (c == '?' && n1 == '?') { js_pos++; js_tok.t = TOK_NULLISH; return; }
+    if (c == '?' && n1 == '.' && !(n2 >= '0' && n2 <= '9')) { js_pos++; js_tok.t = TOK_OPTIONAL; return; }
+    if (c == '*' && n1 == '*') {
+        if (n2 == '=') { js_pos += 2; js_tok.t = TOK_POWEQ; return; }
+        js_pos++; js_tok.t = TOK_POW; return;
+    }
+    if (c == '<' && n1 == '<') {
+        if (n2 == '=') { js_pos += 2; js_tok.t = TOK_SHL_EQ; return; }
+        js_pos++; js_tok.t = TOK_SHL; return;
+    }
+    if (c == '>' && n1 == '>' && n2 == '>') {
+        if (js_pos + 3 < js_src_len && js_src[js_pos + 3] == '=') { js_pos += 3; js_tok.t = TOK_USHR_EQ; return; }
+        js_pos += 2; js_tok.t = TOK_USHR; return;
+    }
+    if (c == '>' && n1 == '>') {
+        if (n2 == '=') { js_pos += 2; js_tok.t = TOK_SHR_EQ; return; }
+        js_pos++; js_tok.t = TOK_SHR; return;
+    }
+    if (c == '&' && n1 == '=') { js_pos++; js_tok.t = TOK_BITAND_EQ; return; }
+    if (c == '|' && n1 == '=') { js_pos++; js_tok.t = TOK_BITOR_EQ; return; }
+    if (c == '^' && n1 == '=') { js_pos++; js_tok.t = TOK_BITXOR_EQ; return; }
     if (c == '+' && n1 == '+') { js_pos++; js_tok.t = TOK_INC; return; }
     if (c == '-' && n1 == '-') { js_pos++; js_tok.t = TOK_DEC; return; }
     if (c == '=' && n1 == '>') { js_pos++; js_tok.t = TOK_ARROW; return; }
@@ -363,8 +478,10 @@ static AST *js_new_ast(UINT8 t)
 static AST *parse_expr(void);
 
 static AST *parse_assign(void);
+static AST *parse_primary(void);
 
 static AST *parse_stmt(void);
+static AST *make_bin(int op, AST *l, AST *r);
 
 static AST *parse_block(void)
 {
@@ -383,19 +500,26 @@ static AST *parse_block(void)
     return b;
 }
 
-static void parse_param_list(char **params, int *nparams)
+static void parse_param_list(AST *fn)
 {
     js_expect('(');
     int n = 0;
 
     while (!js_parse_err && js_tok.t != ')' && js_tok.t != TK_EOF) {
+        int is_rest = 0;
+        if (js_tok.t == TOK_SPREAD) { js_next(); is_rest = 1; fn->rest = 1; }
         if (js_tok.t != TK_ID) { js_set_err("bad parameter"); break; }
-        if (n < 8) params[n++] = js_tok.s;
+        if (n < 8) fn->params[n] = js_tok.s;
         js_next();
+        if (js_accept('=')) {
+            if (n < 8) fn->defaults[n] = parse_assign();
+        }
+        if (n < 8) n++;
+        if (is_rest) break;
         if (!js_accept(',')) break;
     }
     js_expect(')');
-    *nparams = n;
+    fn->nparams = n;
 }
 
 static AST *parse_func_body(int arrow_hint)
@@ -412,12 +536,170 @@ static AST *parse_func_body(int arrow_hint)
     return f;
 }
 
+static char *js_decode_chunk(const char *raw, UINT32 len, UINT32 *out_len)
+{
+    char *buf = (char *)b_arena_alloc(len + 1);
+    UINT32 n = 0;
+
+    if (!buf) return 0;
+    for (UINT32 i = 0; i < len; i++) {
+        char x = raw[i];
+        if (x == '\\' && i + 1 < len) {
+            char e = raw[++i];
+            if (e == 'n') x = '\n';
+            else if (e == 't') x = '\t';
+            else if (e == 'r') x = '\r';
+            else if (e == 'b') x = '\b';
+            else if (e == 'f') x = '\f';
+            else if (e == 'v') x = '\v';
+            else if (e == '0') x = 0;
+            else if (e == '`') x = '`';
+            else if (e == '$') x = '$';
+            else if (e == '\\') x = '\\';
+            else x = e;
+        }
+        buf[n++] = x;
+    }
+    buf[n] = 0;
+    if (out_len) *out_len = n;
+    return buf;
+}
+
+static AST *parse_expr_fragment(const char *src, UINT32 len)
+{
+    const char *osrc = js_src;
+    UINT32 olen = js_src_len, opos = js_pos;
+    Tok otok = js_tok;
+    int oerr = js_parse_err;
+    char omsg[96];
+    for (int i = 0; i < 96; i++) omsg[i] = js_errmsg[i];
+
+    js_src = src; js_src_len = len; js_pos = 0; js_parse_err = 0; js_errmsg[0] = 0;
+    js_next();
+    AST *e = parse_assign();
+    int inner_err = js_parse_err;
+    char inner_msg[96];
+    for (int i = 0; i < 96; i++) inner_msg[i] = js_errmsg[i];
+
+    js_src = osrc; js_src_len = olen; js_pos = opos; js_tok = otok;
+    js_parse_err = oerr;
+    for (int i = 0; i < 96; i++) js_errmsg[i] = omsg[i];
+    if (inner_err && !js_parse_err) {
+        js_parse_err = 1;
+        for (int i = 0; i < 95 && inner_msg[i]; i++) js_errmsg[i] = inner_msg[i];
+    }
+    return e;
+}
+
+static AST *parse_template_literal(const char *raw, UINT32 rawlen)
+{
+    AST *result = js_new_ast(A_STR);
+    char *empty = (char *)b_arena_alloc(1);
+    if (empty) empty[0] = 0;
+    result->s = empty;
+    result->num = 0;
+    UINT32 i = 0, chunk_start = 0;
+    while (i <= rawlen) {
+        int at_end = (i == rawlen);
+        int hit = 0;
+        if (!at_end && raw[i] == '\\' && i + 1 < rawlen) { i += 2; continue; }
+        if (!at_end && raw[i] == '$' && i + 1 < rawlen && raw[i + 1] == '{') { hit = 1; }
+        if (!at_end && !hit) { i++; continue; }
+        if (i > chunk_start) {
+            UINT32 cl = 0;
+            char *cs = js_decode_chunk(raw + chunk_start, i - chunk_start, &cl);
+            AST *csn = js_new_ast(A_STR);
+            csn->s = cs; csn->num = (long long)cl;
+            result = make_bin(OP_ADD, result, csn);
+        }
+        if (at_end) break;
+        UINT32 es = i + 2, j = es;
+        int depth = 1;
+        while (j < rawlen && depth > 0) {
+            char c2 = raw[j];
+            if (c2 == '\'' || c2 == '"' || c2 == '`') {
+                char q = c2; j++;
+                while (j < rawlen && raw[j] != q) { if (raw[j] == '\\' && j + 1 < rawlen) j++; j++; }
+                if (j < rawlen) j++;
+                continue;
+            }
+            if (c2 == '{') depth++;
+            else if (c2 == '}') { depth--; if (!depth) break; }
+            j++;
+        }
+        if (depth != 0) { js_set_err("unterminated template expression"); break; }
+        AST *ex = parse_expr_fragment(raw + es, j - es);
+        result = make_bin(OP_ADD, result, ex);
+        i = j + 1;
+        chunk_start = i;
+    }
+    if (chunk_start < rawlen && !js_parse_err) {
+        UINT32 cl = 0;
+        char *cs = js_decode_chunk(raw + chunk_start, rawlen - chunk_start, &cl);
+        AST *csn = js_new_ast(A_STR);
+        csn->s = cs; csn->num = (long long)cl;
+        result = make_bin(OP_ADD, result, csn);
+    }
+    return result;
+}
+
+static AST *parse_class_def(void)
+{
+    AST *c = js_new_ast(A_CLASS);
+
+    if (js_kw("class")) js_next();
+    if (js_tok.t == TK_ID) { c->name = js_tok.s; js_next(); }
+    if (js_kw("extends")) { js_next(); c->c = parse_primary(); }
+    js_expect('{');
+    AST **tail = &c->a;
+    while (!js_parse_err && js_tok.t != '}' && js_tok.t != TK_EOF) {
+        if (js_accept(';')) continue;
+        int is_static = 0;
+        if (js_kw("static")) { js_next(); is_static = 1; }
+        if (js_kw("get") || js_kw("set")) { js_next(); }
+        if (js_tok.t != TK_ID && js_tok.t != TK_STR) { js_set_err("bad class method"); break; }
+        AST *f = js_new_ast(A_FUNC);
+        f->name = js_tok.s;
+        f->flag = (UINT8)is_static;
+        js_next();
+        parse_param_list(f);
+        f->a = parse_block();
+        *tail = f;
+        while (*tail) tail = &(*tail)->next;
+    }
+    js_expect('}');
+    return c;
+}
+
 static AST *parse_primary(void)
 {
+    if (js_tok.t == '/') {
+        UINT32 start = js_pos, i = js_pos;
+        int in_class = 0;
+        while (i < js_src_len) {
+            char c = js_src[i];
+            if (c == 92 && i + 1 < js_src_len) { i += 2; continue; }
+            if (c == '[') in_class = 1;
+            else if (c == ']') in_class = 0;
+            else if (c == '/' && !in_class) break;
+            i++;
+        }
+        if (i >= js_src_len) { js_set_err("unterminated regex"); return js_new_ast(A_UNDEF); }
+        char *pat = b_strndup(js_src + start, i - start);
+        i++;
+        UINT32 fs = i;
+        while (i < js_src_len && js_is_id_char(js_src[i])) i++;
+        char *fl = b_strndup(js_src + fs, i - fs);
+        js_pos = i;
+        js_next();
+        AST *r = js_new_ast(A_REGEX);
+        r->s = pat; r->name = fl;
+        return r;
+    }
     if (js_tok.t == TK_NUM) {
         AST *a = js_new_ast(A_NUM);
 
-        a->num = js_tok.num;
+        a->dnum = js_tok.fnum;
         js_next();
         return a;
     }
@@ -429,6 +711,13 @@ static AST *parse_primary(void)
         js_next();
         return a;
     }
+    if (js_tok.t == TK_TEMPLATE) {
+        char *raw = js_tok.s;
+        UINT32 rawlen = js_tok.n;
+        js_next();
+        return parse_template_literal(raw, rawlen);
+    }
+    if (js_kw("class")) return parse_class_def();
     if (js_kw("true") || js_kw("false")) {
         AST *a = js_new_ast(A_BOOL);
 
@@ -444,7 +733,7 @@ static AST *parse_primary(void)
         AST *f = js_new_ast(A_FUNC);
 
         if (js_tok.t == TK_ID) { f->name = js_tok.s; js_next(); }
-        parse_param_list(f->params, &f->nparams);
+        parse_param_list(f);
         f->a = parse_block();
         return f;
     }
@@ -452,6 +741,9 @@ static AST *parse_primary(void)
         char *name = js_tok.s;
 
         js_next();
+        if (b_streq(name, "async") && js_tok.t == '(') {
+            return parse_primary();
+        }
         if (js_tok.t == TOK_ARROW) {
             js_next();
             AST *f = parse_func_body(1);
@@ -510,10 +802,15 @@ static AST *parse_primary(void)
 
         while (!js_parse_err && js_tok.t != ']' && js_tok.t != TK_EOF) {
             if (js_tok.t == ',') { js_next(); continue; }
-            AST *e = parse_assign();
-
-            *tail = e;
-            tail = &e->next;
+            if (js_accept(TOK_SPREAD)) {
+                AST *sp = js_new_ast(A_SPREAD);
+                sp->a = parse_assign();
+                *tail = sp; tail = &sp->next;
+            } else {
+                AST *e = parse_assign();
+                *tail = e;
+                tail = &e->next;
+            }
             if (!js_accept(',')) break;
         }
         js_expect(']');
@@ -526,20 +823,42 @@ static AST *parse_primary(void)
         while (!js_parse_err && js_tok.t != '}' && js_tok.t != TK_EOF) {
             char *key = 0;
 
+            if (js_accept(TOK_SPREAD)) {
+                AST *ex = parse_assign();
+                AST *sp = js_new_ast(A_SPREAD);
+                sp->a = ex;
+                *tail = sp; tail = &sp->next;
+                if (!js_accept(',')) break;
+                continue;
+            }
             if (js_tok.t == TK_ID || js_tok.t == TK_STR) { key = js_tok.s; js_next(); }
             else if (js_tok.t == TK_NUM) {
-                char tmp[24];
+                char tmp[40];
 
-                js_num_str(js_tok.num, tmp);
+                js_dbl_str(js_tok.fnum, tmp);
                 key = b_strdup(tmp);
                 js_next();
             } else { js_set_err("bad object key"); break; }
-            if (!js_accept(':')) { js_set_err("expected :"); break; }
-            AST *v = parse_assign();
-
-            v->name = key;
-            *tail = v;
-            tail = &v->next;
+            if (js_accept(':')) {
+                AST *v = parse_assign();
+                v->name = key;
+                v->next = 0;
+                *tail = v;
+                tail = &v->next;
+            } else if (js_tok.t == '(') {
+                AST *f = js_new_ast(A_FUNC);
+                f->name = key;
+                parse_param_list(f);
+                f->a = parse_block();
+                *tail = f;
+                tail = &f->next;
+            } else {
+                AST *v = js_new_ast(A_IDENT);
+                v->s = key;
+                v->name = key;
+                *tail = v;
+                tail = &v->next;
+            }
             if (!js_accept(',')) break;
         }
         js_expect('}');
@@ -550,12 +869,36 @@ static AST *parse_primary(void)
     return js_new_ast(A_UNDEF);
 }
 
-static AST *parse_postfix(void)
+static AST *parse_postfix_tail(AST *e)
 {
-    AST *e = parse_primary();
-
     for (;;) {
         if (js_parse_err) break;
+        if (js_tok.t == TOK_OPTIONAL) {
+            js_next();
+            if (js_accept('.')) {
+                if (js_tok.t != TK_ID && js_tok.t != TK_NUM) { js_set_err("bad member"); break; }
+                AST *m = js_new_ast(A_MEMBER);
+                m->a = e; m->s = js_tok.s; m->flag = 1;
+                js_next(); e = m; continue;
+            }
+            if (js_accept('[')) {
+                AST *m = js_new_ast(A_INDEX);
+                m->a = e; m->b = parse_expr(); m->flag = 1;
+                js_expect(']'); e = m; continue;
+            }
+            if (js_accept('(')) {
+                AST *c = js_new_ast(A_CALL);
+                c->a = e; c->flag = 1;
+                AST **tail = &c->b;
+                while (!js_parse_err && js_tok.t != ')' && js_tok.t != TK_EOF) {
+                    AST *arg = parse_assign();
+                    *tail = arg; tail = &arg->next;
+                    if (!js_accept(',')) break;
+                }
+                js_expect(')'); e = c; continue;
+            }
+            js_set_err("bad optional chain"); break;
+        }
         if (js_accept('.')) {
             if (js_tok.t != TK_ID && js_tok.t != TK_NUM) { js_set_err("bad member"); break; }
             AST *m = js_new_ast(A_MEMBER);
@@ -598,6 +941,11 @@ static AST *parse_postfix(void)
     return e;
 }
 
+static AST *parse_postfix(void)
+{
+    return parse_postfix_tail(parse_primary());
+}
+
 static AST *parse_unary(void)
 {
     if (js_accept('!')) {
@@ -625,6 +973,12 @@ static AST *parse_unary(void)
         u->op = OP_TYPEOF; u->a = parse_unary();
         return u;
     }
+    if (js_kw("await")) {
+        js_next();
+        AST *u = js_new_ast(A_UN);
+        u->op = OP_AWAIT; u->a = parse_unary();
+        return u;
+    }
     if (js_kw("delete")) {
         js_next();
         AST *u = js_new_ast(A_UN);
@@ -632,11 +986,38 @@ static AST *parse_unary(void)
         u->op = OP_DELETE; u->a = parse_unary();
         return u;
     }
+    if (js_accept('~')) {
+        AST *u = js_new_ast(A_UN);
+        u->op = OP_INV; u->a = parse_unary();
+        return u;
+    }
     if (js_kw("new")) {
         js_next();
-        AST *e = parse_postfix();
-
-        return e;
+        AST *e = parse_primary();
+        while (!js_parse_err) {
+            if (js_accept('.')) {
+                if (js_tok.t != TK_ID && js_tok.t != TK_NUM) { js_set_err("bad member"); break; }
+                AST *m = js_new_ast(A_MEMBER);
+                m->a = e; m->s = js_tok.s; js_next(); e = m;
+            } else if (js_accept('[')) {
+                AST *m = js_new_ast(A_INDEX);
+                m->a = e; m->b = parse_expr(); js_expect(']'); e = m;
+            } else break;
+        }
+        AST *n = js_new_ast(A_NEW);
+        if (js_accept('(')) {
+            AST *c = js_new_ast(A_CALL);
+            c->a = e;
+            AST **tail = &c->b;
+            while (!js_parse_err && js_tok.t != ')' && js_tok.t != TK_EOF) {
+                AST *arg = parse_assign();
+                *tail = arg; tail = &arg->next;
+                if (!js_accept(',')) break;
+            }
+            js_expect(')');
+            n->a = c;
+        } else n->a = e;
+        return parse_postfix_tail(n);
     }
     if (js_tok.t == TOK_INC || js_tok.t == TOK_DEC) {
         AST *u = js_new_ast(A_UPDATE);
@@ -657,15 +1038,25 @@ static AST *make_bin(int op, AST *l, AST *r)
     return b;
 }
 
-static AST *parse_mul(void)
+static AST *parse_pow(void)
 {
     AST *e = parse_unary();
+    if (js_tok.t == TOK_POW) {
+        js_next();
+        e = make_bin(OP_POW, e, parse_pow());
+    }
+    return e;
+}
+
+static AST *parse_mul(void)
+{
+    AST *e = parse_pow();
 
     while (js_tok.t == '*' || js_tok.t == '/' || js_tok.t == '%') {
         int op = js_tok.t == '*' ? OP_MUL : js_tok.t == '/' ? OP_DIV : OP_MOD;
 
         js_next();
-        e = make_bin(op, e, parse_unary());
+        e = make_bin(op, e, parse_pow());
     }
     return e;
 }
@@ -683,15 +1074,28 @@ static AST *parse_add(void)
     return e;
 }
 
-static AST *parse_rel(void)
+static AST *parse_shift(void)
 {
     AST *e = parse_add();
-
-    while (js_tok.t == '<' || js_tok.t == '>' || js_tok.t == TOK_LE || js_tok.t == TOK_GE) {
-        int op = js_tok.t == '<' ? OP_LT : js_tok.t == '>' ? OP_GT : js_tok.t == TOK_LE ? OP_LE : OP_GE;
-
+    while (js_tok.t == TOK_SHL || js_tok.t == TOK_SHR || js_tok.t == TOK_USHR) {
+        int op = js_tok.t == TOK_SHL ? OP_SHL : js_tok.t == TOK_SHR ? OP_SHR : OP_USHR;
         js_next();
         e = make_bin(op, e, parse_add());
+    }
+    return e;
+}
+
+static AST *parse_rel(void)
+{
+    AST *e = parse_shift();
+
+    while (js_tok.t == '<' || js_tok.t == '>' || js_tok.t == TOK_LE || js_tok.t == TOK_GE ||
+           js_kw("in") || js_kw("instanceof")) {
+        int op = js_tok.t == '<' ? OP_LT : js_tok.t == '>' ? OP_GT : js_tok.t == TOK_LE ? OP_LE :
+                 js_tok.t == TOK_GE ? OP_GE : js_kw("in") ? OP_IN : OP_INSTANCEOF;
+
+        js_next();
+        e = make_bin(op, e, parse_shift());
     }
     return e;
 }
@@ -709,11 +1113,39 @@ static AST *parse_eq(void)
     return e;
 }
 
-static AST *parse_and(void)
+static AST *parse_bitand(void)
 {
     AST *e = parse_eq();
+    while (js_accept(TOK_BITAND)) e = make_bin(OP_BITAND, e, parse_eq());
+    return e;
+}
 
-    while (js_accept(TOK_AND)) e = make_bin(OP_AND, e, parse_eq());
+static AST *parse_bitxor(void)
+{
+    AST *e = parse_bitand();
+    while (js_accept(TOK_BITXOR)) e = make_bin(OP_BITXOR, e, parse_bitand());
+    return e;
+}
+
+static AST *parse_bitor(void)
+{
+    AST *e = parse_bitxor();
+    while (js_accept(TOK_BITOR)) e = make_bin(OP_BITOR, e, parse_bitxor());
+    return e;
+}
+
+static AST *parse_nullish(void)
+{
+    AST *e = parse_bitor();
+    while (js_accept(TOK_NULLISH)) e = make_bin(OP_NULLISH, e, parse_bitor());
+    return e;
+}
+
+static AST *parse_and(void)
+{
+    AST *e = parse_nullish();
+
+    while (js_accept(TOK_AND)) e = make_bin(OP_AND, e, parse_nullish());
     return e;
 }
 
@@ -754,6 +1186,13 @@ static AST *parse_assign(void)
     else if (js_tok.t == TOK_MULEQ) op = OP_MULEQ;
     else if (js_tok.t == TOK_DIVEQ) op = OP_DIVEQ;
     else if (js_tok.t == TOK_MODEQ) op = OP_MODEQ;
+    else if (js_tok.t == TOK_POWEQ) op = OP_POW;
+    else if (js_tok.t == TOK_SHL_EQ) op = OP_SHL;
+    else if (js_tok.t == TOK_SHR_EQ) op = OP_SHR;
+    else if (js_tok.t == TOK_USHR_EQ) op = OP_USHR;
+    else if (js_tok.t == TOK_BITAND_EQ) op = OP_BITAND;
+    else if (js_tok.t == TOK_BITOR_EQ) op = OP_BITOR;
+    else if (js_tok.t == TOK_BITXOR_EQ) op = OP_BITXOR;
     if (op >= 0) {
         js_next();
         AST *a = js_new_ast(A_ASSIGN);
@@ -791,6 +1230,42 @@ static AST *parse_var_decl(int need_semi)
     AST **tail = &v->a;
 
     /* var/let/const already consumed by caller */
+    if (js_tok.t == '{' || js_tok.t == '[') {
+        int obj = js_tok.t == '{';
+        char close = obj ? '}' : ']';
+        js_next();
+        AST *d = js_new_ast(A_DESTRUCT);
+        AST **pt = &d->b;
+        while (!js_parse_err && js_tok.t != close && js_tok.t != TK_EOF) {
+            if (obj) {
+                if (js_tok.t != TK_ID && js_tok.t != TK_STR) { js_set_err("bad destructure key"); break; }
+                char *key = js_tok.s;
+                js_next();
+                char *bound = key;
+                if (js_accept(':')) {
+                    if (js_tok.t != TK_ID) { js_set_err("bad destructure name"); break; }
+                    bound = js_tok.s; js_next();
+                }
+                AST *ent = js_new_ast(A_IDENT);
+                ent->s = bound; ent->name = key;
+                *pt = ent; pt = &ent->next;
+            } else {
+                if (js_tok.t == ',') { js_next(); continue; }
+                if (js_tok.t != TK_ID) { js_set_err("bad destructure name"); break; }
+                AST *ent = js_new_ast(A_IDENT);
+                ent->s = js_tok.s; ent->name = 0;
+                js_next();
+                *pt = ent; pt = &ent->next;
+            }
+            if (!js_accept(',')) break;
+        }
+        js_expect(close);
+        if (js_parse_err) return d;
+        js_expect('=');
+        d->a = parse_assign();
+        if (need_semi) js_accept(';');
+        return d;
+    }
     for (;;) {
         if (js_tok.t != TK_ID) { js_set_err("bad var name"); break; }
         AST *d = js_new_ast(A_VAR);
@@ -816,6 +1291,21 @@ static AST *parse_stmt(void)
         js_next();
         return parse_var_decl(1);
     }
+    if (js_kw("async")) {
+        UINT32 sp = js_pos; Tok st = js_tok;
+        js_next();
+        if (js_kw("function")) {
+            js_next();
+            AST *f = js_new_ast(A_FUNC);
+            if (js_tok.t != TK_ID) { js_set_err("function name missing"); return 0; }
+            f->name = js_tok.s;
+            js_next();
+            parse_param_list(f);
+            f->a = parse_block();
+            return f;
+        }
+        js_pos = sp; js_tok = st;
+    }
     if (js_kw("function")) {
         js_next();
         AST *f = js_new_ast(A_FUNC);
@@ -823,9 +1313,82 @@ static AST *parse_stmt(void)
         if (js_tok.t != TK_ID) { js_set_err("function name missing"); return 0; }
         f->name = js_tok.s;
         js_next();
-        parse_param_list(f->params, &f->nparams);
+        parse_param_list(f);
         f->a = parse_block();
         return f;
+    }
+    if (js_kw("class")) {
+        return parse_class_def();
+    }
+    if (js_kw("try")) {
+        js_next();
+        AST *t = js_new_ast(A_TRY);
+        if (js_tok.t != '{') { js_set_err("expected {"); return t; }
+        t->a = parse_block();
+        if (js_kw("catch")) {
+            js_next();
+            if (js_accept('(')) {
+                if (js_tok.t == TK_ID) { t->s = js_tok.s; js_next(); }
+                js_expect(')');
+            }
+            if (js_tok.t != '{') { js_set_err("expected {"); return t; }
+            t->b = parse_block();
+        }
+        if (js_kw("finally")) {
+            js_next();
+            if (js_tok.t != '{') { js_set_err("expected {"); return t; }
+            t->c = parse_block();
+        }
+        return t;
+    }
+    if (js_kw("throw")) {
+        js_next();
+        AST *r = js_new_ast(A_THROW);
+        r->a = parse_expr();
+        js_accept(';');
+        return r;
+    }
+    if (js_kw("switch")) {
+        js_next();
+        js_expect('(');
+        AST *sw = js_new_ast(A_SWITCH);
+        sw->a = parse_expr();
+        js_expect(')');
+        js_expect('{');
+        AST **ct = &sw->b;
+        while (!js_parse_err && js_tok.t != '}' && js_tok.t != TK_EOF) {
+            AST *cs = js_new_ast(A_CASE);
+            if (js_kw("case")) {
+                js_next();
+                cs->a = parse_expr();
+                js_expect(':');
+            } else if (js_kw("default")) {
+                js_next();
+                js_expect(':');
+            } else { js_set_err("bad switch case"); break; }
+            AST **st = &cs->b;
+            while (!js_parse_err && js_tok.t != '}' && !js_kw("case") && !js_kw("default") && js_tok.t != TK_EOF) {
+                AST *stm = parse_stmt();
+                if (!stm) break;
+                *st = stm;
+                while (*st) st = &(*st)->next;
+            }
+            *ct = cs;
+            ct = &cs->next;
+        }
+        js_expect('}');
+        return sw;
+    }
+    if (js_kw("do")) {
+        js_next();
+        AST *d = js_new_ast(A_DO);
+        d->a = parse_stmt();
+        if (js_kw("while")) js_next();
+        js_expect('(');
+        d->b = parse_expr();
+        js_expect(')');
+        js_accept(';');
+        return d;
     }
     if (js_kw("if")) {
         js_next();
@@ -854,12 +1417,32 @@ static AST *parse_stmt(void)
         AST *f = js_new_ast(A_FOR);
         AST *init = 0;
 
-        if (js_tok.t == ';') { js_next(); }
-        else if (js_kw("var") || js_kw("let") || js_kw("const")) {
+        if (js_kw("var") || js_kw("let") || js_kw("const")) {
+            UINT32 save_pos = js_pos;
+            Tok save_tok = js_tok;
+            js_next();
+            if (js_tok.t == TK_ID) {
+                char *vname = js_tok.s;
+                js_next();
+                if (js_kw("of") || js_kw("in")) {
+                    int is_in = js_kw("in");
+                    js_next();
+                    AST *fo = js_new_ast(A_FOR_OF);
+                    fo->s = vname;
+                    fo->flag = (UINT8)is_in;
+                    fo->a = parse_expr();
+                    js_expect(')');
+                    fo->b = parse_stmt();
+                    return fo;
+                }
+            }
+            js_pos = save_pos; js_tok = save_tok;
             js_next();
             init = parse_var_decl(0);
             js_expect(';');
-        } else {
+        }
+        if (!init && js_tok.t == ';') { js_next(); }
+        else if (!init && !(js_kw("var") || js_kw("let") || js_kw("const"))) {
             init = parse_expr();
             js_expect(';');
         }
@@ -923,7 +1506,8 @@ enum {
     M_INCLUDES, M_STARTSWITH, M_ENDSWITH, M_REPLACE, M_REPEAT,
     M_CONSOLE_LOG, M_CONSOLE_ERR,
     M_MATH_FLOOR, M_MATH_CEIL, M_MATH_ROUND, M_MATH_ABS, M_MATH_MIN, M_MATH_MAX,
-    M_MATH_POW, M_MATH_SQRT, M_MATH_RANDOM,
+    M_MATH_POW, M_MATH_SQRT, M_MATH_RANDOM, M_MATH_SIN, M_MATH_COS, M_MATH_TAN,
+    M_MATH_LOG, M_MATH_EXP, M_MATH_ROUND2,
     M_DOM_APPEND, M_DOM_REMOVE_CHILD, M_DOM_INSERT_BEFORE, M_DOM_REMOVE,
     M_DOM_GETATTR, M_DOM_SETATTR, M_DOM_REMATTR, M_DOM_QS, M_DOM_QSA, M_DOM_GETTAG,
     M_DOM_GETCLASS, M_DOM_ADDLISTENER, M_DOM_REMLISTENER, M_DOM_CLICK, M_DOM_FOCUS,
@@ -933,7 +1517,17 @@ enum {
     M_WIN_ALERT, M_WIN_SETTIMEOUT, M_WIN_SETINTERVAL, M_WIN_CLEARTIMEOUT,
     M_WIN_CLEARINTERVAL, M_EVENT_PREVENT, M_EVENT_STOP,
     M_G_PARSEINT, M_G_PARSEFLOAT, M_G_ISNAN, M_G_ENCODE, M_G_DECODE,
-    M_DOC_ADDLISTENER, M_G_DATE_NOW, M_G_STRING, M_G_NUMBER, M_G_BOOLEAN, M_G_ARRAY
+    M_DOC_ADDLISTENER, M_G_DATE_NOW, M_G_STRING, M_G_NUMBER, M_G_BOOLEAN, M_G_ARRAY,
+    M_G_ERROR, M_OBJ_KEYS, M_OBJ_VALUES, M_OBJ_ENTRIES, M_OBJ_ASSIGN,
+    M_JSON_STRINGIFY, M_JSON_PARSE, M_ARR_ISARRAY,
+    M_REDUCE, M_FIND, M_FINDINDEX, M_SOME, M_EVERY, M_ARRAY_INCLUDES,
+    M_PADSTART, M_PADEND, M_REPLACEALL, M_TRIMSTART, M_TRIMEND,
+    M_SPLICE, M_FILL, M_FLAT, M_ARR_AT, M_LASTINDEXOF, M_ARRAY_FROM,
+    M_STRING_FROMCHAR, M_TOFIXED, M_OBJ_CREATE, M_MATH_TRUNC, M_MATH_SIGN,
+    M_STORAGE_GET, M_STORAGE_SET, M_STORAGE_REMOVE, M_STORAGE_CLEAR,
+    M_WIN_FETCH, M_PROMISE_THEN, M_PROMISE_CATCH, M_PROMISE_FINALLY,
+    M_RESP_TEXT, M_RESP_JSON, M_PROMISE_RESOLVE, M_PROMISE_REJECT, M_PROMISE_ALL,
+    M_REGEX_TEST, M_REGEX_EXEC, M_MATCH, M_SEARCH, M_G_REGEXP
 };
 
 static JVal js_native_dispatch(JObj *f, JVal thisv, JVal *args, int nargs);
@@ -973,7 +1567,7 @@ static JVal js_dom_val(BNode *n)
 
 static JVal js_to_string(JVal v);
 static JVal js_str_concat(JVal a, JVal b);
-static INT64 js_to_number(JVal v);
+static double js_to_number(JVal v);
 static int js_truthy(JVal v);
 
 static JVal js_array_new(int cap)
@@ -1025,8 +1619,13 @@ static void js_prop_set(JObj *o, const char *name, JVal v)
     if (!p) return;
     p->name = b_strdup(name);
     p->v = v;
-    p->next = o->props;
-    o->props = p;
+    p->next = 0;
+    if (!o->props) o->props = p;
+    else {
+        JProp *tail = o->props;
+        while (tail->next) tail = tail->next;
+        tail->next = p;
+    }
 }
 
 static void js_prop_del(JObj *o, const char *name)
@@ -1059,30 +1658,41 @@ static int js_str_cmp(JStr *a, JStr *b)
     return (int)a->len - (int)b->len;
 }
 
-static INT64 js_to_number(JVal v)
+static double js_to_number(JVal v)
 {
     if (v.k == 3) return v.num;
-    if (v.k == 2) return v.num ? 1 : 0;
-    if (v.k == 1) return 0;
+    if (v.k == 2) return v.num ? 1.0 : 0.0;
+    if (v.k == 1) return 0.0;
     if (v.k == 4) {
         JStr *st = (JStr *)v.p;
         const char *s = st->s;
         UINT32 i = 0;
         int neg = 0;
 
-        while (i < st->len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n')) i++;
+        while (i < st->len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
         if (i < st->len && s[i] == '-') { neg = 1; i++; }
         else if (i < st->len && s[i] == '+') i++;
-        INT64 n = 0;
+        double n = 0;
         int got = 0;
 
-        while (i < st->len && s[i] >= '0' && s[i] <= '9') { n = n * 10 + (s[i] - '0'); i++; got = 1; }
-        if (!got) return 0;
+        while (i < st->len && s[i] >= '0' && s[i] <= '9') { n = n * 10.0 + (s[i] - '0'); i++; got = 1; }
+        if (i < st->len && s[i] == '.') {
+            i++;
+            double div = 10.0;
+            while (i < st->len && s[i] >= '0' && s[i] <= '9') { n += (s[i] - '0') / div; div *= 10.0; i++; got = 1; }
+        }
+        if (got && i < st->len && (s[i] == 'e' || s[i] == 'E')) {
+            i++; int eneg = 0;
+            if (i < st->len && (s[i] == '+' || s[i] == '-')) { eneg = s[i] == '-'; i++; }
+            int ex = 0, ed = 0;
+            while (i < st->len && s[i] >= '0' && s[i] <= '9') { ex = ex * 10 + (s[i] - '0'); i++; ed = 1; }
+            if (ed) for (int k = 0; k < ex && k < 400; k++) n = eneg ? n / 10.0 : n * 10.0;
+        }
+        if (!got) return 0.0;
         return neg ? -n : n;
     }
-    return 0;
+    return 0.0;
 }
-
 static JVal js_to_string(JVal v)
 {
     if (v.k == 4) return v;
@@ -1090,9 +1700,9 @@ static JVal js_to_string(JVal v)
     if (v.k == 1) return jv_cstr("null");
     if (v.k == 2) return jv_cstr(v.num ? "true" : "false");
     if (v.k == 3) {
-        char buf[32];
+        char buf[48];
 
-        js_num_str(v.num, buf);
+        js_dbl_str(v.num, buf);
         return jv_cstr(buf);
     }
     if (v.k == 5) {
@@ -1165,6 +1775,27 @@ static const char *js_style_prop(const char *name, char *out, UINT32 cap)
     if (b_streq(name, "opacity")) return "opacity";
     if (b_streq(name, "margin")) return "margin";
     if (b_streq(name, "padding")) return "padding";
+    if (b_streq(name, "position")) return "position";
+    if (b_streq(name, "left")) return "left";
+    if (b_streq(name, "top")) return "top";
+    if (b_streq(name, "right")) return "right";
+    if (b_streq(name, "bottom")) return "bottom";
+    if (b_streq(name, "border")) return "border";
+    if (b_streq(name, "borderColor")) return "border-color";
+    if (b_streq(name, "borderWidth")) return "border-width";
+    if (b_streq(name, "borderRadius")) return "border-radius";
+    if (b_streq(name, "flexDirection")) return "flex-direction";
+    if (b_streq(name, "justifyContent")) return "justify-content";
+    if (b_streq(name, "alignItems")) return "align-items";
+    if (b_streq(name, "gap")) return "gap";
+    if (b_streq(name, "marginLeft")) return "margin-left";
+    if (b_streq(name, "marginRight")) return "margin-right";
+    if (b_streq(name, "paddingTop")) return "padding-top";
+    if (b_streq(name, "paddingBottom")) return "padding-bottom";
+    if (b_streq(name, "maxWidth")) return "max-width";
+    if (b_streq(name, "minHeight")) return "min-height";
+    if (b_streq(name, "fontFamily")) return "font-family";
+    if (b_streq(name, "cursor")) return "cursor";
     return 0;
 }
 
@@ -1396,8 +2027,9 @@ static void js_hoist(AST *list, JScope *sc)
 
             f->body = s->a;
             f->nparams = s->nparams;
-            for (int i = 0; i < s->nparams; i++) f->params[i] = s->params[i];
+            for (int i = 0; i < s->nparams; i++) { f->params[i] = s->params[i]; f->defaults[i] = s->defaults[i]; }
             f->name = s->name;
+            f->rest = s->rest;
             f->closure = sc;
             js_define_var(sc, s->name, jv_obj(f));
         } else if (s->t == A_VAR) {
@@ -1415,6 +2047,7 @@ static void js_hoist(AST *list, JScope *sc)
 
 /* returns 0 normal, 1 return, 2 break, 3 continue */
 static JVal js_last_ret;
+static JVal js_thrown_val;
 static int js_completion;
 
 static JVal js_call_val(JVal fn, JVal thisv, JVal *args, int nargs)
@@ -1427,15 +2060,6 @@ static JVal js_call_val(JVal fn, JVal thisv, JVal *args, int nargs)
     if (js_depth > 40) { js_set_err("stack overflow"); return jv_undef(); }
     js_depth++;
     JScope *sc = js_scope_new(f->closure ? f->closure : js_global_scope);
-
-    for (int i = 0; i < f->nparams; i++) {
-        js_bind_local(sc, f->params[i], i < nargs ? args[i] : jv_undef());
-    }
-    js_bind_local(sc, "arguments", js_array_new(nargs + 1));
-    JBinding *ab = js_bind_find(sc, "arguments");
-
-    if (ab && ab->v.k == 5) for (int i = 0; i < nargs; i++) js_array_push(ab->v, args[i]);
-    if (f->name && js_bind_find(sc, f->name) == 0) js_bind_local(sc, f->name, fn);
     JVal saved_this = js_this_cur;
     int saved_comp = js_completion;
     JVal saved_ret = js_last_ret;
@@ -1446,6 +2070,22 @@ static JVal js_call_val(JVal fn, JVal thisv, JVal *args, int nargs)
     js_completion = 0;
     js_last_ret = jv_undef();
     if (f->arrow) js_this_cur = saved_this;
+    for (int i = 0; i < f->nparams; i++) {
+        if (f->rest && i == f->nparams - 1) {
+            JVal ra = js_array_new(nargs - i + 1);
+            for (int k = i; k < nargs; k++) js_array_push(ra, args[k]);
+            js_bind_local(sc, f->params[i], ra);
+            break;
+        }
+        JVal av = i < nargs ? args[i] : jv_undef();
+        if ((i >= nargs || av.k == 0) && f->defaults[i]) av = js_eval_expr(f->defaults[i]);
+        js_bind_local(sc, f->params[i], av);
+    }
+    js_bind_local(sc, "arguments", js_array_new(nargs + 1));
+    JBinding *ab = js_bind_find(sc, "arguments");
+
+    if (ab && ab->v.k == 5) for (int i = 0; i < nargs; i++) js_array_push(ab->v, args[i]);
+    if (f->name && js_bind_find(sc, f->name) == 0) js_bind_local(sc, f->name, fn);
     js_hoist(f->body && f->body->t == A_BLOCK ? f->body->a : f->body, sc);
     if (f->body) {
         if (f->body->t == A_BLOCK) js_exec_list(f->body->a, sc);
@@ -1456,11 +2096,14 @@ static JVal js_call_val(JVal fn, JVal thisv, JVal *args, int nargs)
             js_completion = 1;
         }
     }
+    int thrown = (js_completion == 4);
+    JVal thrown_val = js_thrown_val;
     JVal ret = js_completion == 1 ? js_last_ret : jv_undef();
 
     js_this_cur = saved_this;
     js_cur_scope = saved_scope;
-    js_completion = saved_comp;
+    js_completion = thrown ? 4 : saved_comp;
+    if (thrown) js_thrown_val = thrown_val;
     js_last_ret = saved_ret;
     js_depth--;
     return ret;
@@ -1484,6 +2127,34 @@ static int js_equal(JVal a, JVal b, int strict)
     return 0;
 }
 
+static double js_floor_d(double x)
+{
+    if (x != x || x > 9e15 || x < -9e15) return x;
+    long long i = (long long)x;
+    if ((double)i > x) i--;
+    return (double)i;
+}
+static double js_ceil_d(double x) { return -js_floor_d(-x); }
+static double js_round_d(double x) { return js_floor_d(x + 0.5); }
+static double js_sqrt_d(double x)
+{
+    if (x != x || x < 0) return 0.0 / 0.0;
+    if (x == 0) return 0;
+    double g = x > 1 ? x : 1.0;
+    for (int i = 0; i < 40; i++) g = 0.5 * (g + x / g);
+    return g;
+}
+static double js_pow_d(double a, double b)
+{
+    if (b == 0) return 1;
+    if (b == js_floor_d(b) && b >= 0 && b <= 1024) {
+        double r = 1; long long n = (long long)b;
+        while (n > 0) { if (n & 1) r *= a; a *= a; n >>= 1; }
+        return r;
+    }
+    return js_sqrt_d(a);
+}
+
 static JVal js_eval_bin_op(int op, JVal a, JVal b)
 {
     switch (op) {
@@ -1492,8 +2163,8 @@ static JVal js_eval_bin_op(int op, JVal a, JVal b)
         return jv_num(js_to_number(a) + js_to_number(b));
     case OP_SUB: return jv_num(js_to_number(a) - js_to_number(b));
     case OP_MUL: return jv_num(js_to_number(a) * js_to_number(b));
-    case OP_DIV: { INT64 d = js_to_number(b); INT64 n = js_to_number(a); return jv_num(d ? n / d : 0); }
-    case OP_MOD: { INT64 d = js_to_number(b); INT64 n = js_to_number(a); return jv_num(d ? n % d : 0); }
+    case OP_DIV: { double d = js_to_number(b), n = js_to_number(a); return jv_num(n / d); }
+    case OP_MOD: { double d = js_to_number(b), n = js_to_number(a); return jv_num(n - js_floor_d(n / d) * d); }
     case OP_EQ: return jv_bool(js_equal(a, b, 0));
     case OP_NE: return jv_bool(!js_equal(a, b, 0));
     case OP_SEQ: return jv_bool(js_equal(a, b, 1));
@@ -1506,7 +2177,7 @@ static JVal js_eval_bin_op(int op, JVal a, JVal b)
 
         if (a.k == 4 && b.k == 4) c = js_str_cmp((JStr *)a.p, (JStr *)b.p);
         else {
-            INT64 x = js_to_number(a), y = js_to_number(b);
+            double x = js_to_number(a), y = js_to_number(b);
 
             c = x < y ? -1 : x > y ? 1 : 0;
         }
@@ -1514,6 +2185,31 @@ static JVal js_eval_bin_op(int op, JVal a, JVal b)
         if (op == OP_GT) return jv_bool(c > 0);
         if (op == OP_LE) return jv_bool(c <= 0);
         return jv_bool(c >= 0);
+    }
+    case OP_POW: return jv_num(js_pow_d(js_to_number(a), js_to_number(b)));
+    case OP_BITAND: return jv_num((double)((int)js_to_number(a) & (int)js_to_number(b)));
+    case OP_BITOR: return jv_num((double)((int)js_to_number(a) | (int)js_to_number(b)));
+    case OP_BITXOR: return jv_num((double)((int)js_to_number(a) ^ (int)js_to_number(b)));
+    case OP_SHL: return jv_num((double)((int)js_to_number(a) << ((int)js_to_number(b) & 31)));
+    case OP_SHR: return jv_num((double)((int)js_to_number(a) >> ((int)js_to_number(b) & 31)));
+    case OP_USHR: return jv_num((double)((UINT32)js_to_number(a) >> ((int)js_to_number(b) & 31)));
+    case OP_IN: {
+        if (b.k != 5) return jv_bool(0);
+        JObj *bo = (JObj *)b.p;
+        if (bo->kind == JK_ARRAY) {
+            if (a.k == 3) { int idx = (int)a.num; return jv_bool(idx >= 0 && idx < bo->len); }
+        }
+        JVal ks = js_to_string(a);
+        return jv_bool(js_prop_find(bo, ((JStr *)ks.p)->s) != 0);
+    }
+    case OP_INSTANCEOF: {
+        if (a.k != 5 || b.k != 5) return jv_bool(0);
+        JVal pv = js_get_prop(b, "prototype");
+        if (pv.k != 5) return jv_bool(0);
+        JObj *target = (JObj *)pv.p;
+        JObj *o = ((JObj *)a.p)->proto;
+        for (int guard = 0; o && guard < 64; o = o->proto, guard++) if (o == target) return jv_bool(1);
+        return jv_bool(0);
     }
     default: return jv_undef();
     }
@@ -1528,44 +2224,38 @@ static int js_num_arg(JVal *args, int nargs, int idx, int def, int *ok)
 
 static JVal js_builtin_math(JVal *args, int nargs, int id)
 {
-    INT64 a = nargs > 0 ? js_to_number(args[0]) : 0;
-    INT64 b = nargs > 1 ? js_to_number(args[1]) : 0;
+    double a = nargs > 0 ? js_to_number(args[0]) : 0;
+    double b = nargs > 1 ? js_to_number(args[1]) : 0;
 
     switch (id) {
-    case M_MATH_FLOOR: return jv_num(a);
-    case M_MATH_CEIL: return jv_num(a);
-    case M_MATH_ROUND: return jv_num(a);
+    case M_MATH_FLOOR: return jv_num(js_floor_d(a));
+    case M_MATH_CEIL: return jv_num(js_ceil_d(a));
+    case M_MATH_ROUND: return jv_num(js_round_d(a));
     case M_MATH_ABS: return jv_num(a < 0 ? -a : a);
     case M_MATH_MIN: {
-        INT64 m = nargs > 0 ? js_to_number(args[0]) : 0;
-
-        for (int i = 1; i < nargs; i++) { INT64 v = js_to_number(args[i]); if (v < m) m = v; }
+        double m = nargs > 0 ? js_to_number(args[0]) : 0;
+        for (int i = 1; i < nargs; i++) { double v = js_to_number(args[i]); if (v < m) m = v; }
         return jv_num(m);
     }
     case M_MATH_MAX: {
-        INT64 m = nargs > 0 ? js_to_number(args[0]) : 0;
-
-        for (int i = 1; i < nargs; i++) { INT64 v = js_to_number(args[i]); if (v > m) m = v; }
+        double m = nargs > 0 ? js_to_number(args[0]) : 0;
+        for (int i = 1; i < nargs; i++) { double v = js_to_number(args[i]); if (v > m) m = v; }
         return jv_num(m);
     }
-    case M_MATH_POW: {
-        INT64 r = 1;
-
-        if (b < 0) return jv_num(0);
-        for (INT64 i = 0; i < b && i < 64; i++) r *= a;
-        return jv_num(r);
-    }
-    case M_MATH_SQRT: {
-        if (a <= 0) return jv_num(0);
-        INT64 r = 0;
-
-        while ((r + 1) * (r + 1) <= a && r < 100000) r++;
-        return jv_num(r);
-    }
-    case M_MATH_RANDOM: return jv_num((ticks * 1103515245u + 12345u) % 100);
+    case M_MATH_POW: return jv_num(js_pow_d(a, b));
+    case M_MATH_SQRT: return jv_num(js_sqrt_d(a));
+    case M_MATH_RANDOM: return jv_num((double)((ticks * 1103515245u + 12345u) % 10000) / 10000.0);
+    case M_MATH_SIN: { double x = a, t = x, s = x; for (int k = 1; k < 12; k++) { t *= -x*x / ((2*k)*(2*k+1)); s += t; } return jv_num(s); }
+    case M_MATH_COS: { double x = a, t = 1, s = 1; for (int k = 1; k < 12; k++) { t *= -x*x / ((2*k-1)*(2*k)); s += t; } return jv_num(s); }
+    case M_MATH_TAN: { double s = js_builtin_math(args, nargs, M_MATH_SIN).num; double c = js_builtin_math(args, nargs, M_MATH_COS).num; return jv_num(c ? s / c : 0); }
+    case M_MATH_LOG: { if (a <= 0) return jv_num(a == 0 ? -1.0/0.0 : 0.0/0.0); double y = 0, x = a; while (x > 2) { x /= 2; y += 0.6931471805599453; } while (x < 0.5) { x *= 2; y -= 0.6931471805599453; } double z = (x - 1) / (x + 1), z2 = z * z, t = z, s = 0; for (int k = 0; k < 20; k++) { s += t / (2*k+1); t *= z2; } return jv_num(y + 2 * s); }
+    case M_MATH_EXP: { double x = a, r = 1, t = 1; for (int k = 1; k < 20; k++) { t *= x / k; r += t; } return jv_num(r); }
+    case M_MATH_ROUND2: return jv_num(js_round_d(a * 100.0) / 100.0);
     }
     return jv_undef();
 }
+static int js_re_search(const char *pat, const char *s, UINT32 slen, UINT32 start,
+                        UINT32 *mstart, UINT32 *mend, const char *flags);
 
 static JVal js_str_method(JStr *st, int id, JVal *args, int nargs)
 {
@@ -1581,7 +2271,7 @@ static JVal js_str_method(JStr *st, int id, JVal *args, int nargs)
         JStr *needle = (JStr *)sv.p;
 
         for (UINT32 i = 0; i + needle->len <= len; i++) {
-            if (b_strncmp(s + i, needle->s, needle->len) == 0) return jv_num((INT64)i);
+            if (b_strncmp(s + i, needle->s, needle->len) == 0) return jv_num((double)i);
         }
         return jv_num(-1);
     }
@@ -1655,6 +2345,34 @@ static JVal js_str_method(JStr *st, int id, JVal *args, int nargs)
     }
     case M_REPLACE: {
         if (nargs < 2) return jv_str(s, len);
+        if (args[0].k == 5 && ((JObj *)args[0].p)->kind == JK_REGEX) {
+            JObj *ro = (JObj *)args[0].p;
+            JVal tv = js_to_string(args[1]);
+            JStr *t = (JStr *)tv.p;
+            char pat[256] = ""; const char *rp = ro->re_pat ? ro->re_pat : "";
+            int pi = 0; while (rp[pi] && pi < 255) { pat[pi] = rp[pi]; pi++; } pat[pi] = 0;
+            const char *fl = ro->re_flags ? ro->re_flags : "";
+            int fi = 0, glob = 0;
+            for (int i = 0; fl[i]; i++) { if (fl[i] == 'i') fi = 1; if (fl[i] == 'g') glob = 1; }
+            char fb[4]; int fbn = 0; if (fi) fb[fbn++] = 'i'; fb[fbn] = 0;
+            UINT32 ms = 0, me = 0, pos = 0;
+            int found = js_re_search(pat, s, len, 0, &ms, &me, fb);
+            if (!found) return jv_str(s, len);
+            char *buf = (char *)b_arena_alloc(len + 64 + t->len * 16);
+            if (!buf) return jv_str(s, len);
+            UINT32 out = 0;
+            while (found) {
+                for (UINT32 k = pos; k < ms; k++) buf[out++] = s[k];
+                for (UINT32 k = 0; k < t->len; k++) buf[out++] = t->s[k];
+                UINT32 next = me > ms ? me : ms + 1;
+                pos = next;
+                if (!glob) break;
+                found = js_re_search(pat, s, len, pos, &ms, &me, fb);
+            }
+            for (UINT32 k = pos; k < len; k++) buf[out++] = s[k];
+            buf[out] = 0;
+            return jv_str(buf, out);
+        }
         JVal fv = js_to_string(args[0]), tv = js_to_string(args[1]);
         JStr *f = (JStr *)fv.p, *t = (JStr *)tv.p;
         const char *pos = 0;
@@ -1673,6 +2391,77 @@ static JVal js_str_method(JStr *st, int id, JVal *args, int nargs)
         for (UINT32 i = pre + f->len; i < len; i++) buf[pre + t->len + (i - pre - f->len)] = s[i];
         buf[total] = 0;
         return jv_str(buf, total);
+    }
+    case M_PADSTART:
+    case M_PADEND: {
+        int target = js_num_arg(args, nargs, 0, 0, 0);
+        if (target <= (int)len) return jv_str(s, len);
+        if (target > 4096) target = 4096;
+        JVal pv = nargs > 1 ? js_to_string(args[1]) : jv_cstr(" ");
+        JStr *ps = (JStr *)pv.p;
+        if (!ps || ps->len == 0) { ps = js_mkstr(" ", 1); }
+        UINT32 need = (UINT32)target - len;
+        char *buf = (char *)b_arena_alloc((UINT32)target + 1);
+        if (!buf) return jv_str(s, len);
+        UINT32 p = 0;
+        if (id == M_PADSTART) {
+            for (UINT32 i = 0; i < need; i++) buf[p++] = ps->s[i % ps->len];
+            for (UINT32 i = 0; i < len; i++) buf[p++] = s[i];
+        } else {
+            for (UINT32 i = 0; i < len; i++) buf[p++] = s[i];
+            for (UINT32 i = 0; i < need; i++) buf[p++] = ps->s[i % ps->len];
+        }
+        buf[p] = 0;
+        return jv_str(buf, p);
+    }
+    case M_TRIMSTART: {
+        UINT32 a = 0;
+        while (a < len && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r')) a++;
+        return jv_str(s + a, len - a);
+    }
+    case M_TRIMEND: {
+        UINT32 b = len;
+        while (b > 0 && (s[b-1] == ' ' || s[b-1] == '\t' || s[b-1] == '\n' || s[b-1] == '\r')) b--;
+        return jv_str(s, b);
+    }
+    case M_REPLACEALL: {
+        if (nargs < 2) return jv_str(s, len);
+        JVal fv = js_to_string(args[0]), tv = js_to_string(args[1]);
+        JStr *f = (JStr *)fv.p, *t = (JStr *)tv.p;
+        if (!f || f->len == 0) return jv_str(s, len);
+        UINT32 count = 0;
+        for (UINT32 i = 0; i + f->len <= len;) {
+            if (b_strncmp(s + i, f->s, f->len) == 0) { count++; i += f->len; } else i++;
+        }
+        UINT32 total = len + count * (t->len > f->len ? t->len - f->len : 0) - count * (f->len > t->len ? f->len - t->len : 0);
+        if (total > 65535) total = 65535;
+        char *buf = (char *)b_arena_alloc(total + 1);
+        if (!buf) return jv_str(s, len);
+        UINT32 p = 0, i = 0;
+        while (i < len) {
+            if (i + f->len <= len && b_strncmp(s + i, f->s, f->len) == 0) {
+                for (UINT32 k = 0; k < t->len && p < total; k++) buf[p++] = t->s[k];
+                i += f->len;
+            } else { if (p < total) buf[p++] = s[i]; i++; }
+        }
+        buf[p] = 0;
+        return jv_str(buf, p);
+    }
+    case M_LASTINDEXOF: {
+        if (nargs < 1) return jv_num(-1);
+        JVal sv = js_to_string(args[0]);
+        JStr *nd = (JStr *)sv.p;
+        if (!nd || nd->len > len) return jv_num(-1);
+        for (int i = (int)len - (int)nd->len; i >= 0; i--) {
+            if (b_strncmp(s + i, nd->s, nd->len) == 0) return jv_num((double)i);
+        }
+        return jv_num(-1);
+    }
+    case M_ARR_AT: {
+        int i = js_num_arg(args, nargs, 0, 0, 0);
+        if (i < 0) i = (int)len + i;
+        if (i >= 0 && (UINT32)i < len) return jv_str(s + i, 1);
+        return jv_undef();
     }
     case M_REPEAT: {
         int n = js_num_arg(args, nargs, 0, 0, 0);
@@ -1750,6 +2539,15 @@ static int js_method_for_string(const char *name)
     if (b_streq(name, "endsWith")) return M_ENDSWITH;
     if (b_streq(name, "replace")) return M_REPLACE;
     if (b_streq(name, "repeat")) return M_REPEAT;
+    if (b_streq(name, "padStart")) return M_PADSTART;
+    if (b_streq(name, "padEnd")) return M_PADEND;
+    if (b_streq(name, "replaceAll")) return M_REPLACEALL;
+    if (b_streq(name, "trimStart") || b_streq(name, "trimLeft")) return M_TRIMSTART;
+    if (b_streq(name, "trimEnd") || b_streq(name, "trimRight")) return M_TRIMEND;
+    if (b_streq(name, "lastIndexOf")) return M_LASTINDEXOF;
+    if (b_streq(name, "at")) return M_ARR_AT;
+    if (b_streq(name, "match")) return M_MATCH;
+    if (b_streq(name, "search")) return M_SEARCH;
     return 0;
 }
 
@@ -1768,6 +2566,17 @@ static int js_method_for_array(const char *name)
     if (b_streq(name, "concat")) return M_CONCAT;
     if (b_streq(name, "reverse")) return M_REVERSE;
     if (b_streq(name, "sort")) return M_SORT;
+    if (b_streq(name, "reduce")) return M_REDUCE;
+    if (b_streq(name, "find")) return M_FIND;
+    if (b_streq(name, "findIndex")) return M_FINDINDEX;
+    if (b_streq(name, "some")) return M_SOME;
+    if (b_streq(name, "every")) return M_EVERY;
+    if (b_streq(name, "includes")) return M_ARRAY_INCLUDES;
+    if (b_streq(name, "splice")) return M_SPLICE;
+    if (b_streq(name, "fill")) return M_FILL;
+    if (b_streq(name, "flat")) return M_FLAT;
+    if (b_streq(name, "at")) return M_ARR_AT;
+    if (b_streq(name, "lastIndexOf")) return M_LASTINDEXOF;
     return 0;
 }
 
@@ -2069,6 +2878,7 @@ static JVal js_get_prop(JVal obj, const char *name)
 
                 return sv;
             }
+            if (b_streq(name, "toFixed")) return jv_obj(js_make_native(M_TOFIXED));
         }
         return jv_undef();
     }
@@ -2099,6 +2909,15 @@ static JVal js_get_prop(JVal obj, const char *name)
         if (mid) return jv_obj(js_make_native(mid));
         return jv_undef();
     }
+    if (o->kind == JK_REGEX) {
+        if (b_streq(name, "source")) return jv_cstr(o->re_pat ? o->re_pat : "");
+        if (b_streq(name, "flags")) return jv_cstr(o->re_flags ? o->re_flags : "");
+        if (b_streq(name, "global")) { const char *f = o->re_flags ? o->re_flags : ""; for (int i=0; f[i]; i++) if (f[i]=='g') return jv_bool(1); return jv_bool(0); }
+        if (b_streq(name, "test")) return jv_obj(js_make_native(M_REGEX_TEST));
+        if (b_streq(name, "exec")) return jv_obj(js_make_native(M_REGEX_EXEC));
+        if (b_streq(name, "toString")) return jv_cstr(o->re_pat ? o->re_pat : "");
+        return jv_undef();
+    }
     if (o->kind == JK_DOM) return js_dom_get(o->node, name);
     if (o->kind == JK_DOC) return js_doc_get(o->node, name);
     if (o->kind == JK_CONSOLE) {
@@ -2116,7 +2935,15 @@ static JVal js_get_prop(JVal obj, const char *name)
         if (b_streq(name, "pow")) return jv_obj(js_make_native(M_MATH_POW));
         if (b_streq(name, "sqrt")) return jv_obj(js_make_native(M_MATH_SQRT));
         if (b_streq(name, "random")) return jv_obj(js_make_native(M_MATH_RANDOM));
-        if (b_streq(name, "PI")) return jv_num(3);
+        if (b_streq(name, "sin")) return jv_obj(js_make_native(M_MATH_SIN));
+        if (b_streq(name, "cos")) return jv_obj(js_make_native(M_MATH_COS));
+        if (b_streq(name, "tan")) return jv_obj(js_make_native(M_MATH_TAN));
+        if (b_streq(name, "log")) return jv_obj(js_make_native(M_MATH_LOG));
+        if (b_streq(name, "exp")) return jv_obj(js_make_native(M_MATH_EXP));
+        if (b_streq(name, "PI")) return jv_num(3.141592653589793);
+        if (b_streq(name, "E")) return jv_num(2.718281828459045);
+        if (b_streq(name, "trunc")) return jv_obj(js_make_native(M_MATH_TRUNC));
+        if (b_streq(name, "sign")) return jv_obj(js_make_native(M_MATH_SIGN));
         return jv_undef();
     }
     if (o->kind == JK_LOCATION) {
@@ -2159,6 +2986,10 @@ static JVal js_get_prop(JVal obj, const char *name)
     JProp *p = js_prop_find(o, name);
 
     if (p) return p->v;
+    for (JObj *pr = o->proto; pr; pr = pr->proto) {
+        JProp *pp = js_prop_find(pr, name);
+        if (pp) return pp->v;
+    }
     if (o->kind == JK_WINDOW) {
         int mid = js_method_for_window(name);
 
@@ -2287,6 +3118,407 @@ static void js_class_set_token(BNode *n, const char *cls, int add, int toggle, i
 
 static void js_dispatch_event(BNode *target, const char *type);
 
+static char *js_json_buf;
+static UINT32 js_json_len, js_json_cap;
+
+static void js_json_putc(char c)
+{
+    if (js_json_len + 1 < js_json_cap) js_json_buf[js_json_len++] = c;
+}
+
+static void js_json_puts(const char *s)
+{
+    while (s && *s) js_json_putc(*s++);
+}
+
+static void js_json_put_str(const char *s, UINT32 len)
+{
+    js_json_putc('"');
+    for (UINT32 i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') { js_json_putc('\\'); js_json_putc((char)c); }
+        else if (c == '\n') js_json_puts("\\n");
+        else if (c == '\r') js_json_puts("\\r");
+        else if (c == '\t') js_json_puts("\\t");
+        else if (c < 32) {
+            char hx[] = "0123456789abcdef";
+            js_json_puts("\\u00");
+            js_json_putc(hx[(c >> 4) & 15]);
+            js_json_putc(hx[c & 15]);
+        } else js_json_putc((char)c);
+    }
+    js_json_putc('"');
+}
+
+static void js_json_ser(JVal v, int depth, int in_obj)
+{
+    if (depth > 24) { js_json_puts("null"); return; }
+    if (v.k == 0) { js_json_puts(in_obj ? "" : "null"); return; }
+    if (v.k == 1) { js_json_puts("null"); return; }
+    if (v.k == 2) { js_json_puts(v.num ? "true" : "false"); return; }
+    if (v.k == 3) {
+        if (v.num != v.num || v.num > 1e308 || v.num < -1e308) js_json_puts("null");
+        else { char b[48]; js_dbl_str(v.num, b); js_json_puts(b); }
+        return;
+    }
+    if (v.k == 4) { JStr *st = (JStr *)v.p; js_json_put_str(st->s, st->len); return; }
+    JObj *o = (JObj *)v.p;
+    if (o->kind == JK_FUNC || o->kind == JK_NATIVE) { js_json_puts(in_obj ? "" : "null"); return; }
+    if (o->kind == JK_ARRAY) {
+        js_json_putc('[');
+        for (int i = 0; i < o->len; i++) {
+            if (i) js_json_putc(',');
+            js_json_ser(o->items[i], depth + 1, 0);
+        }
+        js_json_putc(']');
+        return;
+    }
+    js_json_putc('{');
+    int first = 1;
+    for (JProp *pr = o->props; pr; pr = pr->next) {
+        if (pr->v.k == 0 || (pr->v.k == 5 && (((JObj *)pr->v.p)->kind == JK_FUNC || ((JObj *)pr->v.p)->kind == JK_NATIVE))) continue;
+        if (!first) js_json_putc(',');
+        first = 0;
+        js_json_put_str(pr->name, (UINT32)b_strlen(pr->name));
+        js_json_putc(':');
+        js_json_ser(pr->v, depth + 1, 1);
+    }
+    js_json_putc('}');
+}
+
+static JVal js_json_stringify(JVal v)
+{
+    js_json_cap = 32768;
+    js_json_buf = (char *)b_arena_alloc(js_json_cap);
+    js_json_len = 0;
+    if (!js_json_buf) return jv_cstr("");
+    js_json_ser(v, 0, 0);
+    js_json_buf[js_json_len] = 0;
+    return jv_str(js_json_buf, js_json_len);
+}
+
+typedef struct { const char *s; UINT32 n, p; int err; } JPARSE;
+
+static void jp_ws(JPARSE *j) { while (j->p < j->n && (j->s[j->p]==' '||j->s[j->p]=='\t'||j->s[j->p]=='\r'||j->s[j->p]=='\n')) j->p++; }
+
+static JVal jp_value(JPARSE *j);
+
+static JVal jp_string(JPARSE *j)
+{
+    if (j->p >= j->n || j->s[j->p] != '"') { j->err = 1; return jv_undef(); }
+    j->p++;
+    char *buf = (char *)b_arena_alloc(j->n - j->p + 2);
+    UINT32 len = 0;
+    if (!buf) { j->err = 1; return jv_undef(); }
+    while (j->p < j->n && j->s[j->p] != '"') {
+        char c = j->s[j->p++];
+        if (c == '\\' && j->p < j->n) {
+            char e = j->s[j->p++];
+            if (e == 'n') c = '\n';
+            else if (e == 'r') c = '\r';
+            else if (e == 't') c = '\t';
+            else if (e == 'b') c = '\b';
+            else if (e == 'f') c = '\f';
+            else if (e == 'u' && j->p + 3 < j->n) {
+                int v = 0;
+                for (int k = 0; k < 4; k++) {
+                    char h = j->s[j->p++]; int d = h>='0'&&h<='9'?h-'0':h>='a'&&h<='f'?h-'a'+10:h>='A'&&h<='F'?h-'A'+10:-1;
+                    if (d < 0) break; v = v * 16 + d;
+                }
+                c = (char)(v & 255);
+            } else c = e;
+        }
+        buf[len++] = c;
+    }
+    if (j->p >= j->n) { j->err = 1; return jv_undef(); }
+    j->p++;
+    buf[len] = 0;
+    return jv_str(buf, len);
+}
+
+static JVal jp_value(JPARSE *j)
+{
+    jp_ws(j);
+    if (j->p >= j->n) { j->err = 1; return jv_undef(); }
+    char c = j->s[j->p];
+    if (c == '"') return jp_string(j);
+    if (c == '{') {
+        j->p++;
+        JObj *o = js_new_obj(JK_PLAIN);
+        jp_ws(j);
+        if (j->p < j->n && j->s[j->p] == '}') { j->p++; return jv_obj(o); }
+        for (;;) {
+            jp_ws(j);
+            JVal k = jp_string(j);
+            if (j->err) return jv_undef();
+            jp_ws(j);
+            if (j->p >= j->n || j->s[j->p] != ':') { j->err = 1; return jv_undef(); }
+            j->p++;
+            JVal v = jp_value(j);
+            if (j->err) return jv_undef();
+            js_prop_set(o, ((JStr *)k.p)->s, v);
+            jp_ws(j);
+            if (j->p < j->n && j->s[j->p] == ',') { j->p++; continue; }
+            if (j->p < j->n && j->s[j->p] == '}') { j->p++; break; }
+            j->err = 1; return jv_undef();
+        }
+        return jv_obj(o);
+    }
+    if (c == '[') {
+        j->p++;
+        JVal a = js_array_new(4);
+        jp_ws(j);
+        if (j->p < j->n && j->s[j->p] == ']') { j->p++; return a; }
+        for (;;) {
+            JVal v = jp_value(j);
+            if (j->err) return jv_undef();
+            js_array_push(a, v);
+            jp_ws(j);
+            if (j->p < j->n && j->s[j->p] == ',') { j->p++; continue; }
+            if (j->p < j->n && j->s[j->p] == ']') { j->p++; break; }
+            j->err = 1; return jv_undef();
+        }
+        return a;
+    }
+    if (j->p + 4 <= j->n && b_strncmp(j->s + j->p, "true", 4) == 0) { j->p += 4; return jv_bool(1); }
+    if (j->p + 5 <= j->n && b_strncmp(j->s + j->p, "false", 5) == 0) { j->p += 5; return jv_bool(0); }
+    if (j->p + 4 <= j->n && b_strncmp(j->s + j->p, "null", 4) == 0) { j->p += 4; return jv_null(); }
+    UINT32 st = j->p;
+    if (c == '-') j->p++;
+    while (j->p < j->n && j->s[j->p] >= '0' && j->s[j->p] <= '9') j->p++;
+    if (j->p < j->n && j->s[j->p] == '.') { j->p++; while (j->p < j->n && j->s[j->p] >= '0' && j->s[j->p] <= '9') j->p++; }
+    if (j->p < j->n && (j->s[j->p] == 'e' || j->s[j->p] == 'E')) { j->p++; if (j->p<j->n && (j->s[j->p]=='+'||j->s[j->p]=='-')) j->p++; while (j->p<j->n && j->s[j->p]>='0'&&j->s[j->p]<='9') j->p++; }
+    if (j->p == st) { j->err = 1; return jv_undef(); }
+    JStr *stv = js_mkstr(j->s + st, j->p - st);
+    JVal sv = jv_obj(0); /* placeholder */
+    (void)sv;
+    JVal nv; nv.k = 4; nv.num = 0; nv.p = stv;
+    return jv_num(js_to_number(nv));
+}
+
+static JVal js_json_parse_str(JStr *st)
+{
+    JPARSE j;
+    j.s = st->s; j.n = st->len; j.p = 0; j.err = 0;
+    JVal v = jp_value(&j);
+    jp_ws(&j);
+    if (j.err || j.p != j.n) { js_set_err("JSON parse error"); return jv_undef(); }
+    return v;
+}
+
+static JVal js_obj_keys_val(JVal obj, int mode)
+{
+    JVal arr = js_array_new(4);
+    if (obj.k != 5) return arr;
+    JObj *o = (JObj *)obj.p;
+    if (o->kind == JK_ARRAY) {
+        for (int i = 0; i < o->len; i++) {
+            char num[24]; js_num_str(i, num);
+            if (mode == 0) js_array_push(arr, jv_cstr(num));
+            else if (mode == 1) js_array_push(arr, o->items[i]);
+            else {
+                JVal pair = js_array_new(3);
+                js_array_push(pair, jv_cstr(num));
+                js_array_push(pair, o->items[i]);
+                js_array_push(arr, pair);
+            }
+        }
+        return arr;
+    }
+    for (JProp *pr = o->props; pr; pr = pr->next) {
+        if (mode == 0) js_array_push(arr, jv_cstr(pr->name));
+        else if (mode == 1) js_array_push(arr, pr->v);
+        else {
+            JVal pair = js_array_new(3);
+            js_array_push(pair, jv_cstr(pr->name));
+            js_array_push(pair, pr->v);
+            js_array_push(arr, pair);
+        }
+    }
+    return arr;
+}
+
+static int js_re_cls_match(const char *cls, UINT32 clen, char c)
+{
+    int neg = 0; UINT32 i = 0;
+    if (i < clen && cls[i] == '^') { neg = 1; i++; }
+    int hit = 0;
+    while (i < clen) {
+        if (cls[i] == '\\' && i + 1 < clen) {
+            char e = cls[i + 1]; i += 2;
+            if ((e == 'd' && c >= '0' && c <= '9') || (e == 'w' && (js_is_id_char(c))) ||
+                (e == 's' && (c==' '||c=='\t'||c=='\n'||c=='\r')) || e == c) hit = 1;
+            continue;
+        }
+        if (i + 2 < clen && cls[i + 1] == '-') {
+            if (c >= cls[i] && c <= cls[i + 2]) hit = 1;
+            i += 3;
+            continue;
+        }
+        if (cls[i] == c) hit = 1;
+        i++;
+    }
+    return neg ? !hit : hit;
+}
+
+static int js_re_atom(const char *pat, UINT32 plen, UINT32 *used, char c, int flags, int *ok)
+{
+    if (!plen) { *ok = 0; return 0; }
+    int icase = 0;
+    for (int i = 0; flags && flags; i++) { (void)i; break; }
+    (void)icase;
+    if (pat[0] == '.') { *used = 1; *ok = 1; return c != '\n'; }
+    if (pat[0] == '\\' && plen >= 2) {
+        char e = pat[1]; *used = 2; *ok = 1;
+        if (e == 'd') return c >= '0' && c <= '9';
+        if (e == 'D') return !(c >= '0' && c <= '9');
+        if (e == 'w') return js_is_id_char(c);
+        if (e == 'W') return !js_is_id_char(c);
+        if (e == 's') return c==' '||c=='\t'||c=='\n'||c=='\r';
+        if (e == 'S') return !(c==' '||c=='\t'||c=='\n'||c=='\r');
+        if (e == 'n') return c == '\n';
+        if (e == 't') return c == '\t';
+        if (e == 'r') return c == '\r';
+        return c == e;
+    }
+    if (pat[0] == '[') {
+        UINT32 i = 1;
+        while (i < plen && pat[i] != ']') { if (pat[i] == '\\' && i + 1 < plen) i++; i++; }
+        if (i < plen) {
+            *used = i + 1; *ok = 1;
+            return js_re_cls_match(pat + 1, i - 1, c);
+        }
+    }
+    *used = 1; *ok = 1;
+    if (flags & 2) { /* ignore case */ }
+    return pat[0] == c;
+}
+
+static int js_re_alt(const char *pat, UINT32 plen, const char *s, UINT32 slen, UINT32 si,
+                     UINT32 *out_end, const char *flags);
+
+static int js_re_here(const char *pat, UINT32 plen, const char *s, UINT32 slen, UINT32 si,
+                      UINT32 *out_end, const char *flags)
+{
+    if (!plen) { *out_end = si; return 1; }
+    if (pat[0] == '^') {
+        if (si != 0) return 0;
+        return js_re_here(pat + 1, plen - 1, s, slen, si, out_end, flags);
+    }
+    if (pat[0] == '$' && plen == 1) {
+        if (si == slen) { *out_end = si; return 1; }
+        return 0;
+    }
+    UINT32 au = 0; int aok = 0;
+    if (pat[0] == '\\' && plen >= 2) js_re_atom(pat, plen, &au, 0, 0, &aok);
+    else if (pat[0] == '[') js_re_atom(pat, plen, &au, 0, 0, &aok);
+    else { au = 1; aok = 1; }
+    UINT32 q = au;
+    char quant = 0;
+    if (q < plen && (pat[q] == '*' || pat[q] == '+' || pat[q] == '?')) { quant = pat[q]; q++; }
+    if (quant) {
+        UINT32 maxrep = 64;
+        UINT32 positions[65];
+        UINT32 npos = 0;
+        positions[0] = si;
+        while (npos < maxrep) {
+            if (si + npos >= slen) break;
+            UINT32 used = 0; int ok = 0;
+            char c = s[si + npos];
+            /* atom check against char at current */
+            int m = js_re_atom(pat, plen, &used, c, 0, &ok);
+            if (!ok) break;
+            if (flags) { /* ignore-case checks omitted */ }
+            if (!m) break;
+            npos++;
+            positions[npos] = si + npos;
+        }
+        UINT32 minr = quant == '+' ? 1 : 0;
+        UINT32 maxr = quant == '?' ? 1 : npos;
+        if (npos < minr) return 0;
+        if (maxr > npos) maxr = npos;
+        for (UINT32 n = maxr + 1; n > minr; n--) {
+            UINT32 k = n - 1;
+            if (js_re_here(pat + q, plen - q, s, slen, positions[k], out_end, flags)) return 1;
+        }
+        if (minr == 0 && js_re_here(pat + q, plen - q, s, slen, si, out_end, flags)) return 1;
+        return 0;
+    }
+    if (si >= slen) return 0;
+    UINT32 used = 0; int ok = 0;
+    char c = s[si];
+    int m = js_re_atom(pat, plen, &used, c, 0, &ok);
+    if (!ok || !m) {
+        int ic = 0;
+        for (const char *f = flags; f && *f; f++) if (*f == 'i') ic = 1;
+        if (ic) {
+            char c2 = c;
+            if (c2 >= 'A' && c2 <= 'Z') c2 = (char)(c2 + 32);
+            else if (c2 >= 'a' && c2 <= 'z') c2 = (char)(c2 - 32);
+            if (c2 != c) m = js_re_atom(pat, plen, &used, c2, 0, &ok);
+        }
+    }
+    if (!ok || !m) return 0;
+    return js_re_here(pat + used, plen - used, s, slen, si + 1, out_end, flags);
+}
+
+static int js_re_alt(const char *pat, UINT32 plen, const char *s, UINT32 slen, UINT32 si,
+                     UINT32 *out_end, const char *flags)
+{
+    /* split top-level alternatives */
+    UINT32 start = 0; int depth = 0; int incls = 0;
+    for (UINT32 i = 0; i <= plen; i++) {
+        int end = (i == plen);
+        if (!end) {
+            char c = pat[i];
+            if (c == '\\' && i + 1 < plen) { i++; continue; }
+            if (c == '[') incls = 1;
+            else if (c == ']') incls = 0;
+            else if (!incls && c == '(') depth++;
+            else if (!incls && c == ')' && depth > 0) depth--;
+            if (!incls && depth == 0 && c == '|') end = 1;
+        }
+        if (end) {
+            if (js_re_here(pat + start, i - start, s, slen, si, out_end, flags)) return 1;
+            start = i + 1;
+        }
+    }
+    return 0;
+}
+
+static int js_re_search(const char *pat, const char *s, UINT32 slen, UINT32 start,
+                        UINT32 *mstart, UINT32 *mend, const char *flags)
+{
+    UINT32 plen = (UINT32)b_strlen(pat);
+    int anchored = (plen > 0 && pat[0] == '^');
+    for (UINT32 si = start; si <= slen; si++) {
+        UINT32 e = 0;
+        if (js_re_alt(pat, plen, s, slen, si, &e, flags)) {
+            if (mstart) *mstart = si;
+            if (mend) *mend = e;
+            return 1;
+        }
+        if (anchored) break;
+    }
+    return 0;
+}
+
+static JVal js_promise_wrap(JVal v)
+{
+    if (v.k == 5 && ((JObj *)v.p)->kind == JK_PLAIN) {
+        JProp *pp = js_prop_find((JObj *)v.p, "__promise");
+        if (pp) return v;
+    }
+    JObj *p = js_new_obj(JK_PLAIN);
+    if (!p) return v;
+    js_prop_set(p, "__promise", jv_bool(1));
+    js_prop_set(p, "__val", v);
+    js_prop_set(p, "then", jv_obj(js_make_native(M_PROMISE_THEN)));
+    js_prop_set(p, "catch", jv_obj(js_make_native(M_PROMISE_CATCH)));
+    js_prop_set(p, "finally", jv_obj(js_make_native(M_PROMISE_FINALLY)));
+    return jv_obj(p);
+}
+
 static JVal js_native_dispatch(JObj *f, JVal thisv, JVal *args, int nargs)
 {
     int id = f->native_id;
@@ -2311,9 +3543,15 @@ static JVal js_native_dispatch(JObj *f, JVal thisv, JVal *args, int nargs)
     case M_MATH_POW:
     case M_MATH_SQRT:
     case M_MATH_RANDOM:
+    case M_MATH_SIN:
+    case M_MATH_COS:
+    case M_MATH_TAN:
+    case M_MATH_LOG:
+    case M_MATH_EXP:
+    case M_MATH_ROUND2:
         return js_builtin_math(args, nargs, id);
     case M_G_DATE_NOW:
-        return jv_num((INT64)(ticks * 10));
+        return jv_num((double)(ticks * 10));
 
     /* globals */
     case M_WIN_ALERT:
@@ -2334,30 +3572,36 @@ static JVal js_native_dispatch(JObj *f, JVal thisv, JVal *args, int nargs)
         const char *s = st->s;
         UINT32 i = 0;
         int neg = 0;
-
         while (i < st->len && (s[i] == ' ' || s[i] == '\t')) i++;
         if (i < st->len && s[i] == '-') { neg = 1; i++; }
         else if (i < st->len && s[i] == '+') i++;
-        INT64 v = 0;
-        int radix = (id == M_G_PARSEINT && nargs > 1) ? (int)js_to_number(args[1]) : 10;
-
+        if (id == M_G_PARSEFLOAT) {
+            double v = 0; int got = 0;
+            while (i < st->len && s[i] >= '0' && s[i] <= '9') { v = v * 10.0 + (s[i] - '0'); i++; got = 1; }
+            if (i < st->len && s[i] == '.') {
+                i++; double div = 10.0;
+                while (i < st->len && s[i] >= '0' && s[i] <= '9') { v += (s[i] - '0') / div; div *= 10.0; i++; got = 1; }
+            }
+            return jv_num(got ? (neg ? -v : v) : 0.0 / 0.0);
+        }
+        long long v = 0;
+        int radix = (nargs > 1) ? (int)js_to_number(args[1]) : 10;
         if (radix == 0) radix = 10;
         if (radix == 16 && i + 1 < st->len && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X')) i += 2;
         while (i < st->len) {
-            char c = s[i];
-            int d = -1;
-
+            char c = s[i]; int d = -1;
             if (c >= '0' && c <= '9') d = c - '0';
             else if (c >= 'a' && c <= 'z') d = c - 'a' + 10;
             else if (c >= 'A' && c <= 'Z') d = c - 'A' + 10;
             if (d < 0 || d >= radix) break;
-            v = v * radix + d;
-            i++;
+            v = v * radix + d; i++;
         }
-        return jv_num(neg ? -v : v);
+        return jv_num((double)(neg ? -v : v));
     }
-    case M_G_ISNAN:
-        return jv_bool(0);
+    case M_G_ISNAN: {
+        double v = nargs > 0 ? js_to_number(args[0]) : 0;
+        return jv_bool(v != v);
+    }
     case M_G_ENCODE:
     case M_G_DECODE: {
         JVal sv = nargs > 0 ? js_to_string(args[0]) : jv_cstr("");
@@ -2382,6 +3626,8 @@ static JVal js_native_dispatch(JObj *f, JVal thisv, JVal *args, int nargs)
     case M_SUBSTR: case M_SLICE:
     case M_TOUPPER: case M_TOLOWER: case M_TRIM: case M_SPLIT:
     case M_INCLUDES: case M_STARTSWITH: case M_ENDSWITH: case M_REPLACE: case M_REPEAT:
+    case M_PADSTART: case M_PADEND: case M_REPLACEALL: case M_TRIMSTART: case M_TRIMEND:
+    case M_LASTINDEXOF: case M_ARR_AT:
         if (thisv.k == 4) return js_str_method((JStr *)thisv.p, id, args, nargs);
         if (thisv.k == 5 && to->kind == JK_ARRAY) {
             if (id == M_SLICE) {
@@ -2402,6 +3648,17 @@ static JVal js_native_dispatch(JObj *f, JVal thisv, JVal *args, int nargs)
             if (id == M_INDEXOF) {
                 if (nargs < 1) return jv_num(-1);
                 for (int i = 0; i < to->len; i++) if (js_equal(to->items[i], args[0], 1)) return jv_num(i);
+                return jv_num(-1);
+            }
+            if (id == M_ARR_AT) {
+                int i = nargs > 0 ? (int)js_to_number(args[0]) : 0;
+                if (i < 0) i = to->len + i;
+                if (i >= 0 && i < to->len) return to->items[i];
+                return jv_undef();
+            }
+            if (id == M_LASTINDEXOF) {
+                if (nargs < 1) return jv_num(-1);
+                for (int i = to->len - 1; i >= 0; i--) if (js_equal(to->items[i], args[0], 1)) return jv_num(i);
                 return jv_num(-1);
             }
         }
@@ -2453,7 +3710,7 @@ static JVal js_native_dispatch(JObj *f, JVal thisv, JVal *args, int nargs)
     case M_FILTER:
         if (thisv.k == 5 && to->kind == JK_ARRAY && nargs > 0) {
             JVal fn = args[0];
-            JVal out = (id == M_MAP) ? js_array_new(to->len + 1) : jv_undef();
+            JVal out = (id == M_MAP || id == M_FILTER) ? js_array_new(to->len + 1) : jv_undef();
 
             for (int i = 0; i < to->len; i++) {
                 JVal ca[3];
@@ -2467,6 +3724,119 @@ static JVal js_native_dispatch(JObj *f, JVal thisv, JVal *args, int nargs)
             return id == M_MAP || id == M_FILTER ? out : jv_undef();
         }
         return (id == M_MAP || id == M_FILTER) ? js_array_new(1) : jv_undef();
+    case M_REDUCE:
+        if (thisv.k == 5 && to->kind == JK_ARRAY) {
+            int start = 0;
+            JVal acc = jv_undef();
+            if (nargs > 1) acc = args[1];
+            else if (to->len > 0) acc = to->items[0], start = 1;
+            else return jv_undef();
+            for (int i = start; i < to->len; i++) {
+                JVal ca[4];
+                ca[0] = acc; ca[1] = to->items[i]; ca[2] = jv_num(i); ca[3] = thisv;
+                acc = js_call_val(args[0], thisv, ca, 4);
+                if (js_completion) return acc;
+            }
+            return acc;
+        }
+        return jv_undef();
+    case M_FIND:
+    case M_FINDINDEX:
+    case M_SOME:
+    case M_EVERY:
+    case M_ARRAY_INCLUDES:
+        if (thisv.k == 5 && to->kind == JK_ARRAY) {
+            if (id == M_ARRAY_INCLUDES) {
+                for (int i = 0; i < to->len; i++) if (nargs > 0 && js_equal(to->items[i], args[0], 1)) return jv_bool(1);
+                return jv_bool(0);
+            }
+            if (nargs < 1) return id == M_FINDINDEX ? jv_num(-1) : (id == M_EVERY ? jv_bool(1) : jv_bool(0));
+            int every = 1, some = 0;
+            for (int i = 0; i < to->len; i++) {
+                JVal ca[3];
+                ca[0] = to->items[i]; ca[1] = jv_num(i); ca[2] = thisv;
+                JVal r = js_call_val(args[0], thisv, ca, 3);
+                int t = js_truthy(r);
+                if (id == M_FIND && t) return to->items[i];
+                if (id == M_FINDINDEX && t) return jv_num(i);
+                if (id == M_SOME && t) return jv_bool(1);
+                if (id == M_EVERY && !t) every = 0;
+                if (t) some = 1;
+            }
+            if (id == M_FIND) return jv_undef();
+            if (id == M_FINDINDEX) return jv_num(-1);
+            if (id == M_SOME) return jv_bool(some);
+            if (id == M_EVERY) return jv_bool(every);
+        }
+        return jv_undef();
+    case M_SPLICE:
+        if (thisv.k == 5 && to->kind == JK_ARRAY) {
+            int start = nargs > 0 ? (int)js_to_number(args[0]) : 0;
+            if (start < 0) start = to->len + start;
+            if (start < 0) start = 0;
+            if (start > to->len) start = to->len;
+            int del = nargs > 1 ? (int)js_to_number(args[1]) : to->len - start;
+            if (del < 0) del = 0;
+            if (start + del > to->len) del = to->len - start;
+            JVal removed = js_array_new(del + 1);
+            for (int i = 0; i < del; i++) js_array_push(removed, to->items[start + i]);
+            int ins = nargs > 2 ? nargs - 2 : 0;
+            int newlen = to->len - del + ins;
+            JVal *ni = (JVal *)b_arena_alloc((UINT32)(newlen + 2) * sizeof(JVal));
+            if (!ni) return removed;
+            for (int i = 0; i < start; i++) ni[i] = to->items[i];
+            for (int i = 0; i < ins; i++) ni[start + i] = args[2 + i];
+            for (int i = start + del; i < to->len; i++) ni[i - del + ins] = to->items[i];
+            to->items = ni; to->len = newlen; to->cap = newlen + 2;
+            return removed;
+        }
+        return jv_undef();
+    case M_FILL:
+        if (thisv.k == 5 && to->kind == JK_ARRAY) {
+            JVal v = nargs > 0 ? args[0] : jv_undef();
+            int start = nargs > 1 ? (int)js_to_number(args[1]) : 0;
+            int end = nargs > 2 ? (int)js_to_number(args[2]) : to->len;
+            if (start < 0) start = to->len + start;
+            if (end < 0) end = to->len + end;
+            if (start < 0) start = 0;
+            if (end > to->len) end = to->len;
+            for (int i = start; i < end; i++) to->items[i] = v;
+            return thisv;
+        }
+        return jv_undef();
+    case M_FLAT:
+        if (thisv.k == 5 && to->kind == JK_ARRAY) {
+            JVal out = js_array_new(to->len + 1);
+            for (int i = 0; i < to->len; i++) {
+                JVal it = to->items[i];
+                if (it.k == 5 && ((JObj *)it.p)->kind == JK_ARRAY) {
+                    JObj *ao = (JObj *)it.p;
+                    for (int k = 0; k < ao->len; k++) js_array_push(out, ao->items[k]);
+                } else js_array_push(out, it);
+            }
+            return out;
+        }
+        return js_array_new(1);
+    case M_ARRAY_FROM: {
+        JVal out = js_array_new(4);
+        if (nargs < 1) return out;
+        JVal src = args[0];
+        if (src.k == 5 && ((JObj *)src.p)->kind == JK_ARRAY) {
+            JObj *ao = (JObj *)src.p;
+            for (int i = 0; i < ao->len; i++) js_array_push(out, ao->items[i]);
+        } else if (src.k == 4) {
+            JStr *st = (JStr *)src.p;
+            for (UINT32 i = 0; i < st->len; i++) js_array_push(out, jv_str(st->s + i, 1));
+        } else if (src.k == 5) {
+            JVal lv = js_get_prop(src, "length");
+            int n = (int)js_to_number(lv);
+            if (n > 0 && n < 10000) for (int i = 0; i < n; i++) {
+                char idx[24]; js_num_str(i, idx);
+                js_array_push(out, js_get_prop(src, idx));
+            }
+        }
+        return out;
+    }
     case M_REVERSE:
         if (thisv.k == 5 && to->kind == JK_ARRAY) {
             for (int i = 0, j = to->len - 1; i < j; i++, j--) {
@@ -2510,6 +3880,265 @@ static JVal js_native_dispatch(JObj *f, JVal thisv, JVal *args, int nargs)
         }
         return js_array_new(1);
 
+    case M_STRING_FROMCHAR: {
+        char *buf = (char *)b_arena_alloc((UINT32)(nargs + 1));
+        int n = 0;
+        if (buf) {
+            for (int i = 0; i < nargs; i++) buf[n++] = (char)((int)js_to_number(args[i]) & 0xFF);
+            buf[n] = 0;
+        }
+        return jv_str(buf ? buf : "", (UINT32)n);
+    }
+    case M_TOFIXED: {
+        double v = js_to_number(thisv);
+        int d = nargs > 0 ? (int)js_to_number(args[0]) : 0;
+        if (d < 0) d = 0; if (d > 10) d = 10;
+        int neg = v < 0; if (neg) v = -v;
+        double mul = 1; for (int i = 0; i < d; i++) mul *= 10.0;
+        long long iv = (long long)(v * mul + 0.5);
+        char tmp[64]; int p = 0;
+        if (neg) tmp[p++] = '-';
+        char digs[32]; int dn = 0;
+        if (iv == 0) digs[dn++] = '0';
+        while (iv > 0) { digs[dn++] = (char)('0' + (iv % 10)); iv /= 10; }
+        if (d == 0) { while (dn > 0) tmp[p++] = digs[--dn]; }
+        else {
+            if (dn <= d) { tmp[p++] = '0'; tmp[p++] = '.'; for (int i = dn; i < d; i++) tmp[p++] = '0'; for (int i = dn - 1; i >= 0; i--) tmp[p++] = digs[i]; }
+            else { for (int i = dn - 1; i >= 0; i--) { tmp[p++] = digs[i]; if (i == d) tmp[p++] = '.'; } }
+        }
+        tmp[p] = 0;
+        return jv_cstr(tmp);
+    }
+    case M_OBJ_CREATE: {
+        JObj *o = js_new_obj(JK_PLAIN);
+        if (nargs > 0 && args[0].k == 5) o->proto = (JObj *)args[0].p;
+        return jv_obj(o);
+    }
+    case M_MATH_TRUNC:
+        return jv_num(nargs > 0 ? (js_to_number(args[0]) >= 0 ? js_floor_d(js_to_number(args[0])) : js_ceil_d(js_to_number(args[0]))) : 0);
+    case M_MATH_SIGN: {
+        double v = nargs > 0 ? js_to_number(args[0]) : 0;
+        return jv_num(v > 0 ? 1 : v < 0 ? -1 : v);
+    }
+    case M_STORAGE_GET: {
+        if (nargs < 1) return jv_null();
+        JVal kv = js_to_string(args[0]);
+        JVal store = js_get_prop(jv_obj(js_global_obj), "localStorage");
+        if (store.k == 5) {
+            JVal v = js_get_prop(store, ((JStr *)kv.p)->s);
+            return v.k == 0 ? jv_null() : v;
+        }
+        return jv_null();
+    }
+    case M_STORAGE_SET: {
+        if (nargs < 2) return jv_undef();
+        JVal kv = js_to_string(args[0]), vv = js_to_string(args[1]);
+        JVal store = js_get_prop(jv_obj(js_global_obj), "localStorage");
+        if (store.k == 5) js_prop_set((JObj *)store.p, ((JStr *)kv.p)->s, vv);
+        return jv_undef();
+    }
+    case M_STORAGE_REMOVE: {
+        if (nargs < 1) return jv_undef();
+        JVal kv = js_to_string(args[0]);
+        JVal store = js_get_prop(jv_obj(js_global_obj), "localStorage");
+        if (store.k == 5) js_prop_del((JObj *)store.p, ((JStr *)kv.p)->s);
+        return jv_undef();
+    }
+    case M_STORAGE_CLEAR: {
+        JVal store = js_get_prop(jv_obj(js_global_obj), "localStorage");
+        if (store.k == 5) ((JObj *)store.p)->props = 0;
+        return jv_undef();
+    }
+    case M_WIN_FETCH: {
+        const char *url = "";
+        JVal uv;
+        if (nargs > 0) { uv = js_to_string(args[0]); url = ((JStr *)uv.p)->s; }
+        char rurl[BROW_URL_MAX + 64];
+        url_resolve(js_page_url, url, rurl, sizeof rurl);
+        UINT32 cap = 128 * 1024;
+        UINT8 *buf = (UINT8 *)b_arena_alloc(cap + 2);
+        UINT32 got = 0; int status = 0; char final[BROW_URL_MAX];
+        int rc = -1;
+        if (buf) rc = net_http_fetch(rurl, buf, cap, &got, &status, final, (int)sizeof final);
+        if (!buf) { got = 0; }
+        JObj *o = js_new_obj(JK_PLAIN);
+        js_prop_set(o, "ok", jv_bool(rc == 0 && status >= 200 && status < 400));
+        js_prop_set(o, "status", jv_num(status));
+        js_prop_set(o, "url", jv_cstr(rc == 0 ? final : rurl));
+        js_prop_set(o, "redirected", jv_bool(rc == 0 && final[0] && !b_streq(final, rurl)));
+        if (buf && rc == 0 && got) {
+            char *body = (char *)b_arena_alloc(got + 1);
+            if (body) {
+                for (UINT32 i = 0; i < got; i++) body[i] = (char)buf[i];
+                body[got] = 0;
+                js_prop_set(o, "__body", jv_str(body, got));
+            }
+        } else js_prop_set(o, "__body", jv_cstr(""));
+        js_prop_set(o, "text", jv_obj(js_make_native(M_RESP_TEXT)));
+        js_prop_set(o, "json", jv_obj(js_make_native(M_RESP_JSON)));
+        js_prop_set(o, "then", jv_obj(js_make_native(M_PROMISE_THEN)));
+        return jv_obj(o);
+    }
+    case M_RESP_TEXT:
+        return js_get_prop(thisv, "__body");
+    case M_RESP_JSON: {
+        JVal bv = js_get_prop(thisv, "__body");
+        if (bv.k != 4) return jv_undef();
+        return js_json_parse_str((JStr *)bv.p);
+    }
+    case M_PROMISE_THEN: {
+        JVal val = thisv;
+        if (thisv.k == 5) {
+            JProp *pv = js_prop_find((JObj *)thisv.p, "__val");
+            if (pv) val = pv->v;
+        }
+        if (nargs >= 1 && args[0].k == 5) {
+            JVal ca[1]; ca[0] = val;
+            JVal r = js_call_val(args[0], val, ca, 1);
+            if (js_completion) return r;
+            return js_promise_wrap(r);
+        }
+        return js_promise_wrap(val);
+    }
+    case M_PROMISE_CATCH:
+        return thisv;
+    case M_PROMISE_FINALLY:
+        if (nargs >= 1 && args[0].k == 5) (void)js_call_val(args[0], jv_undef(), 0, 0);
+        return thisv;
+    case M_PROMISE_RESOLVE:
+        return js_promise_wrap(nargs > 0 ? args[0] : jv_undef());
+    case M_PROMISE_REJECT:
+        return js_promise_wrap(nargs > 0 ? args[0] : jv_undef());
+    case M_PROMISE_ALL: {
+        JVal out = js_array_new(4);
+        if (nargs > 0 && args[0].k == 5 && ((JObj *)args[0].p)->kind == JK_ARRAY) {
+            JObj *ao = (JObj *)args[0].p;
+            for (int i = 0; i < ao->len; i++) {
+                JVal v = ao->items[i];
+                if (v.k == 5) {
+                    JProp *pv = js_prop_find((JObj *)v.p, "__val");
+                    if (pv) v = pv->v;
+                }
+                js_array_push(out, v);
+            }
+        }
+        return js_promise_wrap(out);
+    }
+    case M_REGEX_TEST:
+    case M_REGEX_EXEC: {
+        if (thisv.k != 5 || ((JObj *)thisv.p)->kind != JK_REGEX) return jv_bool(0);
+        JObj *ro = (JObj *)thisv.p;
+        if (nargs < 1) return id == M_REGEX_TEST ? jv_bool(0) : jv_null();
+        JVal sv = js_to_string(args[0]);
+        JStr *st = (JStr *)sv.p;
+        UINT32 ms = 0, me = 0;
+        int flags_i = 0; const char *fl = ro->re_flags ? ro->re_flags : "";
+        for (int i = 0; fl[i]; i++) if (fl[i] == 'i') flags_i = 1;
+        char flagbuf[4]; int fb = 0; if (flags_i) flagbuf[fb++] = 'i'; flagbuf[fb] = 0;
+        int hit = js_re_search(ro->re_pat ? ro->re_pat : "", st->s, st->len, 0, &ms, &me, flagbuf);
+        if (id == M_REGEX_TEST) return jv_bool(hit);
+        if (!hit) return jv_null();
+        JVal arr = js_array_new(2);
+        js_array_push(arr, jv_str(st->s + ms, me - ms));
+        js_prop_set((JObj *)arr.p, "index", jv_num((double)ms));
+        js_prop_set((JObj *)arr.p, "input", sv);
+        return arr;
+    }
+    case M_MATCH:
+    case M_SEARCH: {
+        if (thisv.k != 4) return id == M_MATCH ? jv_null() : jv_num(-1);
+        JStr *st = (JStr *)thisv.p;
+        if (nargs < 1) return id == M_MATCH ? jv_null() : jv_num(-1);
+        char pat[256] = ""; const char *flags = "";
+        if (args[0].k == 5 && ((JObj *)args[0].p)->kind == JK_REGEX) {
+            JObj *ro = (JObj *)args[0].p;
+            const char *rp = ro->re_pat ? ro->re_pat : "";
+            int pi = 0; while (rp[pi] && pi < 255) { pat[pi] = rp[pi]; pi++; } pat[pi] = 0;
+            flags = ro->re_flags ? ro->re_flags : "";
+        } else {
+            JVal pv = js_to_string(args[0]);
+            JStr *ps = (JStr *)pv.p;
+            /* escape regex metachars for literal string pattern */
+            int pi = 0;
+            for (UINT32 k = 0; k < ps->len && pi < 250; k++) {
+                char c = ps->s[k];
+                if (c=='.'||c=='*'||c=='+'||c=='?'||c=='('||c==')'||c=='['||c==']'||c=='^'||c=='$'||c=='|'||c==92) { pat[pi++]=92; pat[pi++]=c; }
+                else pat[pi++] = c;
+            }
+            pat[pi] = 0;
+        }
+        int fi = 0; for (int i = 0; flags[i]; i++) if (flags[i] == 'i') fi = 1;
+        char fb[4]; int fbn = 0; if (fi) fb[fbn++] = 'i'; fb[fbn] = 0;
+        UINT32 ms = 0, me = 0;
+        if (!js_re_search(pat, st->s, st->len, 0, &ms, &me, fb)) {
+            if (id == M_SEARCH) return jv_num(-1);
+            int g = 0; for (int i = 0; flags[i]; i++) if (flags[i] == 'g') g = 1;
+            return g ? js_array_new(1) : jv_null();
+        }
+        if (id == M_SEARCH) return jv_num((double)ms);
+        int g = 0; for (int i = 0; flags[i]; i++) if (flags[i] == 'g') g = 1;
+        if (!g) {
+            JVal arr = js_array_new(2);
+            js_array_push(arr, jv_str(st->s + ms, me - ms));
+            js_prop_set((JObj *)arr.p, "index", jv_num((double)ms));
+            js_prop_set((JObj *)arr.p, "input", thisv);
+            return arr;
+        }
+        JVal arr = js_array_new(4);
+        UINT32 pos = 0;
+        while (pos <= st->len && js_re_search(pat, st->s, st->len, pos, &ms, &me, fb)) {
+            js_array_push(arr, jv_str(st->s + ms, me - ms));
+            pos = me > ms ? me : ms + 1;
+        }
+        return arr;
+    }
+    case M_G_REGEXP: {
+        JObj *ro = js_new_obj(JK_REGEX);
+        if (nargs > 0) {
+            JVal pv = js_to_string(args[0]);
+            JStr *ps = (JStr *)pv.p;
+            char *pat = (char *)b_arena_alloc(ps->len + 1);
+            if (pat) { for (UINT32 i = 0; i < ps->len; i++) pat[i] = ps->s[i]; pat[ps->len] = 0; }
+            ro->re_pat = pat ? pat : "";
+        } else ro->re_pat = "";
+        if (nargs > 1) {
+            JVal fv = js_to_string(args[1]);
+            JStr *fs = (JStr *)fv.p;
+            char *fl = (char *)b_arena_alloc(fs->len + 1);
+            if (fl) { for (UINT32 i = 0; i < fs->len; i++) fl[i] = fs->s[i]; fl[fs->len] = 0; }
+            ro->re_flags = fl ? fl : "";
+        } else ro->re_flags = "";
+        return jv_obj(ro);
+    }
+    case M_G_ERROR: {
+        JObj *o = js_new_obj(JK_PLAIN);
+        JVal msg = nargs > 0 ? js_to_string(args[0]) : jv_cstr("");
+        js_prop_set(o, "name", jv_cstr("Error"));
+        js_prop_set(o, "message", msg);
+        js_prop_set(o, "stack", jv_cstr(""));
+        return jv_obj(o);
+    }
+    case M_OBJ_KEYS: return nargs > 0 ? js_obj_keys_val(args[0], 0) : js_array_new(1);
+    case M_OBJ_VALUES: return nargs > 0 ? js_obj_keys_val(args[0], 1) : js_array_new(1);
+    case M_OBJ_ENTRIES: return nargs > 0 ? js_obj_keys_val(args[0], 2) : js_array_new(1);
+    case M_OBJ_ASSIGN: {
+        if (nargs < 1) return jv_undef();
+        for (int i = 1; i < nargs; i++) {
+            if (args[i].k == 5) {
+                JObj *so = (JObj *)args[i].p;
+                for (JProp *pr = so->props; pr; pr = pr->next) js_set_prop(args[0], pr->name, pr->v);
+            }
+        }
+        return args[0];
+    }
+    case M_JSON_STRINGIFY: return js_json_stringify(nargs > 0 ? args[0] : jv_undef());
+    case M_JSON_PARSE: {
+        if (nargs < 1) return jv_undef();
+        JVal sv = js_to_string(args[0]);
+        return js_json_parse_str((JStr *)sv.p);
+    }
+    case M_ARR_ISARRAY:
+        return jv_bool(nargs > 0 && args[0].k == 5 && ((JObj *)args[0].p)->kind == JK_ARRAY);
     /* DOM methods */
     case M_DOM_APPEND: {
         BNode *child = (nargs > 0 && args[0].k == 5 && to && node) ? ((JObj *)args[0].p)->node : 0;
@@ -2783,7 +4412,13 @@ static JVal js_eval_expr(AST *e)
     if (!e || js_parse_err) return jv_undef();
     if (++js_steps > 600000) { js_set_err("script too long"); return jv_undef(); }
     switch (e->t) {
-    case A_NUM: return jv_num(e->num);
+    case A_NUM: return jv_num(e->dnum);
+    case A_REGEX: {
+        JObj *ro = js_new_obj(JK_REGEX);
+        ro->re_pat = e->s;
+        ro->re_flags = e->name ? e->name : "";
+        return jv_obj(ro);
+    }
     case A_STR: return jv_str(e->s, (UINT32)e->num);
     case A_BOOL: return jv_bool((int)e->num);
     case A_NULL: return jv_null();
@@ -2810,18 +4445,99 @@ static JVal js_eval_expr(AST *e)
         }
         return jv_undef();
     }
+    case A_NEW: {
+        JVal callee;
+        JVal args[16];
+        int nargs = 0;
+        AST *ce = e->a;
+        if (ce && ce->t == A_CALL) {
+            AST *fn_expr = ce->a;
+            if (fn_expr->t == A_MEMBER) { callee = js_get_prop(js_eval_expr(fn_expr->a), fn_expr->s); }
+            else callee = js_eval_expr(fn_expr);
+            for (AST *x = ce->b; x && nargs < 16; x = x->next) args[nargs++] = js_eval_expr(x);
+        } else callee = js_eval_expr(ce);
+        if (callee.k == 5 && ((JObj *)callee.p)->kind == JK_NATIVE) {
+            JObj *no = (JObj *)callee.p;
+            if (no->native_id == M_G_ERROR) return no->native(no, jv_undef(), args, nargs);
+            return js_call_val(callee, jv_undef(), args, nargs);
+        }
+        if (callee.k != 5 || ((JObj *)callee.p)->kind != JK_FUNC) { js_set_err("not a constructor"); return jv_undef(); }
+        JObj *inst = js_new_obj(JK_PLAIN);
+        if (inst) {
+            JVal pv = js_get_prop(callee, "prototype");
+            if (pv.k == 5) inst->proto = (JObj *)pv.p;
+        }
+        JVal iv = jv_obj(inst);
+        JVal rv = js_call_val(callee, iv, args, nargs);
+        if (js_completion == 4) return rv;
+        if (rv.k == 5) return rv;
+        return iv;
+    }
+    case A_CLASS: {
+        JObj *ctor = js_new_obj(JK_FUNC);
+        JObj *proto = js_new_obj(JK_PLAIN);
+        if (!ctor || !proto) return jv_undef();
+        ctor->name = e->name;
+        ctor->closure = js_cur_scope ? js_cur_scope : js_global_scope;
+        if (e->c) {
+            JVal pv = js_eval_expr(e->c);
+            if (pv.k == 5) {
+                JVal pp = js_get_prop(pv, "prototype");
+                if (pp.k == 5 && pp.p != proto) proto->proto = (JObj *)pp.p;
+                ctor->proto = (JObj *)pv.p;
+            }
+        }
+        for (AST *m = e->a; m; m = m->next) {
+            JObj *mf = js_new_obj(JK_FUNC);
+            if (!mf) continue;
+            mf->body = m->a;
+            mf->nparams = m->nparams;
+            for (int i = 0; i < m->nparams; i++) { mf->params[i] = m->params[i]; mf->defaults[i] = m->defaults[i]; }
+            mf->name = m->name;
+            mf->rest = m->rest;
+            mf->closure = ctor->closure;
+            if (b_streq(m->name, "constructor")) {
+                ctor->body = mf->body;
+                ctor->nparams = mf->nparams;
+                ctor->rest = mf->rest;
+                for (int i = 0; i < mf->nparams; i++) { ctor->params[i] = mf->params[i]; ctor->defaults[i] = mf->defaults[i]; }
+            } else if (m->flag) {
+                js_prop_set(ctor, m->name, jv_obj(mf));
+            } else {
+                js_prop_set(proto, m->name, jv_obj(mf));
+            }
+        }
+        js_prop_set(ctor, "prototype", jv_obj(proto));
+        if (e->name) js_define_var(js_cur_scope ? js_cur_scope : js_global_scope, e->name, jv_obj(ctor));
+        return jv_obj(ctor);
+    }
     case A_ARRAY: {
         JVal arr = js_array_new(4);
 
-        for (AST *x = e->a; x; x = x->next) js_array_push(arr, js_eval_expr(x));
+        for (AST *x = e->a; x; x = x->next) {
+            if (x->t == A_SPREAD) {
+                JVal sv = js_eval_expr(x->a);
+                if (sv.k == 5 && ((JObj *)sv.p)->kind == JK_ARRAY) {
+                    JObj *ao = (JObj *)sv.p;
+                    for (int i = 0; i < ao->len; i++) js_array_push(arr, ao->items[i]);
+                }
+            } else js_array_push(arr, js_eval_expr(x));
+        }
         return arr;
     }
     case A_OBJECT: {
         JObj *o = js_new_obj(JK_PLAIN);
 
         for (AST *x = e->a; x; x = x->next) {
+            if (x->t == A_SPREAD) {
+                JVal sv = js_eval_expr(x->a);
+                if (sv.k == 5) {
+                    JObj *so = (JObj *)sv.p;
+                    for (JProp *pr = so->props; pr; pr = pr->next) js_prop_set(o, pr->name, pr->v);
+                }
+                continue;
+            }
             JVal v = js_eval_expr(x);
-
             if (x->name) js_prop_set(o, x->name, v);
         }
         return jv_obj(o);
@@ -2831,8 +4547,9 @@ static JVal js_eval_expr(AST *e)
 
         f->body = e->a;
         f->nparams = e->nparams;
-        for (int i = 0; i < e->nparams; i++) f->params[i] = e->params[i];
+        for (int i = 0; i < e->nparams; i++) { f->params[i] = e->params[i]; f->defaults[i] = e->defaults[i]; }
         f->name = e->name;
+        f->rest = e->rest;
         f->closure = js_global_scope;
         f->arrow = e->flag;
         /* closure is current scope chain? We don't track current scope here; use global.
@@ -2842,11 +4559,12 @@ static JVal js_eval_expr(AST *e)
     }
     case A_MEMBER: {
         JVal base = js_eval_expr(e->a);
-
+        if (e->flag && (base.k == 0 || base.k == 1)) return jv_undef();
         return js_get_prop(base, e->s);
     }
     case A_INDEX: {
         JVal base = js_eval_expr(e->a);
+        if (e->flag && (base.k == 0 || base.k == 1)) return jv_undef();
         JVal key = js_eval_expr(e->b);
 
         if (base.k == 4) {
@@ -2886,6 +4604,9 @@ static JVal js_eval_expr(AST *e)
         JVal thisv = jv_undef();
         JVal callee;
 
+        if (e->flag) {
+            /* optional call: only when callee expression is evaluated without error */
+        }
         if (e->a->t == A_MEMBER) {
             JVal base = js_eval_expr(e->a->a);
 
@@ -2908,10 +4629,21 @@ static JVal js_eval_expr(AST *e)
         } else {
             callee = js_eval_expr(e->a);
         }
-        JVal args[16];
+        JVal args[32];
         int nargs = 0;
 
-        for (AST *x = e->b; x && nargs < 16; x = x->next) args[nargs++] = js_eval_expr(x);
+        for (AST *x = e->b; x && nargs < 32; x = x->next) {
+            if (x->t == A_SPREAD) {
+                JVal sv = js_eval_expr(x->a);
+                if (sv.k == 5 && ((JObj *)sv.p)->kind == JK_ARRAY) {
+                    JObj *ao = (JObj *)sv.p;
+                    for (int i = 0; i < ao->len && nargs < 32; i++) args[nargs++] = ao->items[i];
+                } else if (sv.k == 4) {
+                    JStr *st = (JStr *)sv.p;
+                    for (UINT32 i = 0; i < st->len && nargs < 32; i++) args[nargs++] = jv_str(st->s + i, 1);
+                }
+            } else args[nargs++] = js_eval_expr(x);
+        }
         return js_call_val(callee, thisv, args, nargs);
     }
     case A_BIN: {
@@ -2924,6 +4656,10 @@ static JVal js_eval_expr(AST *e)
             JVal a = js_eval_expr(e->a);
 
             return js_truthy(a) ? a : js_eval_expr(e->b);
+        }
+        if (e->op == OP_NULLISH) {
+            JVal a = js_eval_expr(e->a);
+            return (a.k == 0 || a.k == 1) ? js_eval_expr(e->b) : a;
         }
         JVal a = js_eval_expr(e->a);
         JVal b = js_eval_expr(e->b);
@@ -2973,6 +4709,14 @@ static JVal js_eval_expr(AST *e)
         if (e->op == OP_NOT) return jv_bool(!js_truthy(v));
         if (e->op == OP_NEG) return jv_num(-js_to_number(v));
         if (e->op == OP_POS) return jv_num(js_to_number(v));
+        if (e->op == OP_INV) return jv_num((double)(~(int)js_to_number(v)));
+        if (e->op == OP_AWAIT) {
+            if (v.k == 5) {
+                JVal pv = js_get_prop(v, "__val");
+                if (pv.k != 0) return pv;
+            }
+            return v;
+        }
         return v;
     }
     case A_ASSIGN: {
@@ -2996,7 +4740,9 @@ static JVal js_eval_expr(AST *e)
         } else oldv = jv_undef();
         JVal rhs = js_eval_expr(e->b);
         int op = e->op == OP_ADDEQ ? OP_ADD : e->op == OP_SUBEQ ? OP_SUB : e->op == OP_MULEQ ? OP_MUL :
-                 e->op == OP_DIVEQ ? OP_DIV : OP_MOD;
+                 e->op == OP_DIVEQ ? OP_DIV : e->op == OP_MODEQ ? OP_MOD : e->op == OP_POW ? OP_POW :
+                 e->op == OP_SHL ? OP_SHL : e->op == OP_SHR ? OP_SHR : e->op == OP_USHR ? OP_USHR :
+                 e->op == OP_BITAND ? OP_BITAND : e->op == OP_BITOR ? OP_BITOR : OP_BITXOR;
         JVal v = js_eval_bin_op(op, oldv, rhs);
 
         return js_eval_lvalue_store(e->a, v);
@@ -3014,7 +4760,7 @@ static JVal js_eval_expr(AST *e)
             oldv = (base.k == 5 && ((JObj *)base.p)->kind == JK_ARRAY && js_is_digits(((JStr *)ks.p)->s))
                    ? js_arr_index(base, (int)js_to_number(key)) : js_get_prop(base, ((JStr *)ks.p)->s);
         } else oldv = jv_num(0);
-        INT64 n = js_to_number(oldv) + (e->op == OP_INC ? 1 : -1);
+        double n = js_to_number(oldv) + (e->op == OP_INC ? 1 : -1);
 
         js_eval_lvalue_store(e->a, jv_num(n));
         return e->flag ? oldv : jv_num(n);
@@ -3061,8 +4807,9 @@ static int js_exec_list(AST *list, JScope *sc)
 
                 f->body = s->a;
                 f->nparams = s->nparams;
-                for (int i = 0; i < s->nparams; i++) f->params[i] = s->params[i];
+                for (int i = 0; i < s->nparams; i++) { f->params[i] = s->params[i]; f->defaults[i] = s->defaults[i]; }
                 f->name = s->name;
+                f->rest = s->rest;
                 f->closure = sc;
                 js_define_var(sc, s->name, jv_obj(f));
             }
@@ -3090,7 +4837,7 @@ static int js_exec_list(AST *list, JScope *sc)
                 if (s->b) js_exec_list(s->b, sc);
                 if (js_completion == 2) { js_completion = 0; break; }
                 if (js_completion == 3) { js_completion = 0; continue; }
-                if (js_completion == 1) return 1;
+                if (js_completion) return 1;
                 if (++guard > 200000) { js_set_err("loop limit"); break; }
             }
             break;
@@ -3115,9 +4862,133 @@ static int js_exec_list(AST *list, JScope *sc)
                 if (s->d) js_exec_list(s->d, sc);
                 if (js_completion == 2) { js_completion = 0; break; }
                 if (js_completion == 3) { js_completion = 0; }
-                if (js_completion == 1) return 1;
+                if (js_completion) return 1;
                 if (s->c) (void)js_eval_expr(s->c);
                 if (++guard > 200000) { js_set_err("loop limit"); break; }
+            }
+            break;
+        }
+        case A_CLASS:
+            (void)js_eval_expr(s);
+            break;
+        case A_THROW:
+            js_thrown_val = s->a ? js_eval_expr(s->a) : jv_undef();
+            js_completion = 4;
+            return 1;
+        case A_DESTRUCT: {
+            JVal init = js_eval_expr(s->a);
+            int idx = 0;
+            for (AST *ent = s->b; ent; ent = ent->next, idx++) {
+                JVal v = jv_undef();
+                if (ent->name) {
+                    if (init.k == 5) v = js_get_prop(init, ent->name);
+                } else {
+                    if (init.k == 5 && ((JObj *)init.p)->kind == JK_ARRAY) v = js_arr_index(init, idx);
+                    else if (init.k == 4) { JStr *st = (JStr *)init.p; if ((UINT32)idx < st->len) v = jv_str(st->s + idx, 1); }
+                }
+                js_define_var(sc, ent->s, v);
+            }
+            break;
+        }
+        case A_TRY: {
+            int outer_comp = js_completion;
+            JVal outer_thrown = js_thrown_val;
+            js_completion = 0;
+            if (s->a) js_exec_list(s->a->a, sc);
+            if (js_completion == 4 && s->b) {
+                JVal err = js_thrown_val;
+                js_completion = 0;
+                JScope *cs = js_scope_new(js_cur_scope ? js_cur_scope : sc);
+                JScope *saved_sc = js_cur_scope;
+                js_cur_scope = cs;
+                if (s->s) js_bind_local(cs, s->s, err);
+                js_exec_list(s->b->a, cs);
+                js_cur_scope = saved_sc;
+            }
+            if (s->c) {
+                int keep_comp = js_completion;
+                JVal keep_thrown = js_thrown_val;
+                js_completion = 0;
+                js_exec_list(s->c->a, sc);
+                if (js_completion == 0) { js_completion = keep_comp; js_thrown_val = keep_thrown; }
+            }
+            if (js_completion == 0) { js_completion = outer_comp; }
+            if (js_completion != 4) js_thrown_val = outer_thrown;
+            if (js_completion) return 1;
+            break;
+        }
+        case A_DO: {
+            int guard = 0;
+            while (!js_parse_err && !js_completion) {
+                if (s->a) js_exec_list(s->a, sc);
+                if (js_completion == 2) { js_completion = 0; break; }
+                if (js_completion == 3) { js_completion = 0; }
+                if (js_completion) return 1;
+                JVal c = js_eval_expr(s->b);
+                if (!js_truthy(c)) break;
+                if (++guard > 200000) { js_set_err("loop limit"); break; }
+            }
+            break;
+        }
+        case A_FOR_OF: {
+            JVal it = js_eval_expr(s->a);
+            int guard = 0;
+            if (it.k == 5 && ((JObj *)it.p)->kind == JK_ARRAY) {
+                JObj *ao = (JObj *)it.p;
+                for (int i = 0; i < ao->len && !js_completion; i++) {
+                    js_assign_var(s->s, ao->items[i]);
+                    if (s->b) js_exec_list(s->b, sc);
+                    if (js_completion == 2) { js_completion = 0; break; }
+                    if (js_completion == 3) { js_completion = 0; continue; }
+                    if (js_completion) return 1;
+                    if (++guard > 200000) break;
+                }
+            } else if (it.k == 4) {
+                JStr *st = (JStr *)it.p;
+                for (UINT32 i = 0; i < st->len && !js_completion; i++) {
+                    js_assign_var(s->s, jv_str(st->s + i, 1));
+                    if (s->b) js_exec_list(s->b, sc);
+                    if (js_completion == 2) { js_completion = 0; break; }
+                    if (js_completion == 3) { js_completion = 0; continue; }
+                    if (js_completion) return 1;
+                    if (++guard > 200000) break;
+                }
+            } else if (it.k == 5 && s->flag) {
+                JObj *oo = (JObj *)it.p;
+                if (oo->kind == JK_ARRAY) {
+                    for (int ai = 0; ai < oo->len && !js_completion; ai++) {
+                        char num[24]; js_num_str(ai, num);
+                        js_assign_var(s->s, jv_cstr(num));
+                        if (s->b) js_exec_list(s->b, sc);
+                        if (js_completion == 2) { js_completion = 0; break; }
+                        if (js_completion == 3) { js_completion = 0; continue; }
+                        if (js_completion) return 1;
+                    }
+                }
+                for (JProp *pr = oo->props; pr && !js_completion; pr = pr->next) {
+                    js_assign_var(s->s, jv_cstr(pr->name));
+                    if (s->b) js_exec_list(s->b, sc);
+                    if (js_completion == 2) { js_completion = 0; break; }
+                    if (js_completion == 3) { js_completion = 0; continue; }
+                    if (js_completion) return 1;
+                    if (++guard > 200000) break;
+                }
+            }
+            break;
+        }
+        case A_SWITCH: {
+            JVal d = js_eval_expr(s->a);
+            AST *cs = s->b, *match = 0, *def = 0;
+            for (AST *c = cs; c; c = c->next) {
+                if (!c->a) { def = c; continue; }
+                JVal cv = js_eval_expr(c->a);
+                if (js_equal(d, cv, 1)) { match = c; break; }
+            }
+            if (!match) match = def;
+            for (AST *c = match; c && !js_completion; c = c->next) {
+                if (c->b) js_exec_list(c->b, sc);
+                if (js_completion == 2) { js_completion = 0; break; }
+                if (js_completion) return 1;
             }
             break;
         }
@@ -3325,6 +5196,9 @@ static void js_reset(BNode *docroot, const char *url)
     js_console_obj = 0;
     js_math_obj = 0;
     js_location_obj = 0;
+    js_object_obj = 0;
+    js_json_obj = 0;
+    js_thrown_val = jv_undef();
     js_cur_scope = 0;
     js_depth = 0;
     int n = 0;
@@ -3346,6 +5220,41 @@ static void js_reset(BNode *docroot, const char *url)
     js_console_obj = js_new_obj(JK_CONSOLE);
     js_math_obj = js_new_obj(JK_MATH);
     js_location_obj = js_new_obj(JK_LOCATION);
+    js_object_obj = js_new_obj(JK_PLAIN);
+    js_json_obj = js_new_obj(JK_PLAIN);
+    js_prop_set(js_global_obj, "Object", jv_obj(js_object_obj));
+    js_prop_set(js_object_obj, "keys", jv_obj(js_make_native(M_OBJ_KEYS)));
+    js_prop_set(js_object_obj, "values", jv_obj(js_make_native(M_OBJ_VALUES)));
+    js_prop_set(js_object_obj, "entries", jv_obj(js_make_native(M_OBJ_ENTRIES)));
+    js_prop_set(js_object_obj, "assign", jv_obj(js_make_native(M_OBJ_ASSIGN)));
+    js_prop_set(js_global_obj, "JSON", jv_obj(js_json_obj));
+    js_prop_set(js_json_obj, "stringify", jv_obj(js_make_native(M_JSON_STRINGIFY)));
+    js_prop_set(js_json_obj, "parse", jv_obj(js_make_native(M_JSON_PARSE)));
+    js_prop_set(js_global_obj, "Error", jv_obj(js_make_native(M_G_ERROR)));
+    JVal arrn = jv_obj(js_make_native(M_G_ARRAY));
+    js_prop_set((JObj *)arrn.p, "isArray", jv_obj(js_make_native(M_ARR_ISARRAY)));
+    js_prop_set((JObj *)arrn.p, "from", jv_obj(js_make_native(M_ARRAY_FROM)));
+    js_prop_set(js_global_obj, "Array", arrn);
+    JVal strn = jv_obj(js_make_native(M_G_STRING));
+    js_prop_set((JObj *)strn.p, "fromCharCode", jv_obj(js_make_native(M_STRING_FROMCHAR)));
+    js_prop_set(js_global_obj, "String", strn);
+    js_prop_set(js_global_obj, "Number", jv_obj(js_make_native(M_G_NUMBER)));
+    js_prop_set(js_global_obj, "Boolean", jv_obj(js_make_native(M_G_BOOLEAN)));
+    js_prop_set(js_object_obj, "create", jv_obj(js_make_native(M_OBJ_CREATE)));
+    JObj *ls = js_new_obj(JK_PLAIN);
+    js_prop_set(ls, "getItem", jv_obj(js_make_native(M_STORAGE_GET)));
+    js_prop_set(ls, "setItem", jv_obj(js_make_native(M_STORAGE_SET)));
+    js_prop_set(ls, "removeItem", jv_obj(js_make_native(M_STORAGE_REMOVE)));
+    js_prop_set(ls, "clear", jv_obj(js_make_native(M_STORAGE_CLEAR)));
+    js_prop_set(js_global_obj, "localStorage", jv_obj(ls));
+    js_prop_set(js_global_obj, "sessionStorage", jv_obj(ls));
+    js_prop_set(js_global_obj, "fetch", jv_obj(js_make_native(M_WIN_FETCH)));
+    js_prop_set(js_global_obj, "RegExp", jv_obj(js_make_native(M_G_REGEXP)));
+    JObj *prom = js_new_obj(JK_PLAIN);
+    js_prop_set(prom, "resolve", jv_obj(js_make_native(M_PROMISE_RESOLVE)));
+    js_prop_set(prom, "reject", jv_obj(js_make_native(M_PROMISE_REJECT)));
+    js_prop_set(prom, "all", jv_obj(js_make_native(M_PROMISE_ALL)));
+    js_prop_set(js_global_obj, "Promise", jv_obj(prom));
     js_doc_obj = docroot ? js_dom_wrapper(docroot) : 0;
     if (js_doc_obj) js_doc_obj->kind = JK_DOC;
 }

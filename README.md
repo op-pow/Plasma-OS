@@ -431,45 +431,69 @@ Closed since the first kernel version:
     inputs/checkboxes/textareas/selects/buttons (`[value]`, `[x]`), and
     clickable `<a href>` navigation (relative/absolute URL resolution).
   - **CSS**: inline `style=""`, `<style>` blocks and external
-    `<link rel="stylesheet">` fetched over HTTP (up to 6). Selectors: tag,
+    `<link rel="stylesheet">` fetched over HTTP/HTTPS (up to 6). Selectors: tag,
     `*`, `.class`, `#id`, `[attr]`/`[attr=val]`, compound, descendant
     (space) and child (`>`) combinators, comma lists; specificity/order
     cascade + `!important` stripping. Properties: `color`,
-    `background`/`background-color` (named, `#rgb`, `#rrggbb`, `rgb()`),
-    `font-size` (px/pt/em/rem/%/keywords), `font-weight`, `font-style`,
-    `text-decoration`, `text-align`, `display` (inline/block/none),
-    `margin*`, `padding*`, `white-space`, `visibility`, `opacity`; inherited
-    vs non-inherited props, UA defaults, JS `element.style` overrides.
-    Renderer draws per-cell foreground/background, bold/italic/underline and
-    CSS font scale; block backgrounds span the line.
-  - **JavaScript**: lexer + AST parser + interpreter with `var`/`let`/`const`,
-    function declarations/expressions and arrow functions, closures, `if`/
-    `else`, `while`, `for`, `return`/`break`/`continue`, arrays, objects,
-    string methods, `Math`, `setTimeout`/`setInterval`/`clear*`, `Date.now`,
-    `parseInt`/`parseFloat`/`isNaN`/`String`/`Number`/`Boolean`, plus DOM
-    APIs: `document.getElementById/querySelector/querySelectorAll/
-    getElementsByTagName/getElementsByClassName/createElement/createTextNode/
-    write`, `textContent`/`innerHTML`/`value`/`checked`/attributes/`className`/
-    `classList`/`style`/`children`/`parentNode`/`appendChild`/`removeChild`/
-    `insertBefore`/`remove`/`addEventListener`/inline `onclick`/`oninput`/
-    `onchange`/`onsubmit`/`onload`, `.click()`, event objects with
-    `preventDefault`/`stopPropagation`, and document/window load events.
-    Clicking inputs focuses them (typed text edits their value), clicking
-    buttons runs inline `onclick`/listeners, and timers update the page.
-    Web-page scripts run after parsing (inline + external `src` over HTTP,
-    up to 6), then CSS/re-layout is recomputed.
+    `background`/`background-color` (named colors, `#rgb`, `#rrggbb`,
+    `rgb()`), `font-size` (px/pt/em/rem/%/keywords), `font-weight`,
+    `font-style`, `text-decoration`, `text-align`, `text-transform`,
+    `display` (`inline`/`inline-block`/`block`/`flex`/`inline-flex`/`none`),
+    `flex-direction`, `justify-content`, `align-items`, `gap`,
+    `margin*` (1-4 value shorthand, `auto`), `padding*`, `width`,
+    `max-width`, `height`, `position` (`relative`/`absolute`/`fixed`),
+    `left/top/right/bottom` (including negative relative offsets), `border`,
+    `white-space`, `visibility`, `opacity`; inherited vs non-inherited props,
+    UA defaults, JS `element.style` overrides. Renderer draws per-cell
+    foreground/background, bold/italic/underline and CSS font scale; block
+    backgrounds and borders paint their computed box width, and flex rows lay
+    children side by side with gap/justify-content/align-items and per-child
+    boxes.
+  - **JavaScript**: lexer + AST parser + interpreter with IEEE-754 doubles
+    (SSE2 code path), `var`/`let`/`const`, function declarations/expressions,
+    arrow functions (including async syntax), closures, default and rest
+    parameters, object/array destructuring, object/array spread, optional
+    chaining (`?.`), nullish coalescing (`??`), bitwise/exponent operators,
+    template literals, regex literals/`RegExp` with `test`/`exec`/`match`/
+    `search`/`replace` (backtracking subset), `class`/`new`/`this`/`extends`
+    (basic inheritance),
+    `if`/`else`, `while`, `do...while`, `for`, `for...of`, `for...in`,
+    `switch`, `try`/`catch`/`finally`, `throw`, `return`/`break`/`continue`;
+    arrays and objects with string/number methods; `Math` (floor/ceil/round/
+    abs/min/max/pow/sqrt/sin/cos/tan/log/exp/trunc/sign, PI/E), `JSON.parse`/
+    `JSON.stringify`, `Object.keys/values/entries/assign/create`, `Array.from/
+    isArray`, `map/filter/reduce/find/findIndex/some/every/includes/splice/
+    fill/flat/at/reverse/sort/join`, string `padStart/padEnd/replaceAll/
+    trimStart/trimEnd/at/lastIndexOf/split/replace/repeat`, `parseInt`/
+    `parseFloat`/`isNaN`/`Number.toFixed`/`String.fromCharCode`, `Date.now`,
+    `localStorage`/`sessionStorage`, synchronous `fetch` with `.then`/`await`/
+    `Promise.resolve`/`Promise.all`, `setTimeout`/`setInterval`/`clear*`,
+    plus DOM APIs: `document.getElementById/querySelector/
+    querySelectorAll/getElementsByTagName/getElementsByClassName/
+    createElement/createTextNode/write`, `textContent`/`innerHTML`/`value`/
+    `checked`/attributes/`className`/`classList`/`style`/`children`/
+    `parentNode`/`appendChild`/`removeChild`/`insertBefore`/`remove`/
+    `addEventListener`/inline `onclick`/`oninput`/`onchange`/`onsubmit`/
+    `onload`, `.click()`, event objects with `preventDefault`/
+    `stopPropagation`, and document/window load events. Clicking inputs focuses
+    them (typed text edits their value), clicking buttons runs inline
+    `onclick`/listeners, and timers update the page. Web-page scripts run after
+    parsing (inline + external `src` over HTTP/HTTPS, up to 6), then CSS/re-layout
+    is recomputed.
   - **Images**: `<img src>` fetches over HTTP and decodes PNG (8/16-bit
     grayscale, RGB, palette, gray+alpha, RGBA; non-interlaced), draws them
     inline with aspect-preserving `width`/`height` scaling (clamped to the
     page width and 720 px high), transparent alpha blending, and logs
     `[browser] img url -> 200, N bytes (png WxH)`. Up to 12 images / 48 MB
     decoded pool per page. JPEG/GIF/WebP are not decoded yet.
-  - **Centered columns/flow**: block elements with a numeric/percent `width` or
-    `max-width` plus `margin: 0 auto` (or margin-left/right auto) are centred
-    with their line wrapping constrained to that column; flex-ish containers
-    with `justify-content/align-items: center` centre their inline content,
-    and `margin: 0 auto` centres images. The wrap width now respects block
-    padding/centering insets.
+  - **Box/flex layout**: block elements compute real box left/width from
+    `width`/`max-width`, margins, padding and `margin: auto`, paint
+    backgrounds/borders across that width, and wrap content to the resulting
+    column. `display:flex` rows place children side by side with fixed/auto
+    widths, heights, per-child backgrounds/borders, `gap`,
+    `justify-content` (start/center/end/space-between/space-around) and
+    `align-items`. `position:relative` applies signed left/right/top/bottom
+    offsets; absolute/fixed overlay boxes paint above flow content.
   - **Buttons + positioned boxes**: `<button>` and `<input type=button|submit>`
     render as proper bordered button boxes with padded clickable areas (the
     whole box hit-tests to the node, inline flow preserved); CSS
@@ -485,12 +509,15 @@ Closed since the first kernel version:
     not authenticated against a trust store); browser page/script/CSS/image
     fetches all follow https://.
   - **Limits**: HTTPS has no certificate validation yet, JPEG/GIF/WebP images are not
-    decoded, CSS flex/grid/position:relative/inline-block/float/animations/
-    @media are limited or ignored, JS numbers are 64-bit integers (no floats),
-    no `eval`/`async`/`await`/classes/modules/fetch/XHR/localStorage, and
-    layout is still text-flow plus absolute/fixed overlay boxes (no full CSS
-    box model). Address bar is editable (type + Enter); wheel scrolls;
-    clicking the address bar refocuses URL entry.
+    decoded, CSS grid/float/animations/box-shadow/transitions/@media are
+    ignored or partial; flex wraps only a single row; layout is still a
+    line-oriented box model rather than a full fragment tree. JS has no
+    `eval`, generators, modules, `Map`/`Set`, `Date` constructor/methods (only
+    `Date.now`), or full Promise microtask/error semantics — `fetch`/promises
+    resolve synchronously and `async`/`await` run synchronously. Regex support
+    covers common literals/classes/anchors/quantifiers but not lookarounds,
+    backreferences, or full capture groups. Address bar is editable (type +
+    Enter); wheel scrolls; clicking the address bar refocuses URL entry.
   - Logs: `[browser] GET url -> 200, N bytes, M lines`, `[browser] css ...`,
     `[browser] script ...`, `[js] ...`, `[net] ...`.
 - **Wi-Fi app** - the launcher `WiFi` app (`wifi` command) scans continuously

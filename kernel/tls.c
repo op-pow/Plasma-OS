@@ -651,7 +651,7 @@ static int tls_decrypt_record(TLS_KEY *k, const UINT8 *rec, UINT32 rlen,
 static int tls_https_get(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_len,
                          int *status_out, char *redirect, int redirect_cap)
 {
-    char host[64], path[256];
+    char host[64], path[768];
     UINT8 ip[4];
     UINT16 port;
     int rc;
@@ -829,7 +829,7 @@ static int tls_https_get(const char *url, UINT8 *out, UINT32 cap, UINT32 *out_le
     slog("[tls] handshake ok (TLS 1.3 AES-128-GCM-SHA256)\n");
 
     /* HTTP/1.0 request inside TLS application data */
-    UINT8 req[512];
+    UINT8 req[1024];
     UINT32 rq = 0;
     const char *a1 = "GET ", *a2 = " HTTP/1.0\r\nHost: ", *a3 = "\r\nUser-Agent: PlasmaOS/1.0\r\nAccept: text/html, */*\r\nConnection: close\r\n\r\n";
     while (*a1 && rq < sizeof req - 1) req[rq++] = (UINT8)*a1++;
