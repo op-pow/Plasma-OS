@@ -286,7 +286,7 @@ serial log.
 - **own 5x7 font** drawn straight into the 1920x1080 framebuffer, plus COM1
   serial as the debug channel
 
-Controls: `ESC` halts, `Ctrl+R` reboots, `Ctrl+D` runs a real `div` by zero so
+Controls: `ESC` halts, `Ctrl+R` does a graceful reboot, `Ctrl+D` runs a real `div` by zero so
 you can watch the handler catch vector 0.
 
 `make kernel-test` boots, runs `plasma`, types into the kernel and then verifies
@@ -539,12 +539,14 @@ Closed since the first kernel version:
   Up/Down/Tab move the selection, Enter launches, Esc closes the launcher
   instead of halting the machine, and clicking a row launches it (clicking
   outside closes). Apps: Terminal, Browser, WiFi, Settings. The launcher
-  header has clickable REBOOT and SHUTDOWN buttons: REBOOT resets through the
-  keyboard controller and SHUTDOWN performs ACPI S5 poweroff. Win+letter combos
-  are consumed (they neither type into the focused app nor toggle the
-  launcher); global shortcuts (Ctrl+R reboot, Ctrl+D fault test,
-  Ctrl+Shift+Alt+Win+J shutdown, Esc halt when the launcher is closed) still
-  win over launcher state. Logs `[launcher] open/close/launch <App>`.
+  header has clickable REBOOT and SHUTDOWN buttons. These are graceful: they
+  close the launcher and all open apps (running app cleanup hooks), stop the
+  background worker/user tasks, sync the read-only VFS, then reset through the
+  keyboard controller or power off via ACPI S5. Win+letter combos are consumed
+  (they neither type into the focused app nor toggle the launcher); global
+  shortcuts (Ctrl+R graceful reboot, Ctrl+D fault test,
+  Ctrl+Shift+Alt+Win+J hard power off, Esc halt when the launcher is closed)
+  still win over launcher state. Logs `[launcher]` / `[power]` lines.
 - **Taskbar shows only open apps, in open order** - there are no permanent
   Terminal/Browser/WiFi shortcuts; a button appears when an app is launched
   (boot starts with Terminal open) and is removed when its window is closed.

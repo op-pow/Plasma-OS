@@ -1667,6 +1667,12 @@ static void browser_draw_window(void)
 
 /* ---- window open, navigation, input ---- */
 
+static void browser_graceful_shutdown(void)
+{
+    brow_pending[0] = 0;
+    if (brow_has_html) slog("[browser] page session closed\n");
+}
+
 static void browser_open(void)
 {
     if (brow_inited) return;

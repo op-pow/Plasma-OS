@@ -620,6 +620,20 @@ static void wifi_kbd(UINT8 sc, char c)
     }
 }
 
+static void wifi_graceful_shutdown(void)
+{
+    if (wifi_connected_ap >= 0) {
+        slog("[wifi] disconnecting from \"");
+        slog(wifi_connected_ssid());
+        slog("\"\n");
+        wifi_connected_ap = -1;
+    } else {
+        slog("[wifi] no active connection\n");
+    }
+    wifi_dialog = 0;
+    wifi_dirty = 0;
+}
+
 static void wifi_open(void)
 {
     if (!wifi_inited) {

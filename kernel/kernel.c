@@ -390,6 +390,7 @@ static int launcher_mouse_press(int mx, int my);
 static void launcher_kbd(UINT8 sc, char c);
 static int launcher_ext_key(UINT8 sc);
 static void launcher_close(void);
+static void graceful_power(int reboot);
 
 static int app_visible(int app)
 {
@@ -4602,6 +4603,62 @@ static void poweroff(void)
 #include "settings.c"
 #include "launcher.c"
 
+/* Graceful shutdown/restart: close user-facing apps, stop background tasks,
+ * run app cleanup hooks, sync the (read-only) VFS, then reset/power off. */
+static void graceful_power(int reboot)
+{
+    static int active;
+
+    if (active) return;
+    active = 1;
+    slog(reboot ? "[power] graceful restart\n" : "[power] graceful shutdown\n");
+    __asm__ __volatile__("cli");
+
+    if (launcher_open) launcher_close();
+    int closed = 0;
+    for (int a = 0; a < APP_N; a++) {
+        if (!wins[a].open) continue;
+        wins[a].open = 0;
+        wins[a].min = 0;
+        win_drag = 0;
+        slog("[wm] ");
+        slog(app_key(a));
+        slog(" close (shutdown)\n");
+        closed++;
+    }
+    if (closed) {
+        focused = -1;
+        wm_refocus();
+        window_repaint();
+    }
+    browser_graceful_shutdown();
+    wifi_graceful_shutdown();
+    slog("[power] apps closed (");
+    slog_dec((UINT64)closed);
+    slog(")\n");
+
+    /* There are no writable filesystems yet; make the sync step explicit. */
+    slog("[power] syncing filesystems\n");
+    slog("[vfs] read-only mounts, no dirty data\n");
+
+    int stopped = nthreads > 0 ? nthreads - 1 : 0;
+    nthreads = 1;
+    threads[0].used = 1;
+    for (int i = 1; i < MAX_THREADS; i++) threads[i].used = 0;
+    slog("[power] background tasks stopped (");
+    slog_dec((UINT64)stopped);
+    slog(")\n");
+
+    slog("[power] cleanup complete\n");
+    if (reboot) {
+        slog("[power] reset\n");
+        outb(0x64, 0xFE);                   /* keyboard controller reset */
+        for (;;) __asm__ __volatile__("hlt");
+    }
+    slog("[power] poweroff\n");
+    poweroff();
+}
+
 static void input_wheel(int wheel)
 {
     if (focused == APP_WIFI) wifi_scroll_by(wheel);
@@ -5036,10 +5093,9 @@ static void sh_execute(const char *line)
             }
         }
     } else if (gtest_same(cmd, "poweroff")) {
-        poweroff();
+        graceful_power(0);
     } else if (gtest_same(cmd, "reboot")) {
-        outb(0x64, 0xFE);
-        for (;;) __asm__ __volatile__("hlt");
+        graceful_power(1);
     } else {
         console_print("unknown command: ");
         console_print(cmd);
@@ -5176,9 +5232,8 @@ static void kbd_key(UINT8 sc)
     }
 
     if (ctrl_down && (c == 'r' || c == 'R')) {
-        slog("[kernel] ctrl+r reboot\n");
-        outb(0x64, 0xFE);                   /* keyboard controller reset */
-        for (;;) __asm__ __volatile__("hlt");
+        slog("[kernel] ctrl+r graceful reboot\n");
+        graceful_power(1);
     }
 
     if (sc == 0x20 && ctrl_down) {          /* ctrl+D: prove the IDT again */

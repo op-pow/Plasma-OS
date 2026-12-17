@@ -102,13 +102,7 @@ static void launcher_activate(int item)
     if (item == 100 || item == 101) {
         int reboot = item == 100;
         slog(reboot ? "[launcher] reboot\n" : "[launcher] shutdown\n");
-        if (launcher_open) launcher_close();
-        if (reboot) {
-            outb(0x64, 0xFE);               /* keyboard controller reset */
-            for (;;) __asm__ __volatile__("hlt");
-        } else {
-            poweroff();
-        }
+        graceful_power(reboot);
         return;
     }
     launcher_launch(item);
