@@ -71,6 +71,49 @@ static void launcher_geom(int *count, UINT32 *lx, UINT32 *ly, UINT32 *lw, UINT32
     *lh = h;
 }
 
+static void launcher_launch(int app);
+
+#define LAUNCHER_PWR_W 58
+#define LAUNCHER_PWR_H 34
+
+static void launcher_power_geom(UINT32 lx, UINT32 ly, UINT32 lw,
+                                UINT32 *rx, UINT32 *sx, UINT32 *py)
+{
+    *py = ly + 12;
+    *sx = lx + lw - 12 - LAUNCHER_PWR_W;
+    *rx = *sx - 6 - LAUNCHER_PWR_W;
+}
+
+static void launcher_power_button(UINT32 x, UINT32 y, const char *label, UINT32 accent)
+{
+    fb_rect(x, y, LAUNCHER_PWR_W, LAUNCHER_PWR_H, fb_rgb(24, 28, 62));
+    fb_rect(x, y, LAUNCHER_PWR_W, 2, accent);
+    fb_rect(x, y + LAUNCHER_PWR_H - 2, LAUNCHER_PWR_W, 2, accent);
+    fb_rect(x, y, 2, LAUNCHER_PWR_H, accent);
+    fb_rect(x + LAUNCHER_PWR_W - 2, y, 2, LAUNCHER_PWR_H, accent);
+    int tl = 0;
+    while (label[tl]) tl++;
+    UINT32 tx = x + (LAUNCHER_PWR_W > (UINT32)(tl * 6) ? (LAUNCHER_PWR_W - (UINT32)(tl * 6)) / 2 : 3);
+    wm_title_text(tx, y + 13, label, 1, fb_rgb(235, 242, 255));
+}
+
+static void launcher_activate(int item)
+{
+    if (item == 100 || item == 101) {
+        int reboot = item == 100;
+        slog(reboot ? "[launcher] reboot\n" : "[launcher] shutdown\n");
+        if (launcher_open) launcher_close();
+        if (reboot) {
+            outb(0x64, 0xFE);               /* keyboard controller reset */
+            for (;;) __asm__ __volatile__("hlt");
+        } else {
+            poweroff();
+        }
+        return;
+    }
+    launcher_launch(item);
+}
+
 static void launcher_draw(void)
 {
     if (!launcher_open) return;
@@ -89,10 +132,14 @@ static void launcher_draw(void)
     fb_rect(lx + lw - 2, ly, 2, lh, fb_rgb(0, 190, 255));
     fb_rect(lx + 2, ly + 2, lw - 4, lh - 4, fb_rgb(18, 20, 46));
 
-    /* search field */
-    fb_rect(lx + 12, ly + 12, lw - 24, 34, fb_rgb(8, 10, 26));
-    fb_rect(lx + 12, ly + 12, lw - 24, 2, fb_rgb(60, 80, 140));
-    fb_rect(lx + 12, ly + 44, lw - 24, 2, fb_rgb(60, 80, 140));
+    /* search field + power buttons */
+    UINT32 pwr_rx, pwr_sx, pwr_y;
+    launcher_power_geom(lx, ly, lw, &pwr_rx, &pwr_sx, &pwr_y);
+    UINT32 sw = pwr_rx - (lx + 12) - 8;
+    if (sw < 80) sw = 80;
+    fb_rect(lx + 12, ly + 12, sw, 34, fb_rgb(8, 10, 26));
+    fb_rect(lx + 12, ly + 12, sw, 2, fb_rgb(60, 80, 140));
+    fb_rect(lx + 12, ly + 44, sw, 2, fb_rgb(60, 80, 140));
     if (launcher_query_len == 0) {
         wm_title_text(lx + 22, ly + 20, "Search apps...", 2, fb_rgb(100, 112, 150));
     } else {
@@ -104,6 +151,8 @@ static void launcher_draw(void)
         wm_title_text(lx + 22, ly + 20, q, 2, fb_rgb(230, 238, 255));
         if ((ticks / 50) & 1) fb_rect(lx + 22 + (UINT32)qn * 12 + 2, ly + 20, 8, 14, fb_rgb(0, 190, 255));
     }
+    launcher_power_button(pwr_rx, pwr_y, "REBOOT", fb_rgb(80, 180, 255));
+    launcher_power_button(pwr_sx, pwr_y, "SHUTDOWN", fb_rgb(255, 120, 100));
 
     /* results */
     for (int i = 0; i < n || (n == 0 && i == 0); i++) {
@@ -189,7 +238,7 @@ static void launcher_kbd(UINT8 sc, char c)
         return;
     }
     if (c == '\n') {
-        if (n > 0 && launcher_sel >= 0 && launcher_sel < n) launcher_launch(ids[launcher_sel]);
+        if (n > 0 && launcher_sel >= 0 && launcher_sel < n) launcher_activate(ids[launcher_sel]);
         return;
     }
     if (sc == 0x0F) {                    /* Tab cycles forward */
@@ -227,7 +276,7 @@ static int launcher_ext_key(UINT8 sc)
         return 1;
     }
     if (sc == 0x1C) {                    /* keypad enter */
-        if (launcher_sel >= 0 && launcher_sel < n) launcher_launch(ids[launcher_sel]);
+        if (launcher_sel >= 0 && launcher_sel < n) launcher_activate(ids[launcher_sel]);
         return 1;
     }
     return 1;
@@ -244,10 +293,22 @@ static int launcher_mouse_press(int mx, int my)
 
     n = launcher_filter(ids);
     if (mx >= (int)lx && mx < (int)(lx + lw) && my >= (int)ly && my < (int)(ly + lh)) {
+        UINT32 pwr_rx, pwr_sx, pwr_y;
+        launcher_power_geom(lx, ly, lw, &pwr_rx, &pwr_sx, &pwr_y);
+        if (my >= (int)pwr_y && my < (int)(pwr_y + LAUNCHER_PWR_H)) {
+            if (mx >= (int)pwr_rx && mx < (int)(pwr_rx + LAUNCHER_PWR_W)) {
+                launcher_activate(100);
+                return 1;
+            }
+            if (mx >= (int)pwr_sx && mx < (int)(pwr_sx + LAUNCHER_PWR_W)) {
+                launcher_activate(101);
+                return 1;
+            }
+        }
         if (my >= (int)(ly + 56)) {
             int idx = (my - (int)(ly + 56)) / 40;
 
-            if (idx >= 0 && idx < n) launcher_launch(ids[idx]);
+            if (idx >= 0 && idx < n) launcher_activate(ids[idx]);
         }
         return 1;
     }

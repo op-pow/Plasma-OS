@@ -538,7 +538,9 @@ Closed since the first kernel version:
   a search field (type to filter by app name or keywords; Backspace edits),
   Up/Down/Tab move the selection, Enter launches, Esc closes the launcher
   instead of halting the machine, and clicking a row launches it (clicking
-  outside closes). Apps: Terminal, Browser, WiFi, Settings. Win+letter combos
+  outside closes). Apps: Terminal, Browser, WiFi, Settings. The launcher
+  header has clickable REBOOT and SHUTDOWN buttons: REBOOT resets through the
+  keyboard controller and SHUTDOWN performs ACPI S5 poweroff. Win+letter combos
   are consumed (they neither type into the focused app nor toggle the
   launcher); global shortcuts (Ctrl+R reboot, Ctrl+D fault test,
   Ctrl+Shift+Alt+Win+J shutdown, Esc halt when the launcher is closed) still
