@@ -187,12 +187,18 @@ It scans `EFI_BLOCK_IO_PROTOCOL` physical disks, tries ATA IDENTIFY for the
 model name (falling back to a generic block-device name), and computes disk
 used/free space from the firmware's FAT volume info plus other partitions.
 It asks for a letter, then asks before making a 1 GiB GPT EFI System Partition.
-The new partition is formatted FAT32 with `EFI/BOOT/BOOTX64.EFI` copied from
-the running boot volume, then a `BootXXXX` load option (`PlasmaOS`) is added
-and prepended to `BootOrder`. Existing GPT partitions are preserved; a blank
-disk gets a new GPT + protective MBR. Existing MBR partition tables and the
-running superfloppy boot disk are refused to avoid data loss. Only 512-byte
-logical-sector disks are supported for installation.
+If there is no 1 GiB free gap, setup lists the partitions on that disk as
+`B1`, `B2`, ... with their GPT names / FAT32 labels and sizes, and asks which
+one to shrink. A shrinkable FAT32 partition can be shrunk by ~1 GiB (its BPB
+is updated and the FAT is checked so no allocated cluster is cut off); other
+filesystems are refused so data is not corrupted. The freed gap is then used
+for the new partition. The new partition is formatted FAT32 with
+`EFI/BOOT/BOOTX64.EFI` copied from the running boot volume, then a `BootXXXX`
+load option (`PlasmaOS`) is added and prepended to `BootOrder`. Existing GPT
+partitions are preserved; a blank disk gets a new GPT + protective MBR.
+Existing MBR partition tables and the running superfloppy boot disk are refused
+to avoid data loss. Only 512-byte logical-sector disks are supported for
+installation.
 
 ## File system
 

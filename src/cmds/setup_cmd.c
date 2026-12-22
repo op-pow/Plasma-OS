@@ -161,6 +161,17 @@ typedef struct {
     UINT64 start, end;
 } PART_RANGE;
 
+typedef struct {
+    UINT32 entry_no;       /* 1-based GPT partition entry index */
+    UINT64 start, end;
+    EFI_GUID type_guid;
+    char name[80];
+    char type_name[48];
+    char fs[16];
+    char label[16];
+    int fat32;
+} SETUP_PART;
+
 static const EFI_GUID gSetupBlockIoGuid = {
     0x964E5B21, 0x6459, 0x11D2, { 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B }
 };
@@ -175,6 +186,21 @@ static const EFI_GUID gSetupGlobalVarGuid = {
 };
 static const EFI_GUID gEspGuid = {
     0xC12A7328, 0xF81F, 0x11D2, { 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B }
+};
+static const EFI_GUID gMsBasicGuid = {
+    0xEBD0A0A2, 0xB9E5, 0x4433, { 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7 }
+};
+static const EFI_GUID gMsReservedGuid = {
+    0xE3C9E316, 0x0B5C, 0x4DB8, { 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE }
+};
+static const EFI_GUID gMsRecoveryGuid = {
+    0xDE94BBA4, 0x06D1, 0x4D40, { 0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xD6, 0xAC }
+};
+static const EFI_GUID gLinuxFsGuid = {
+    0x0FC63DAF, 0x8483, 0x4772, { 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4 }
+};
+static const EFI_GUID gLinuxSwapGuid = {
+    0x0657FD6D, 0xA4AB, 0x43C4, { 0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B, 0x4F, 0x4F }
 };
 
 static UINT8 setup_io[32768] __attribute__((aligned(4096)));
@@ -191,6 +217,11 @@ static int mem_is_zero(const void *p, UINTN n)
 static UINT64 align_up_u64(UINT64 v, UINT64 a)
 {
     return (v + a - 1) / a * a;
+}
+
+static UINT16 get16(const UINT8 *p)
+{
+    return (UINT16)((UINT16)p[0] | ((UINT16)p[1] << 8));
 }
 
 static void put16(UINT8 *p, UINT16 v)
@@ -1112,6 +1143,352 @@ static void setup_trim16(CHAR16 *s)
     }
 }
 
+static int setup_confirm(const char *prompt);
+
+static int setup_guid_eq(const EFI_GUID *a, const EFI_GUID *b)
+{
+    return memcmp(a, b, sizeof *a) == 0;
+}
+
+static const char *setup_type_name(const EFI_GUID *t)
+{
+    if (setup_guid_eq(t, &gEspGuid)) return "EFI System Partition";
+    if (setup_guid_eq(t, &gMsBasicGuid)) return "Microsoft basic data";
+    if (setup_guid_eq(t, &gMsReservedGuid)) return "Microsoft reserved";
+    if (setup_guid_eq(t, &gMsRecoveryGuid)) return "Windows recovery";
+    if (setup_guid_eq(t, &gLinuxFsGuid)) return "Linux filesystem";
+    if (setup_guid_eq(t, &gLinuxSwapGuid)) return "Linux swap";
+    if (mem_is_zero(t, sizeof *t)) return "Empty";
+    return "Unknown partition";
+}
+
+static void setup_utf16_ascii(const CHAR16 *w, UINTN wchars, char *out, UINTN cap)
+{
+    UINTN k = 0;
+    for (UINTN i = 0; i < wchars && k + 1 < cap && w[i]; i++) {
+        UINT16 c = (UINT16)w[i];
+        out[k++] = (c >= 32 && c < 127) ? (char)c : '?';
+    }
+    while (k > 0 && out[k - 1] == ' ') k--;
+    out[k] = 0;
+}
+
+static int setup_fat32_label(const UINT8 *bs, char *label, UINTN cap)
+{
+    if (get16(bs + 11) != 512) return 0;
+    UINT32 total = get16(bs + 19);
+    if (!total) total = get32(bs + 32);
+    UINT32 fatsz = get16(bs + 22);
+    if (!fatsz) fatsz = get32(bs + 36);
+    if (!total || !fatsz) return 0;
+    if (memcmp(bs + 82, "FAT32", 5) != 0) return 0;
+    if (label && cap) {
+        UINTN k = 0;
+        for (int i = 0; i < 11 && k + 1 < cap; i++) {
+            char c = (char)bs[71 + i];
+            label[k++] = (c >= 32 && c < 127) ? c : '?';
+        }
+        while (k > 0 && label[k - 1] == ' ') k--;
+        label[k] = 0;
+    }
+    return 1;
+}
+
+/* Load GPT header + full partition-entry array. Caller frees *ents. */
+static int setup_gpt_load(EFI_BLOCK_IO_PROTOCOL *bio, GPT_HEADER *h, UINT8 **ents, UINT32 *secs_out)
+{
+    *ents = NULL;
+    if (!setup_disk_read(bio, 1, 1, setup_sec)) return 0;
+    memcpy(h, setup_sec, sizeof *h);
+    if (!gpt_header_valid(h)) return 0;
+    UINT64 bytes = (UINT64)h->num_entries * h->entry_size;
+    UINT64 secs = (bytes + 511) / 512;
+    if (secs == 0 || secs > 512) return 0;
+    UINT8 *buf = NULL;
+    if (EFI_ERROR(g.bs->AllocatePool(EfiLoaderData, (UINTN)(secs * 512), (void **)&buf)) || !buf)
+        return 0;
+    memset(buf, 0, (UINTN)(secs * 512));
+    if (!setup_disk_read(bio, h->part_entry_lba, secs, buf)) {
+        g.bs->FreePool(buf);
+        return 0;
+    }
+    *ents = buf;
+    *secs_out = (UINT32)secs;
+    return 1;
+}
+
+static int setup_list_partitions(SETUP_DISK *d, SETUP_PART *out, int max)
+{
+    GPT_HEADER h;
+    UINT8 *ents = NULL;
+    UINT32 secs = 0;
+    if (!setup_gpt_load(d->bio, &h, &ents, &secs)) return 0;
+    int n = 0;
+    for (UINT32 i = 0; i < h.num_entries && n < max; i++) {
+        GPT_ENTRY *e = (GPT_ENTRY *)(ents + (UINT64)i * h.entry_size);
+        if (mem_is_zero(&e->type_guid, sizeof e->type_guid)) continue;
+        if (e->end < e->start) continue;
+        SETUP_PART *p = &out[n++];
+        memset(p, 0, sizeof *p);
+        p->entry_no = i + 1;
+        p->start = e->start;
+        p->end = e->end;
+        p->type_guid = e->type_guid;
+        setup_utf16_ascii(e->name, 36, p->name, sizeof p->name);
+        const char *tn = setup_type_name(&e->type_guid);
+        plasma_snprintf(p->type_name, sizeof p->type_name, "%s", tn);
+        if (!p->name[0]) plasma_snprintf(p->name, sizeof p->name, "%s", tn);
+        /* probe partition boot sector for FAT32 label */
+        if (d->bio->Media->BlockSize == 512 && setup_disk_read(d->bio, e->start, 1, setup_sec)) {
+            if (setup_fat32_label(setup_sec, p->label, sizeof p->label)) {
+                p->fat32 = 1;
+                plasma_snprintf(p->fs, sizeof p->fs, "FAT32");
+            }
+        }
+    }
+    g.bs->FreePool(ents);
+    return n;
+}
+
+/* Update GPThdr + entries after changing one entry's end LBA. */
+static EFI_STATUS setup_gpt_shrink_entry(SETUP_DISK *d, UINT32 entry_no, UINT64 new_end)
+{
+    EFI_BLOCK_IO_PROTOCOL *bio = d->bio;
+    GPT_HEADER h;
+    UINT8 *ents = NULL;
+    UINT32 secs = 0;
+    if (!setup_gpt_load(bio, &h, &ents, &secs)) return EFI_DEVICE_ERROR;
+    if (entry_no == 0 || entry_no > h.num_entries) {
+        g.bs->FreePool(ents); return EFI_INVALID_PARAMETER;
+    }
+    GPT_ENTRY *e = (GPT_ENTRY *)(ents + (UINT64)(entry_no - 1) * h.entry_size);
+    if (mem_is_zero(&e->type_guid, sizeof e->type_guid) || new_end < e->start) {
+        g.bs->FreePool(ents); return EFI_INVALID_PARAMETER;
+    }
+    e->end = new_end;
+
+    UINT32 entries_bytes = h.num_entries * h.entry_size;
+    UINT32 ecrc = 0;
+    if (EFI_ERROR(g.bs->CalculateCrc32(ents, entries_bytes, &ecrc))) {
+        g.bs->FreePool(ents); return EFI_DEVICE_ERROR;
+    }
+    h.entries_crc = ecrc;
+    h.header_crc = 0;
+    if (EFI_ERROR(g.bs->CalculateCrc32(&h, 92, &h.header_crc))) {
+        g.bs->FreePool(ents); return EFI_DEVICE_ERROR;
+    }
+    UINT64 last_lba = h.alt_lba ? h.alt_lba : bio->Media->LastBlock;
+    UINT64 backup_lba = last_lba - secs;
+    GPT_HEADER bh = h;
+    bh.my_lba = last_lba;
+    bh.alt_lba = 1;
+    bh.part_entry_lba = backup_lba;
+    bh.header_crc = 0;
+    UINT32 bcrc = 0;
+    if (EFI_ERROR(g.bs->CalculateCrc32(&bh, 92, &bcrc))) {
+        g.bs->FreePool(ents); return EFI_DEVICE_ERROR;
+    }
+    bh.header_crc = bcrc;
+
+    int ok = setup_disk_write(bio, h.part_entry_lba, secs, ents);
+    if (ok) ok = setup_disk_write(bio, h.my_lba, 1, &h);
+    if (ok) ok = setup_disk_write(bio, backup_lba, secs, ents);
+    if (ok) ok = setup_disk_write(bio, last_lba, 1, &bh);
+    g.bs->FreePool(ents);
+    if (!ok) return EFI_DEVICE_ERROR;
+    if (bio->FlushBlocks) bio->FlushBlocks(bio);
+    return EFI_SUCCESS;
+}
+
+/* Shrink FAT32 filesystem in place so the last shrink_sectors are freed.
+ * Returns 1 ok, 0 not FAT32/unsupported, -1 data lives in the tail, -2 geometry. */
+static int setup_shrink_fat32(SETUP_DISK *d, UINT64 part_start, UINT64 shrink_sectors)
+{
+    EFI_BLOCK_IO_PROTOCOL *bio = d->bio;
+    if (!setup_disk_read(bio, part_start, 1, setup_sec)) return -2;
+    UINT8 bs[512];
+    memcpy(bs, setup_sec, 512);
+    if (memcmp(bs + 82, "FAT32", 5) != 0) return 0;
+    UINT16 bps = get16(bs + 11);
+    UINT8 spc = bs[13];
+    UINT16 reserved = get16(bs + 14);
+    UINT8 nfats = bs[16];
+    UINT32 total = get16(bs + 19);
+    if (!total) total = get32(bs + 32);
+    UINT32 fatsz = get16(bs + 22);
+    if (!fatsz) fatsz = get32(bs + 36);
+    if (bps != 512 || !spc || (spc & (spc - 1)) || !reserved || nfats < 1 || nfats > 4 ||
+        !total || !fatsz) return 0;
+    if (shrink_sectors >= total) return -2;
+    UINT64 new_total = total - shrink_sectors;
+    UINT64 meta = (UINT64)reserved + (UINT64)nfats * fatsz;
+    if (new_total <= meta + 8) return -2;
+    UINT64 old_clusters = ((UINT64)total - meta) / spc;
+    UINT64 new_clusters = (new_total - meta) / spc;
+    if (new_clusters < 65525) return 0;   /* too small to remain FAT32 */
+    if (new_clusters >= old_clusters) return -2;
+
+    UINT32 fat_bytes = fatsz * 512;
+    UINT8 *fat = NULL;
+    if (EFI_ERROR(g.bs->AllocatePool(EfiLoaderData, fat_bytes, (void **)&fat)) || !fat)
+        return -2;
+    if (!setup_disk_read(bio, part_start + reserved, fatsz, fat)) {
+        g.bs->FreePool(fat); return -2;
+    }
+    UINT32 *fe = (UINT32 *)fat;
+    /* clusters are 2..old_clusters+1; new filesystem keeps 2..new_clusters+1 */
+    for (UINT64 c = new_clusters + 2; c <= old_clusters + 1; c++) {
+        UINT32 v = fe[c] & 0x0FFFFFFFu;
+        if (v != 0) {
+            g.bs->FreePool(fat);
+            return -1;
+        }
+    }
+    g.bs->FreePool(fat);
+
+    if (new_total <= 0xFFFFULL && get16(bs + 19) != 0) {
+        put16(bs + 19, (UINT16)new_total);
+        put32(bs + 32, 0);
+    } else {
+        put16(bs + 19, 0);
+        put32(bs + 32, (UINT32)new_total);
+    }
+    if (!setup_disk_write(bio, part_start, 1, bs)) return -2;
+    UINT16 backup = get16(bs + 50);
+    if (backup > 0 && backup < new_total)
+        if (!setup_disk_write(bio, part_start + backup, 1, bs)) return -2;
+    if (bio->FlushBlocks) bio->FlushBlocks(bio);
+    return 1;
+}
+
+static int setup_parse_part_choice(const CHAR16 *s, char disk_letter)
+{
+    UINTN i = 0;
+    while (s[i] == ' ' || s[i] == '\t') i++;
+    if (!s[i]) return -1;
+    CHAR16 c = s[i];
+    if (c >= 'a' && c <= 'z') c = (CHAR16)(c - 'a' + 'A');
+    if (c == 'Q') return -1;
+    if (c != disk_letter) return -2;
+    i++;
+    UINTN num = 0;
+    int any = 0;
+    while (s[i] >= '0' && s[i] <= '9') {
+        num = num * 10 + (UINTN)(s[i] - '0');
+        any = 1;
+        i++;
+    }
+    if (!any || num == 0) return -2;
+    return (int)num;
+}
+
+/* No free gap: offer to shrink a FAT32 partition on this disk by enough
+ * sectors to make a 1 GiB aligned partition, then create it. */
+static EFI_STATUS setup_shrink_and_create(SETUP_DISK *d, char letter, UINT64 need,
+                                          UINT64 *out_start, int *out_partno, EFI_GUID *out_guid)
+{
+    static SETUP_PART parts[SETUP_MAX_PARTS];
+    for (int attempt = 0; attempt < 6; attempt++) {
+        int np = setup_list_partitions(d, parts, SETUP_MAX_PARTS);
+        if (np <= 0) {
+            kprintf("No partitions found to shrink.\n");
+            return EFI_NOT_FOUND;
+        }
+        kprintf("No free space for a 1 GB partition on disk %c.\n", letter);
+        kprintf("Partitions on disk %c:\n", letter);
+        for (int i = 0; i < np; i++) {
+            char sz[32];
+            setup_fmt_size((parts[i].end - parts[i].start + 1) * d->bio->Media->BlockSize,
+                           sz, sizeof sz);
+            kprintf("  %c%u  %-28s %-12s", letter, (unsigned)parts[i].entry_no, parts[i].name, sz);
+            if (parts[i].fat32 && parts[i].label[0])
+                kprintf("  FAT32 \"%s\"", parts[i].label);
+            else if (parts[i].fat32) kprintf("  FAT32");
+            else kprintf("  %s", parts[i].type_name);
+            kprintf("\n");
+        }
+        kprintf("\n");
+        CHAR16 line[PLASMA_MAXPATH];
+        char prompt[96];
+        plasma_snprintf(prompt, sizeof prompt,
+                        "Choose a partition to shrink (e.g. %c1, Q to cancel): ", letter);
+        if (shell_read_line(prompt, line, PLASMA_MAXPATH) < 0) return EFI_ABORTED;
+        setup_trim16(line);
+        int chosen = setup_parse_part_choice(line, letter);
+        if (chosen == -1) return EFI_ABORTED;
+        if (chosen < 0) {
+            kprintf("Invalid partition id. Use %c<number> or Q to cancel.\n", letter);
+            continue;
+        }
+        SETUP_PART *p = NULL;
+        for (int i = 0; i < np; i++) if ((int)parts[i].entry_no == chosen) p = &parts[i];
+        if (!p) {
+            kprintf("No such partition on disk %c (use the ids shown above).\n", letter);
+            continue;
+        }
+        UINT64 count = p->end - p->start + 1;
+        if (count <= need + 4096) {
+            kprintf("Partition %c%u is too small to shrink by 1 GB.\n", letter, (unsigned)p->entry_no);
+            continue;
+        }
+        /* pick aligned start for the new 1 GiB partition inside the freed tail */
+        UINT64 new_start = (p->end - need + 1) / 2048 * 2048;
+        if (new_start <= p->start) {
+            kprintf("Partition %c%u is too small to shrink by 1 GB.\n", letter, (unsigned)p->entry_no);
+            continue;
+        }
+        UINT64 new_end = new_start - 1;
+        UINT64 shrink_sectors = p->end - new_end;
+        if (shrink_sectors < need) {
+            kprintf("Partition %c%u is too small to shrink by 1 GB.\n", letter, (unsigned)p->entry_no);
+            continue;
+        }
+        char oldsz[32], newsz[32];
+        setup_fmt_size(count * d->bio->Media->BlockSize, oldsz, sizeof oldsz);
+        setup_fmt_size((count - shrink_sectors) * d->bio->Media->BlockSize, newsz, sizeof newsz);
+        kprintf("Shrink %c%u \"%s\" from %s to %s? [y/N]: ",
+                letter, (unsigned)p->entry_no, p->name, oldsz, newsz);
+        if (!setup_confirm("")) {
+            kprintf("Setup cancelled. Nothing changed.\n");
+            return EFI_ABORTED;
+        }
+        int rc = setup_shrink_fat32(d, p->start, shrink_sectors);
+        if (rc != 1) {
+            if (rc == 0)
+                kprintf("cannot shrink %c%u: only FAT32 partitions can be shrunk safely from setup; use Linux/Windows to shrink this filesystem first.\n",
+                        letter, (unsigned)p->entry_no);
+            else if (rc == -1)
+                kprintf("cannot shrink %c%u: filesystem has allocated data in the tail; shrink it from Linux/Windows first.\n",
+                        letter, (unsigned)p->entry_no);
+            else
+                kprintf("cannot shrink %c%u: filesystem geometry does not allow shrinking by 1 GB.\n",
+                        letter, (unsigned)p->entry_no);
+            continue;
+        }
+        EFI_STATUS st = setup_gpt_shrink_entry(d, p->entry_no, new_end);
+        if (EFI_ERROR(st)) {
+            kprintf("error: filesystem shortened but GPT update failed (0x%llx); disk partition table unchanged\n",
+                    (UINT64)st);
+            return st;
+        }
+        st = setup_create_gpt_partition(d, need, out_start, out_partno, out_guid);
+        if (EFI_ERROR(st)) {
+            kprintf("error: partition shrunk but new partition creation failed (0x%llx)\n",
+                    (UINT64)st);
+            return st;
+        }
+        {
+            char shrunk[32];
+            setup_fmt_size(shrink_sectors * d->bio->Media->BlockSize, shrunk, sizeof shrunk);
+            kprintf("Shrunk %c%u by %s and created new partition.\n",
+                    letter, (unsigned)p->entry_no, shrunk);
+        }
+        return EFI_SUCCESS;
+    }
+    kprintf("Too many invalid choices. Setup cancelled.\n");
+    return EFI_ABORTED;
+}
+
 static int setup_confirm(const char *prompt)
 {
     CHAR16 line[PLASMA_MAXPATH];
@@ -1221,6 +1598,15 @@ int cmd_setup(UINTN argc, CHAR16 **argv)
     memset(&pguid, 0, sizeof pguid);
     const UINT64 one_gib_sectors = 2097152ULL;
     EFI_STATUS st = setup_create_gpt_partition(d, one_gib_sectors, &start, &partno, &pguid);
+    if (st == EFI_NOT_FOUND) {
+        st = setup_shrink_and_create(d, (char)('A' + pick), one_gib_sectors,
+                                     &start, &partno, &pguid);
+        if (st == EFI_ABORTED) {
+            kprintf("Setup cancelled. Nothing changed.\n");
+            g.bs->FreePool(image);
+            return 0;
+        }
+    }
     if (EFI_ERROR(st)) {
         kprintf("error: could not create partition (status 0x%llx)\n", (UINT64)st);
         if (st == EFI_UNSUPPORTED)
