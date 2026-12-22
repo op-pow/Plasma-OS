@@ -118,6 +118,7 @@ also drop `BOOTX64.EFI` into `EFI/BOOT/` and pick it from the firmware boot menu
 | games | `8ball [question]` |
 | graphics | `gop [list\|WxH\|desktop\|text]` |
 | kernel | `plasma` (one-way: leaves UEFI and starts the Plasma OS desktop) |
+| install | `setup` (UEFI shell only: scan disks, create 1 GiB GPT ESP + copy boot files, add UEFI boot entry) |
 | system | `help [command]` `echo` `uname` `whoami` `date` `uptime` `free` `memmap [low]` `sync` `history` `clear` `reboot` `exit` |
 
 Paths are Unix style: `/` is the root, `\` is accepted as a separator, `~` also
@@ -162,6 +163,36 @@ Number  Start   End     Size    File system  Name  Flags
 
 Verified: boots from a USB-attached disk, `touch /boot/GPTPERSIST.TXT` persists
 into the ESP inside the image and is still there across a reboot.
+
+## Setup command (UEFI shell only)
+
+Run `setup` from the PlasmaOS UEFI shell before `plasma` (after `plasma` the
+firmware boot services are gone and the shell is replaced by the kernel):
+
+```
+plasma# setup
+PlasmaOS setup
+Scanning disks...
+  ID  Hardware                       Total        Used         Free
+  A   QEMU HARDDISK                64.00 MB     1.70 MB      62.30 MB     [boot]
+  B   QEMU HARDDISK                2.00 GB      0 B          2.00 GB
+Choose disk (A-B, Q to cancel): B
+Create a 1 GB partition for PlasmaOS? [y/N]: y
+...
+Boot entry Boot0005 added first in BootOrder.
+Setup complete! Reboot and select PlasmaOS if needed.
+```
+
+It scans `EFI_BLOCK_IO_PROTOCOL` physical disks, tries ATA IDENTIFY for the
+model name (falling back to a generic block-device name), and computes disk
+used/free space from the firmware's FAT volume info plus other partitions.
+It asks for a letter, then asks before making a 1 GiB GPT EFI System Partition.
+The new partition is formatted FAT32 with `EFI/BOOT/BOOTX64.EFI` copied from
+the running boot volume, then a `BootXXXX` load option (`PlasmaOS`) is added
+and prepended to `BootOrder`. Existing GPT partitions are preserved; a blank
+disk gets a new GPT + protective MBR. Existing MBR partition tables and the
+running superfloppy boot disk are refused to avoid data loss. Only 512-byte
+logical-sector disks are supported for installation.
 
 ## File system
 

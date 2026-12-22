@@ -245,6 +245,7 @@ const plasma_cmd plasma_cmds[] = {
     { "mount",   "mount [fsN] [path]",          "list or attach a volume under /mnt", cmd_mount   },
     { "umount",  "umount <mountpoint>",         "detach a mounted volume",            cmd_umount  },
     { "lsvol",   "lsvol",                       "list firmware volumes",              cmd_lsvol   },
+    { "setup",   "setup",                       "install PlasmaOS to a disk (UEFI shell)", cmd_setup },
     { "free",    "free",                        "show firmware memory usage",         cmd_free    },
     { "memmap",  "memmap",                      "dump the firmware memory map",       cmd_memmap  },
     { "date",    "date",                        "show firmware realtime clock",       cmd_date    },

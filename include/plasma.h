@@ -202,6 +202,7 @@ int cmd_df(UINTN argc, CHAR16 **argv);
 int cmd_mount(UINTN argc, CHAR16 **argv);
 int cmd_umount(UINTN argc, CHAR16 **argv);
 int cmd_lsvol(UINTN argc, CHAR16 **argv);
+int cmd_setup(UINTN argc, CHAR16 **argv);
 
 /* system commands (src/cmds/sys_cmds.c) */
 int cmd_help(UINTN argc, CHAR16 **argv);
