@@ -100,6 +100,36 @@ static void slog_dec(UINT64 v)
 
 static volatile int fb_dirty;      /* pixels changed since the last present */
 
+/* Optional global clip rectangle for partial repaints. All primitives honor it. */
+static int gfx_clip_on;
+static int gfx_clip_x0, gfx_clip_y0, gfx_clip_x1, gfx_clip_y1;
+
+static void gfx_clip_set(int x, int y, int w, int h)
+{
+    int x1 = x + w, y1 = y + h;
+
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x1 > (int)bi->fb_width) x1 = (int)bi->fb_width;
+    if (y1 > (int)bi->fb_height) y1 = (int)bi->fb_height;
+    if (x1 <= x || y1 <= y) {
+        gfx_clip_x0 = gfx_clip_x1 = 0;
+        gfx_clip_y0 = gfx_clip_y1 = 0;
+        gfx_clip_on = 1;
+        return;
+    }
+    gfx_clip_x0 = x;
+    gfx_clip_y0 = y;
+    gfx_clip_x1 = x1;
+    gfx_clip_y1 = y1;
+    gfx_clip_on = 1;
+}
+
+static void gfx_clip_reset(void)
+{
+    gfx_clip_on = 0;
+}
+
 static UINT32 fb_rgb(UINT8 r, UINT8 g, UINT8 b)
 {
     if (bi->fb_bgr) return ((UINT32)r << 16) | ((UINT32)g << 8) | (UINT32)b;
@@ -108,19 +138,41 @@ static UINT32 fb_rgb(UINT8 r, UINT8 g, UINT8 b)
 
 static void fb_rect(UINT32 x, UINT32 y, UINT32 w, UINT32 h, UINT32 color)
 {
-    for (UINT32 j = 0; j < h; j++) {
-        UINT32 py = y + j;
-        UINT32 *row;
+    if (!bi || !bi->fb_base || !bi->fb_width || !bi->fb_height) return;
+    if (!w || !h) return;
 
-        if (py >= bi->fb_height) break;
-        row = (UINT32 *)(UINTN)bi->fb_base + (UINT64)py * bi->fb_stride;
-        for (UINT32 i = 0; i < w; i++) {
-            UINT32 px = x + i;
-            if (px >= bi->fb_width) break;
-            row[px] = color;
-        }
-        fb_dirty = 1;
+    UINT32 x0 = x, y0 = y;
+    UINT64 x1 = (UINT64)x + w, y1 = (UINT64)y + h;
+
+    if (x1 > bi->fb_width) x1 = bi->fb_width;
+    if (y1 > bi->fb_height) y1 = bi->fb_height;
+    if (gfx_clip_on) {
+        if (x0 < (UINT32)gfx_clip_x0) x0 = (UINT32)gfx_clip_x0;
+        if (y0 < (UINT32)gfx_clip_y0) y0 = (UINT32)gfx_clip_y0;
+        if (x1 > (UINT64)gfx_clip_x1) x1 = (UINT64)gfx_clip_x1;
+        if (y1 > (UINT64)gfx_clip_y1) y1 = (UINT64)gfx_clip_y1;
     }
+    if (x0 >= x1 || y0 >= y1) return;
+
+    UINT32 rw = (UINT32)(x1 - x0);
+    UINT32 rh = (UINT32)(y1 - y0);
+    UINT64 c64 = ((UINT64)color << 32) | (UINT64)color;
+
+    for (UINT32 j = 0; j < rh; j++) {
+        UINT32 *row = (UINT32 *)(UINTN)bi->fb_base + (UINT64)(y0 + j) * bi->fb_stride;
+
+        UINT32 i = 0;
+        while (i < rw && (((UINTN)(row + x0 + i)) & 7)) row[x0 + i++] = color;
+        if (i + 1 < rw) {
+            UINT64 *q = (UINT64 *)(void *)(row + x0 + i);
+            UINT32 pairs = (rw - i) / 2;
+
+            for (UINT32 k = 0; k < pairs; k++) q[k] = c64;
+            i += pairs * 2;
+        }
+        while (i < rw) row[x0 + i++] = color;
+    }
+    fb_dirty = 1;
 }
 
 static void fb_clear(UINT32 color)
@@ -290,8 +342,15 @@ static void draw_glyph(char c, UINT32 x, UINT32 y, UINT32 scale, UINT32 color)
     int gi = glyph_index(c);
     UINT32 *base = (UINT32 *)(UINTN)bi->fb_base;
     UINT32 stride = bi->fb_stride;
+    int cx0 = gfx_clip_on ? gfx_clip_x0 : 0;
+    int cy0 = gfx_clip_on ? gfx_clip_y0 : 0;
+    int cx1 = gfx_clip_on ? gfx_clip_x1 : (int)bi->fb_width;
+    int cy1 = gfx_clip_on ? gfx_clip_y1 : (int)bi->fb_height;
 
     if (gi < 0 || gi >= GLYPH_COUNT) gi = 36;
+    if ((int)x >= cx1 || (int)y >= cy1 || (int)(x + 5 * scale) <= cx0 ||
+        (int)(y + 8 * scale) <= cy0)
+        return;
 
     for (int col = 0; col < 5; col++) {
         UINT8 bits = FONT[gi][col];
@@ -300,20 +359,20 @@ static void draw_glyph(char c, UINT32 x, UINT32 y, UINT32 scale, UINT32 color)
             if (!(bits & (1u << row))) continue;
             for (UINT32 sy = 0; sy < scale; sy++) {
                 UINT32 py = y + (UINT32)row * scale + sy;
-                if (py >= bi->fb_height) continue;
+                if ((int)py < cy0 || (int)py >= cy1) continue;
                 for (UINT32 sx = 0; sx < scale; sx++) {
                     UINT32 px = x + (UINT32)col * scale + sx;
-                    if (px < bi->fb_width) base[(UINT64)py * stride + px] = color;
+                    if ((int)px >= cx0 && (int)px < cx1) base[(UINT64)py * stride + px] = color;
                 }
             }
         }
         if (gi >= 55 && gi < 81 && (FONT_DESC[gi - 55][col] & 1)) {
             for (UINT32 sy = 0; sy < scale; sy++) {
                 UINT32 py = y + 7 * scale + sy;
-                if (py >= bi->fb_height) continue;
+                if ((int)py < cy0 || (int)py >= cy1) continue;
                 for (UINT32 sx = 0; sx < scale; sx++) {
                     UINT32 px = x + (UINT32)col * scale + sx;
-                    if (px < bi->fb_width) base[(UINT64)py * stride + px] = color;
+                    if ((int)px >= cx0 && (int)px < cx1) base[(UINT64)py * stride + px] = color;
                 }
             }
         }
@@ -2589,6 +2648,21 @@ static void gfx_init(void)
     slog("\n");
 }
 
+static void gfx_copy_row(UINT32 *dst, const UINT32 *src, UINT32 n)
+{
+    UINT32 i = 0;
+
+    if ((((UINTN)dst | (UINTN)src) & 7) == 0) {
+        UINT64 *d = (UINT64 *)(void *)dst;
+        const UINT64 *s = (const UINT64 *)(const void *)src;
+        UINT32 q = n / 2;
+
+        for (UINT32 k = 0; k < q; k++) d[k] = s[k];
+        i = q * 2;
+    }
+    for (; i < n; i++) dst[i] = src[i];
+}
+
 static void gfx_present(void)
 {
     UINT32 w = bi->fb_width, h = bi->fb_height, stride = bi->fb_stride;
@@ -2596,30 +2670,32 @@ static void gfx_present(void)
     fb_dirty = 0;
     if (!gfx_bb || !gfx_vram) return;
 
+    if (stride == w) {
+        gfx_copy_row(gfx_vram, gfx_bb, w * h);
+        return;
+    }
     for (UINT32 y = 0; y < h; y++) {
         UINT32 *src = gfx_bb + (UINT64)y * w;
         UINT32 *dst = gfx_vram + (UINT64)y * stride;
 
-        for (UINT32 x = 0; x < w; x++) dst[x] = src[x];
+        gfx_copy_row(dst, src, w);
     }
 }
 
-/* Copy one rectangle from the backbuffer to scanout. A cursor move dirties two
- * 12x18 squares; copying the whole 4-8 MB frame at 100 Hz is what made the
- * pointer crawl. */
+/* Copy one rectangle from the backbuffer to scanout. */
 static void gfx_present_rect(UINT32 x, UINT32 y, UINT32 w, UINT32 h)
 {
     if (!gfx_bb || !gfx_vram) return;
-    if (x > bi->fb_width) return;
-    if (y > bi->fb_height) return;
+    if (x >= bi->fb_width || y >= bi->fb_height) return;
     if (x + w > bi->fb_width) w = bi->fb_width - x;
     if (y + h > bi->fb_height) h = bi->fb_height - y;
+    if (!w || !h) return;
 
     for (UINT32 row = 0; row < h; row++) {
         UINT32 *src = gfx_bb + (UINT64)(y + row) * bi->fb_width + x;
         UINT32 *dst = gfx_vram + (UINT64)(y + row) * bi->fb_stride + x;
 
-        for (UINT32 col = 0; col < w; col++) dst[col] = src[col];
+        gfx_copy_row(dst, src, w);
     }
 }
 
@@ -3068,12 +3144,17 @@ static void desktop_draw(void)
     UINT32 w = bi->fb_width, h = bi->fb_height;
     UINT32 sx = cur_x, sy = cur_y, sc = text_color, ss = text_scale;
 
-    /* wallpaper: a vertical gradient, band by band */
-    for (UINT32 y = 0; y < h; y++) {
+    /* wallpaper: a vertical gradient, band by band (clamped to clip if partial) */
+    int wy0 = gfx_clip_on ? gfx_clip_y0 : 0;
+    int wy1 = gfx_clip_on ? gfx_clip_y1 : (int)h;
+
+    if (wy0 < 0) wy0 = 0;
+    if (wy1 > (int)h) wy1 = (int)h;
+    for (int y = wy0; y < wy1; y++) {
         UINT8 r, g, b;
 
-        wallpaper_rgb(wallpaper_theme, y, h, &r, &g, &b);
-        fb_rect(0, y, w, 1, fb_rgb(r, g, b));
+        wallpaper_rgb(wallpaper_theme, (UINT32)y, h, &r, &g, &b);
+        fb_rect(0, (UINT32)y, w, 1, fb_rgb(r, g, b));
     }
 
     /* taskbar */
@@ -3292,6 +3373,44 @@ static void window_repaint(void)
     gfx_present();
 }
 
+/* Repaint only a screen rectangle (used while dragging windows). */
+static void window_repaint_rect(UINT32 rx, UINT32 ry, UINT32 rw, UINT32 rh)
+{
+    if (!rw || !rh) return;
+    if (rx >= bi->fb_width || ry >= bi->fb_height) return;
+    if (rx + rw > bi->fb_width) rw = bi->fb_width - rx;
+    if (ry + rh > bi->fb_height) rh = bi->fb_height - ry;
+    int ocx = cur_px, ocy = cur_py, had = cur_drawn;
+
+    cursor_restore();
+    gfx_clip_set((int)rx, (int)ry, (int)rw, (int)rh);
+    desktop_draw();
+    panel_text();
+    gfx_clip_reset();
+    cursor_draw();
+    gfx_present_rect(rx, ry, rw, rh);
+    if (had) gfx_present_rect((UINT32)ocx, (UINT32)ocy, CUR_W, CUR_H);
+    if (cur_drawn) gfx_present_rect((UINT32)cur_px, (UINT32)cur_py, CUR_W, CUR_H);
+    fb_dirty = 0;
+}
+
+/* Repaint only the taskbar strip (clock tick). */
+static void panel_repaint(void)
+{
+    UINT32 w = bi->fb_width, h = bi->fb_height, y0 = h - PANEL_H;
+    int ocx = cur_px, ocy = cur_py, had = cur_drawn;
+
+    cursor_restore();
+    gfx_clip_set(0, (int)y0, (int)w, PANEL_H);
+    panel_text();
+    gfx_clip_reset();
+    cursor_draw();
+    gfx_present_rect(0, y0, w, PANEL_H);
+    if (had) gfx_present_rect((UINT32)ocx, (UINT32)ocy, CUR_W, CUR_H);
+    if (cur_drawn) gfx_present_rect((UINT32)cur_px, (UINT32)cur_py, CUR_W, CUR_H);
+    fb_dirty = 0;
+}
+
 static void wm_app_init(int app)
 {
     if (app == APP_BROWSER) browser_open();
@@ -3420,6 +3539,7 @@ static void window_mouse_update(void)
     int pressed = mouse_btn && !drag_btn_prev;
     int was_drag = win_drag;
     int moved = 0;
+    UINT32 drag_ox = 0, drag_oy = 0, drag_ow = 0, drag_oh = 0;
 
     drag_btn_prev = mouse_btn;
 
@@ -3526,6 +3646,7 @@ static void window_mouse_update(void)
         int nx, ny, max_x, max_y;
 
         app_rect(app, &tx, &ty, &tw, &th);
+        drag_ox = tx; drag_oy = ty; drag_ow = tw; drag_oh = th;
         nx = mouse_x - drag_off_x;
         ny = mouse_y - drag_off_y;
         max_x = (int)bi->fb_width - (int)tw;
@@ -3542,7 +3663,23 @@ static void window_mouse_update(void)
             moved = 1;
         }
     }
-    if (moved) window_repaint();
+    if (moved) {
+        int app = win_drag - 1;
+        UINT32 ntx, nty, ntw, nth;
+
+        app_rect(app, &ntx, &nty, &ntw, &nth);
+        int x0 = (int)(drag_ox < ntx ? drag_ox : ntx) - 4;
+        int y0 = (int)(drag_oy < nty ? drag_oy : nty) - 4;
+        int x1 = (int)((drag_ox + drag_ow) > (ntx + ntw) ? (drag_ox + drag_ow) : (ntx + ntw)) + 4;
+        int y1 = (int)((drag_oy + drag_oh) > (nty + nth) ? (drag_oy + drag_oh) : (nty + nth)) + 4;
+
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > (int)bi->fb_width) x1 = (int)bi->fb_width;
+        if (y1 > (int)bi->fb_height) y1 = (int)bi->fb_height;
+        if (x1 > x0 && y1 > y0)
+            window_repaint_rect((UINT32)x0, (UINT32)y0, (UINT32)(x1 - x0), (UINT32)(y1 - y0));
+    }
 }
 
 /* ---- PS/2 mouse (IRQ12) ---- */
@@ -5500,10 +5637,7 @@ void kmain(BOOT_INFO *info)
 
             if (ticks - last_log >= 100) {
                 last_log = ticks;
-                cursor_restore();            /* lift the cursor before the repaint */
-                panel_text();
-                cursor_draw();
-                gfx_present();
+                panel_repaint();
                 slog("[threads] ");
                 slog_dec(threads[1].counter);
                 slog(" ");

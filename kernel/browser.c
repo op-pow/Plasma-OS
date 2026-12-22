@@ -1382,8 +1382,15 @@ static void bdraw_glyph(char c, UINT32 x, UINT32 y, UINT32 scale, UINT32 color, 
     int gi = glyph_index(c);
     UINT32 *base = (UINT32 *)(UINTN)bi->fb_base;
     UINT32 stride = bi->fb_stride;
+    int cx0 = gfx_clip_on ? gfx_clip_x0 : 0;
+    int cy0 = gfx_clip_on ? gfx_clip_y0 : 0;
+    int cx1 = gfx_clip_on ? gfx_clip_x1 : (int)bi->fb_width;
+    int cy1 = gfx_clip_on ? gfx_clip_y1 : (int)bi->fb_height;
 
     if (gi < 0 || gi >= GLYPH_COUNT) gi = 36;
+    if ((int)x >= cx1 || (int)y >= cy1 || (int)(x + 6 * scale) <= cx0 ||
+        (int)(y + 9 * scale) <= cy0)
+        return;
     int bold = (flags & 1) != 0;
     int italic = (flags & 2) != 0;
 
@@ -1401,11 +1408,11 @@ static void bdraw_glyph(char c, UINT32 x, UINT32 y, UINT32 scale, UINT32 color, 
             for (UINT32 sy = 0; sy < scale; sy++) {
                 UINT32 py = y + (UINT32)row * scale + sy;
 
-                if (py >= bi->fb_height) continue;
+                if ((int)py < cy0 || (int)py >= cy1) continue;
                 for (UINT32 sx = 0; sx < scale + (bold ? 1u : 0u); sx++) {
                     UINT32 px = x + (UINT32)col * scale + sx + dx;
 
-                    if (px < bi->fb_width) base[(UINT64)py * stride + px] = color;
+                    if ((int)px >= cx0 && (int)px < cx1) base[(UINT64)py * stride + px] = color;
                 }
             }
         }
@@ -1413,9 +1420,10 @@ static void bdraw_glyph(char c, UINT32 x, UINT32 y, UINT32 scale, UINT32 color, 
     if (flags & 4) {
         UINT32 py = y + 8 * scale + 1;
 
-        if (py < bi->fb_height) {
-            for (UINT32 px = x; px < x + 5 * scale && px < bi->fb_width; px++)
-                base[(UINT64)py * stride + px] = color;
+        if ((int)py >= cy0 && (int)py < cy1) {
+            for (UINT32 px = x; px < x + 5 * scale; px++) {
+                if ((int)px >= cx0 && (int)px < cx1) base[(UINT64)py * stride + px] = color;
+            }
         }
     }
     fb_dirty = 1;
@@ -1518,13 +1526,21 @@ static void browser_draw_window(void)
                 UINT32 ix = x, iy = ty;
                 UINT32 *base = (UINT32 *)(UINTN)bi->fb_base;
                 UINT32 stride = bi->fb_stride;
+                UINT32 cx0 = vx, cy0 = vy, cx1 = vx + vw, cy1 = vy + vh;
+
+                if (gfx_clip_on) {
+                    if (gfx_clip_x0 > (int)cx0) cx0 = (UINT32)gfx_clip_x0;
+                    if (gfx_clip_y0 > (int)cy0) cy0 = (UINT32)gfx_clip_y0;
+                    if (gfx_clip_x1 < (int)cx1) cx1 = (UINT32)gfx_clip_x1;
+                    if (gfx_clip_y1 < (int)cy1) cy1 = (UINT32)gfx_clip_y1;
+                }
                 for (UINT32 dy = 0; dy < d->h; dy++) {
                     UINT32 py = iy + dy;
-                    if (py < vy || py >= vy + vh) continue;
+                    if ((int)py < (int)cy0 || py >= cy1) continue;
                     UINT32 sy = (UINT32)((UINT64)dy * d->img->h / d->h);
                     for (UINT32 dx = 0; dx < d->w; dx++) {
                         UINT32 px = ix + dx;
-                        if (px < vx || px >= vx + vw) continue;
+                        if ((int)px < (int)cx0 || px >= cx1) continue;
                         UINT32 sx = (UINT32)((UINT64)dx * d->img->w / d->w);
                         UINT8 *p = d->img->px + ((UINT64)sy * d->img->w + sx) * 4;
                         UINT8 a = p[3];
